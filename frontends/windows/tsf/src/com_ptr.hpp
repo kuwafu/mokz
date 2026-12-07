@@ -70,6 +70,8 @@ public:
     T* get() const noexcept { return ptr_; }
     T* operator->() const noexcept { return ptr_; }
     explicit operator bool() const noexcept { return ptr_ != nullptr; }
+    bool operator==(const ComPtr& other) const noexcept { return ptr_ == other.ptr_; }
+    bool operator!=(const ComPtr& other) const noexcept { return ptr_ != other.ptr_; }
 
     template <class U>
     HRESULT queryInterface(REFIID riid, ComPtr<U>& out) const noexcept {
