@@ -25,6 +25,9 @@ public:
     // 辞書・モデルのみ初期化（学習履歴のディスク永続化なし／テスト用）
     bool initEnginesOnly(const std::filesystem::path& dataDir);
 
+    // 英語名詞辞書 (en_dict.bin) の追加ゼロコピー読み込み（未存在／失敗時は英語注入無効のまま安全継続）
+    bool loadEnDict(const std::filesystem::path& enDictPath);
+
     // 学習履歴のみ初期化（辞書なし単体テスト用）
     void initHistoryOnly(const std::filesystem::path& userDataDir);
 

@@ -33,7 +33,8 @@ public:
         const std::string& rawInput,
         const std::set<int>& forcedBoundaries,
         std::vector<std::string>& outCandidates,
-        std::vector<bool>& outIsWhole)
+        std::vector<bool>& outIsWhole,
+        const DualBufferView* dualView = nullptr)
     {
         outCandidates.clear();
         outIsWhole.clear();
@@ -94,7 +95,8 @@ public:
                 }
             }
 
-            auto liveSegments = ViterbiEngine::convertToSegments(runtime, ws, evalYomi, forcedBoundaries);
+            auto liveSegments = ViterbiEngine::convertToSegments(
+                runtime, ws, evalYomi, forcedBoundaries, dualView);
             std::string fullViterbi;
             for (const auto& seg : liveSegments) {
                 fullViterbi += seg.word;
@@ -112,7 +114,7 @@ public:
 
             std::vector<std::string> ranked;
             if (runtime.enginesReady()) {
-                ViterbiEngine::rankTopCandidates(runtime, ws, evalYomi, 8, ranked);
+                ViterbiEngine::rankTopCandidates(runtime, ws, evalYomi, 8, ranked, dualView);
             }
 
             size_t pushedRanked = 0;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mokz/engine_runtime.hpp"
+#include "mokz/input/dual_input_buffer.hpp"
 #include "mokz/input/kana_utils.hpp"
 #include "mokz/nlp/engine_workspace.hpp"
 #include "mokz/nlp/en_jp_splitter.hpp"
@@ -41,7 +42,8 @@ public:
         const EngineRuntime& runtime,
         EngineWorkspace& ws,
         const std::string& preedit,
-        const std::set<int>& forcedBoundaries = emptyIntSet())
+        const std::set<int>& forcedBoundaries = emptyIntSet(),
+        const DualBufferView* dualView = nullptr)
     {
         if (preedit.empty() || !runtime.enginesReady()) {
             return {};
@@ -59,6 +61,9 @@ public:
         const int numChars = static_cast<int>(codepoints.size());
         if (numChars == 0) return {};
 
+        const bool hasValidDual = (dualView != nullptr &&
+                                   dualView->kanaCharCount() == static_cast<size_t>(numChars));
+
         enum class SpanKind : uint8_t { Kana = 0, Ascii = 1, Punct = 2 };
         struct InputSpan {
             SpanKind kind;
@@ -73,6 +78,18 @@ public:
             return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') ||
                    (cp >= 0x21 && cp <= 0x7E && !(cp >= '0' && cp <= '9'));
         };
+        // 第4段重要規則（ハード分割の禁止）:
+        // DualBufferView がある場合、FLAG_ROMAJI_BROKEN によるリテラル ASCII（例: githubni の b）を
+        // SpanKind::Ascii として途中分断せず、明示的 FLAG_EXPLICIT_ASCII（Shift 一時英字等）のみ
+        // SpanKind::Ascii として扱う。
+        auto isHardAsciiChar = [&](int idx) noexcept {
+            const uint32_t cp = codepoints[static_cast<size_t>(idx)];
+            if (!isAsciiTokenChar(cp)) return false;
+            if (hasValidDual) {
+                return (dualView->metaAt(static_cast<size_t>(idx)).flags & FLAG_EXPLICIT_ASCII) != 0u;
+            }
+            return true;
+        };
 
         std::vector<InputSpan> spans;
         for (int i = 0; i < numChars;) {
@@ -82,10 +99,10 @@ public:
                 ++i;
                 continue;
             }
-            if (isAsciiTokenChar(cp)) {
+            if (isHardAsciiChar(i)) {
                 int j = i;
                 bool hasNonDigit = false;
-                while (j < numChars && isAsciiTokenChar(codepoints[static_cast<size_t>(j)])) {
+                while (j < numChars && isHardAsciiChar(j)) {
                     if (isAsciiAlphaOrSymbol(codepoints[static_cast<size_t>(j)])) {
                         hasNonDigit = true;
                     }
@@ -97,15 +114,15 @@ public:
                     continue;
                 }
             }
-            // Kana / pure digits span
+            // Kana / pure digits / romaji-broken chars stay in ONE unbroken span for Stage 1 lattice
             int j = i + 1;
             while (j < numChars) {
                 const uint32_t ncp = codepoints[static_cast<size_t>(j)];
                 if (KanaUtils::isJapanesePunctuationOrSymbol(ncp) || ncp == ' ') break;
-                if (isAsciiTokenChar(ncp)) {
+                if (isHardAsciiChar(j)) {
                     int k = j;
                     bool hasNonDigit = false;
-                    while (k < numChars && isAsciiTokenChar(codepoints[static_cast<size_t>(k)])) {
+                    while (k < numChars && isHardAsciiChar(k)) {
                         if (isAsciiAlphaOrSymbol(codepoints[static_cast<size_t>(k)])) {
                             hasNonDigit = true;
                             break;
@@ -187,7 +204,9 @@ public:
                 }
             }
 
-            auto kanaSegs = convertKanaSpan(runtime, ws, spanText, span.startChar, localFb);
+            auto kanaSegs = convertKanaSpan(
+                runtime, ws, spanText, span.startChar, localFb,
+                hasValidDual ? dualView : nullptr);
             for (auto& seg : kanaSegs) {
                 result.push_back(std::move(seg));
             }
@@ -201,7 +220,8 @@ public:
         EngineWorkspace& ws,
         std::string_view yomi,
         size_t topN,
-        std::vector<std::string>& outCandidates)
+        std::vector<std::string>& outCandidates,
+        const DualBufferView* dualView = nullptr)
     {
         outCandidates.clear();
         if (yomi.empty() || !runtime.enginesReady() || topN == 0) return;
@@ -209,8 +229,22 @@ public:
         const size_t requestN = std::max<size_t>(topN, 16);
         std::vector<std::string> cands;
         std::vector<int32_t> costs;
+        hp_ime::EnAlignmentMeta alignMetaBuf[hp_ime::Stage1Engine::kMaxChars];
+        hp_ime::EnAlignmentView alignView{};
+        const hp_ime::EnAlignmentView* alignPtr = nullptr;
+        if (dualView != nullptr && dualView->kanaCharCount() > 0 &&
+            dualView->kanaCharCount() <= hp_ime::Stage1Engine::kMaxChars &&
+            dualView->kanaText() == yomi) {
+            const size_t n = dualView->kanaCharCount();
+            for (size_t i = 0; i < n; ++i) {
+                const auto& m = dualView->metaAt(i);
+                alignMetaBuf[i] = {m.raw_start, m.raw_end, m.flags};
+            }
+            alignView = {dualView->rawAscii().data(), dualView->rawAscii().size(), alignMetaBuf, n};
+            alignPtr  = &alignView;
+        }
         try {
-            runtime.stage1().decodeTopN(ws.stage1(), yomi, requestN, cands, &costs, nullptr, nullptr);
+            runtime.stage1().decodeTopN(ws.stage1(), yomi, requestN, cands, &costs, nullptr, nullptr, alignPtr);
         } catch (...) {
             return;
         }
@@ -244,7 +278,8 @@ private:
         EngineWorkspace& ws,
         const std::string& preedit,
         int baseCharOffset,
-        const std::vector<int>& fbVec)
+        const std::vector<int>& fbVec,
+        const DualBufferView* dualView = nullptr)
     {
         std::vector<size_t> charOffsets;
         for (size_t i = 0; i <= preedit.size(); ++i) {
@@ -277,10 +312,27 @@ private:
             }};
         };
 
+        // DualBufferView の該当スパン区間をゼロヒープで hp_ime::EnAlignmentView へ射影
+        hp_ime::EnAlignmentMeta alignMetaBuf[hp_ime::Stage1Engine::kMaxChars];
+        hp_ime::EnAlignmentView alignView{};
+        const hp_ime::EnAlignmentView* alignPtr = nullptr;
+        if (dualView != nullptr && baseCharOffset >= 0 &&
+            numChars <= hp_ime::Stage1Engine::kMaxChars &&
+            static_cast<size_t>(baseCharOffset) + numChars <= dualView->kanaCharCount()) {
+            for (size_t i = 0; i < numChars; ++i) {
+                const auto& m = dualView->metaAt(static_cast<size_t>(baseCharOffset) + i);
+                uint8_t fl = m.flags;
+                if (i == 0) fl = static_cast<uint8_t>(fl & ~FLAG_MULTI_CHAR_CONT);
+                alignMetaBuf[i] = {m.raw_start, m.raw_end, fl};
+            }
+            alignView = {dualView->rawAscii().data(), dualView->rawAscii().size(), alignMetaBuf, numChars};
+            alignPtr  = &alignView;
+        }
+
         std::vector<std::string> cands;
         std::vector<int32_t> costs;
         std::vector<std::vector<hp_ime::WordSegment>> segLists;
-        runtime.stage1().decodeTopN(ws.stage1(), preedit, 16, cands, &costs, &fbVec, &segLists);
+        runtime.stage1().decodeTopN(ws.stage1(), preedit, 16, cands, &costs, &fbVec, &segLists, alignPtr);
         if (cands.empty()) return makeFallback();
 
         std::vector<float> scores(cands.size(), 0.0f);

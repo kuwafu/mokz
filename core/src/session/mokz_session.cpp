@@ -139,8 +139,9 @@ std::string MokzSession::makeInputtingDisplayText() const {
 std::vector<ViterbiSegment> MokzSession::segmentCurrentPreedit() {
     if (currentPreedit_.empty()) return {};
 
+    const DualBufferView dualView = dualBufferView();
     auto segments = ViterbiEngine::convertToSegments(
-        runtime_, workspace_, currentPreedit_, forcedBoundaries_);
+        runtime_, workspace_, currentPreedit_, forcedBoundaries_, &dualView);
     if (!segments.empty()) {
         return segments;
     }
@@ -439,9 +440,11 @@ void MokzSession::updateInputtingSuggestions() {
         }
     }
 
+    const DualBufferView dualView = dualBufferView();
+    const DualBufferView* dualPtr = pending.empty() ? &dualView : nullptr;
     CandidateBuilder::buildInputtingSuggestions(
         runtime_, workspace_, evalYomi, expandedPrefixes, rawInput_, forcedBoundaries_,
-        currentSegmentCandidates_, currentCandidateIsWhole_);
+        currentSegmentCandidates_, currentCandidateIsWhole_, dualPtr);
 
     selectedIndex_      = 0;
     showCandidatePopup_ = !currentSegmentCandidates_.empty();
@@ -560,7 +563,9 @@ void MokzSession::resegmentFromFocused(int chosenCharLen, const std::string& cho
     }
     boundaries.insert(newEnd);
 
-    auto reseg = ViterbiEngine::convertToSegments(runtime_, workspace_, currentPreedit_, boundaries);
+    const DualBufferView dualView = dualBufferView();
+    auto reseg = ViterbiEngine::convertToSegments(
+        runtime_, workspace_, currentPreedit_, boundaries, &dualView);
 
     std::vector<ViterbiSegment> updated;
     updated.reserve(currentSegments_.size());

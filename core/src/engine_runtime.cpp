@@ -13,6 +13,7 @@ bool EngineRuntime::initEnginesOnly(const std::filesystem::path& dataDir) {
     const std::filesystem::path dictPath     = dataDir / "dict.bin";
     const std::filesystem::path kenlmPath    = dataDir / "kenlm.binary";
     const std::filesystem::path rerankerPath = dataDir / "reranker.bin";
+    const std::filesystem::path enDictPath   = dataDir / "en_dict.bin";
 
     if (!stage1_.init(dictPath, kenlmPath)) {
         return false;
@@ -20,8 +21,18 @@ bool EngineRuntime::initEnginesOnly(const std::filesystem::path& dataDir) {
     if (!reranker_.init(rerankerPath)) {
         return false;
     }
+    // en_dict.bin は任意（存在しない／互換外フォーマットでも純 v1 日本語エンジンとして安全フォールバック）
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(enDictPath, ec)) {
+        (void)stage1_.initEnDict(enDictPath);
+    }
     enginesReady_ = true;
     return true;
+}
+
+bool EngineRuntime::loadEnDict(const std::filesystem::path& enDictPath) {
+    if (!enginesReady_ || enDictPath.empty()) return false;
+    return stage1_.initEnDict(enDictPath);
 }
 
 void EngineRuntime::initHistoryOnly(const std::filesystem::path& userDataDir) {
