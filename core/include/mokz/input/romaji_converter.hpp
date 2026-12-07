@@ -16,15 +16,29 @@ public:
         std::string pendingAscii;
     };
 
+    struct EmittedUnit {
+        std::string kana;
+        std::string raw;
+        bool        romajiBroken = false;
+    };
+
+    struct FeedUnitsResult {
+        std::vector<EmittedUnit> units;
+        std::string              pendingAscii;
+        std::string              pendingRawAscii;
+    };
+
     RomajiConverter() {
         initTable();
     }
 
-    ConvertResult feed(char c) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        pending_ += c;
+    FeedUnitsResult feedWithUnits(char c) {
+        const char rawChar = c;
+        const char lowerChar = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        pending_ += lowerChar;
+        pendingRaw_ += rawChar;
 
-        std::string committed;
+        std::vector<EmittedUnit> units;
 
         // 連続子音（例: "ks", "shk"）入力時に先頭文字を即確定文字列へ押し出すと、
         // 直後に後続を削除して母音を足しても先頭がアルファベットのまま残る（Issue #5）。
@@ -32,23 +46,28 @@ public:
         // まだかな確定（完全一致・促音・撥音）できない間は pending_ に保持する。
         while (!pending_.empty()) {
             if (auto it = table_.find(pending_); it != table_.end()) {
-                committed += it->second;
+                units.push_back({it->second, pendingRaw_, false});
                 pending_.clear();
+                pendingRaw_.clear();
                 break;
             }
 
             if (isDoubleConsonantAt(pending_)) {
-                committed += "っ";
-                pending_ = pending_.substr(1);
+                units.push_back({"っ", pendingRaw_.substr(0, 1), false});
+                pending_.erase(0, 1);
+                pendingRaw_.erase(0, 1);
                 continue;
             }
 
             if (isNBeforeNonVowelAt(pending_)) {
-                committed += "ん";
                 if (pending_[1] == '\'') {
-                    pending_ = pending_.substr(2);
+                    units.push_back({"ん", pendingRaw_.substr(0, 2), false});
+                    pending_.erase(0, 2);
+                    pendingRaw_.erase(0, 2);
                 } else {
-                    pending_ = pending_.substr(1);
+                    units.push_back({"ん", pendingRaw_.substr(0, 1), false});
+                    pending_.erase(0, 1);
+                    pendingRaw_.erase(0, 1);
                 }
                 continue;
             }
@@ -75,16 +94,31 @@ public:
                 break;
             }
 
-            committed += pending_[0];
-            pending_ = pending_.substr(1);
+            const char emittedLower = pending_[0];
+            const bool isBrokenLetter = (emittedLower >= 'a' && emittedLower <= 'z');
+            units.push_back({pending_.substr(0, 1), pendingRaw_.substr(0, 1), isBrokenLetter});
+            pending_.erase(0, 1);
+            pendingRaw_.erase(0, 1);
         }
 
-        return {committed, pending_};
+        return {std::move(units), pending_, pendingRaw_};
+    }
+
+    ConvertResult feed(char c) {
+        auto res = feedWithUnits(c);
+        std::string committed;
+        for (const auto& u : res.units) {
+            committed += u.kana;
+        }
+        return {std::move(committed), std::move(res.pendingAscii)};
     }
 
     bool backspace() {
         if (!pending_.empty()) {
             pending_.pop_back();
+            if (!pendingRaw_.empty()) {
+                pendingRaw_.pop_back();
+            }
             return true;
         }
         return false;
@@ -97,9 +131,32 @@ public:
         return pending_;
     }
 
-    std::string flush() {
-        std::string res = previewFlush();
+    std::vector<EmittedUnit> flushWithUnits() {
+        std::vector<EmittedUnit> units;
+        if (pending_.empty()) {
+            return units;
+        }
+        const bool trailingN = (pending_.back() == 'n');
+        const size_t literalEnd = trailingN ? (pending_.size() - 1) : pending_.size();
+        for (size_t i = 0; i < literalEnd; ++i) {
+            const char ch = pending_[i];
+            const bool isBrokenLetter = (ch >= 'a' && ch <= 'z');
+            units.push_back({pending_.substr(i, 1), pendingRaw_.substr(i, 1), isBrokenLetter});
+        }
+        if (trailingN) {
+            units.push_back({"ん", pendingRaw_.substr(pending_.size() - 1, 1), false});
+        }
         pending_.clear();
+        pendingRaw_.clear();
+        return units;
+    }
+
+    std::string flush() {
+        const auto units = flushWithUnits();
+        std::string res;
+        for (const auto& u : units) {
+            res += u.kana;
+        }
         return res;
     }
 
@@ -116,6 +173,16 @@ public:
 
     void setPending(std::string_view s) {
         pending_.assign(s.data(), s.size());
+        pendingRaw_.assign(s.data(), s.size());
+    }
+
+    void setPending(std::string_view lower, std::string_view raw) {
+        pending_.assign(lower.data(), lower.size());
+        if (raw.size() == lower.size()) {
+            pendingRaw_.assign(raw.data(), raw.size());
+        } else {
+            pendingRaw_.assign(lower.data(), lower.size());
+        }
     }
 
     ConvertResult appendLiteral(char c) {
@@ -123,13 +190,33 @@ public:
         if (pending_ == "n" && c >= 'A' && c <= 'Z') {
             committed = "ん";
             pending_.clear();
+            pendingRaw_.clear();
         }
         pending_ += c;
+        pendingRaw_ += c;
         return {committed, pending_};
     }
 
     const std::string& pending() const noexcept { return pending_; }
-    void clear() noexcept { pending_.clear(); }
+    const std::string& pendingRaw() const noexcept { return pendingRaw_; }
+
+    bool hasDanglingConsonant() const noexcept {
+        if (pending_.empty() || pending_ == "n") return false;
+        for (size_t i = 0; i < pending_.size(); ++i) {
+            const char c = pending_[i];
+            const bool isTrailingN = (c == 'n' && i + 1 == pending_.size());
+            if (!isTrailingN && c >= 'a' && c <= 'z' &&
+                c != 'a' && c != 'i' && c != 'u' && c != 'e' && c != 'o') {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void clear() noexcept {
+        pending_.clear();
+        pendingRaw_.clear();
+    }
 
     // 未確定ローマ字バッファ（例: "k", "sh"）から展開可能な最小かなプレフィックス集合を返す
     std::vector<std::string> expandPendingPrefixes() const {
@@ -181,6 +268,7 @@ public:
 
 private:
     std::string pending_;
+    std::string pendingRaw_;
     std::unordered_map<std::string, std::string> table_;
 
     static bool isDoubleConsonantAt(std::string_view s) noexcept {

@@ -16,6 +16,7 @@ if(MOKZ_BUILD_CORE)
 
     mokz_add_core_test(test_format_layout test_format_layout.cpp)
     mokz_add_core_test(test_romaji_kana test_romaji_kana.cpp)
+    mokz_add_core_test(test_dual_buffer test_dual_buffer.cpp)
     mokz_add_core_test(test_mokz_session test_mokz_session.cpp)
     mokz_add_core_test(test_number_and_symbol test_number_and_symbol.cpp)
     mokz_add_core_test(test_viterbi_mt test_viterbi_mt.cpp)

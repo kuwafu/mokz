@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mokz/engine_runtime.hpp"
+#include "mokz/input/dual_input_buffer.hpp"
 #include "mokz/input/key_event.hpp"
 #include "mokz/input/romaji_converter.hpp"
 #include "mokz/nlp/engine_workspace.hpp"
@@ -51,6 +52,11 @@ public:
     bool tempAsciiMode() const noexcept { return tempAsciiMode_; }
     bool singleKanjiExpanded() const noexcept { return singleKanjiExpanded_; }
     bool isGridColumnNavigationActive() const noexcept;
+    const std::string& currentPreedit() const noexcept { return currentPreedit_; }
+    const DualInputBuffer& dualBuffer() const noexcept { return dualBuffer_; }
+    DualBufferView dualBufferView() const noexcept {
+        return dualBuffer_.view(romajiConverter_.pending(), romajiConverter_.pendingRaw());
+    }
     SessionOutput snapshot(bool consumed = false, std::string committedText = {}) const;
 
 private:
@@ -63,6 +69,9 @@ private:
     std::vector<ViterbiSegment> segmentCurrentPreedit();
     void flushPendingAtCursor();
     void insertConfirmedAtCursor(std::string_view s);
+    void insertUnitsAtCursor(const std::vector<RomajiConverter::EmittedUnit>& units,
+                             uint8_t extraFlags = FLAG_NONE);
+    void insertExplicitAsciiAtCursor(char c);
     void reabsorbTrailingRomajiPrefix();
     void updateInputtingSuggestions();
     void syncForcedBoundaries();
@@ -80,6 +89,7 @@ private:
     std::unique_ptr<EngineWorkspace> ownedWorkspace_; // workspace_ より先に宣言（初期化順序依存）
     EngineWorkspace&                 workspace_;
     RomajiConverter romajiConverter_;
+    DualInputBuffer dualBuffer_;
 
     bool segmentEdited_       = false;
     bool showCandidatePopup_  = false;
