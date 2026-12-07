@@ -6,6 +6,7 @@
 #include "mokz/input/romaji_converter.hpp"
 #include "mokz/nlp/engine_workspace.hpp"
 #include "mokz/nlp/viterbi.hpp"
+#include "mokz/session/input_intent.hpp"
 #include "mokz/session/session_types.hpp"
 #include <memory>
 #include <set>
@@ -50,6 +51,8 @@ public:
     int charPos() const noexcept { return charPos_; }
     int activeSegmentIndex() const noexcept { return focusedSegmentIndex_; }
     bool tempAsciiMode() const noexcept { return tempAsciiMode_; }
+    bool lastCommitWasAsciiSpace() const noexcept { return lastCommitWasAsciiSpace_; }
+    InputIntent currentInputIntent() const;
     bool singleKanjiExpanded() const noexcept { return singleKanjiExpanded_; }
     bool isGridColumnNavigationActive() const noexcept;
     const std::string& currentPreedit() const noexcept { return currentPreedit_; }
@@ -61,7 +64,9 @@ public:
 
 private:
     std::string makeDisplayedTextForCommit() const;
+    std::string makeRawInputtingDisplayText() const;
     std::string makeInputtingDisplayText() const;
+    IntentEvaluation evaluateCurrentIntent() const;
     bool isCurrentSelectionWhole() const noexcept;
     bool isSingleKanjiTriggerIndex(int idx) const noexcept;
     bool expandSingleKanjiCandidates();
@@ -93,8 +98,9 @@ private:
 
     bool segmentEdited_       = false;
     bool showCandidatePopup_  = false;
-    bool tempAsciiMode_       = false;
-    bool stage1FromPending_   = false;
+    bool tempAsciiMode_           = false;
+    bool lastCommitWasAsciiSpace_ = false;
+    bool stage1FromPending_       = false;
     bool singleKanjiExpanded_ = false;
     int  charPos_             = 0;
     int  selectedIndex_       = 0;

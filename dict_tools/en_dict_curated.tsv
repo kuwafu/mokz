@@ -13307,6 +13307,7 @@ grafana-cli-plugins	grafana-cli-plugins	1	0x0a	2500	tldr_t1
 grafana-server	grafana-server	1	0x0a	2500	tldr_t1
 graffiti	graffiti	1	0x02	3317	en50k_t1
 graft	graft	1	0x02	3623	en50k_t1
+graggle	Graggle	1	0x06	4100	jawiki_t1
 graham	graham	1	0x02	2728	en50k_t1
 grail	grail	1	0x02	3307	en50k_t1
 grails	Grails	1	0x06	4100	jawiki_t1
@@ -19950,7 +19951,6 @@ moin2	Moin2	1	0x06	4100	jawiki_t1
 moist	moist	1	0x02	3403	en50k_t1
 moisture	moisture	1	0x02	3542	en50k_t1
 mokutil	mokutil	1	0x0a	2500	tldr_t1
-mokz	Mokz	1	0x0e	2200	curated_t1
 mol-74	Mol-74	1	0x06	4100	jawiki_t1
 mold	mold	1	0x0a	2500	tldr_t1
 mole	mole	1	0x02	2813	en50k_t1

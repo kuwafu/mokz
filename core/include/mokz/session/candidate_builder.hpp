@@ -173,10 +173,13 @@ public:
             }
         }
 
-        // 5. 確定済みひらがなのカタカナ／そのまま表記フォールバック
+        // 5. 確定済みひらがなのカタカナ／そのまま表記／生 ASCII フォールバック
         if (!hasPending && !evalYomi.empty()) {
             pushCandidate(KanaUtils::applyFnConversion(evalYomi, rawInput, FnKey::F7));
             pushCandidate(evalYomi);
+            if (dualView != nullptr && runtime.stage1().hasEnDict() && !dualView->rawAscii().empty()) {
+                pushCandidate(std::string(dualView->rawAscii()));
+            }
         }
     }
 
@@ -190,7 +193,8 @@ public:
         bool segmentEdited,
         std::vector<std::string>& outCandidates,
         std::vector<int>& outCandidateCharLengths,
-        std::vector<bool>& outIsWhole)
+        std::vector<bool>& outIsWhole,
+        const DualBufferView* dualView = nullptr)
     {
         (void)currentPreedit;
         (void)rawInput;
@@ -383,9 +387,17 @@ public:
             }
         }
 
-        // 7. ひらがな・カタカナ表記フォールバック
+        // 7. ひらがな・カタカナ・生 ASCII 表記フォールバック
         pushCandidate(activeSeg.yomi);
         pushCandidate(KanaUtils::applyFnConversion(activeSeg.yomi, "", FnKey::F7));
+        if (dualView != nullptr && runtime.stage1().hasEnDict() &&
+            activeSeg.startChar >= 0 && activeSeg.endChar > activeSeg.startChar) {
+            const std::string_view rawSlice = dualView->rawSliceForKanaRange(
+                static_cast<size_t>(activeSeg.startChar), static_cast<size_t>(activeSeg.endChar));
+            if (!rawSlice.empty()) {
+                pushCandidate(std::string(rawSlice));
+            }
+        }
 
         // 8. Issue #15: 単漢字専用枠「単漢字...」を末尾へ配置（展開は選択・決定時に遅延実行）
         {

@@ -367,7 +367,7 @@ CURATED_TECH_PROPER_NOUNS: Dict[str, int] = {
     "Chrome": 100, "Chromium": 110, "Safari": 100, "Brave": 110,
     "Vivaldi": 120, "Opera": 110, "Edge": 110, "Wayland": 110,
     "Hyprland": 120, "Fcitx": 110, "Fcitx5": 110, "Mozc": 110,
-    "Mokz": 100, "Tailscale": 110, "WireGuard": 110, "OpenVPN": 110,
+    "Tailscale": 110, "WireGuard": 110, "OpenVPN": 110,
     "OpenSSH": 110, "OpenSSL": 110, "systemd": 110, "Flatpak": 110,
     "Homebrew": 110, "Pacman": 110, "PowerShell": 110, "VirtualBox": 110,
     "VMware": 110, "QEMU": 110, "FFmpeg": 110, "ImageMagick": 120,

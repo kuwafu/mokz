@@ -130,10 +130,29 @@ bool MokzSession::tryAutoSplitTempAsciiToJapanese() {
     return true;
 }
 
-std::string MokzSession::makeInputtingDisplayText() const {
+std::string MokzSession::makeRawInputtingDisplayText() const {
     const std::string& pending = romajiConverter_.pending();
     if (pending.empty()) return currentPreedit_;
     return KanaUtils::insertAtUtf8Char(currentPreedit_, charPos_, pending);
+}
+
+IntentEvaluation MokzSession::evaluateCurrentIntent() const {
+    const std::string rawDisplay = makeRawInputtingDisplayText();
+    if (currentMode_ != ImeMode::INPUTTING || tempAsciiMode_) {
+        IntentEvaluation res{};
+        res.displayText = rawDisplay;
+        return res;
+    }
+    return InputIntentEvaluator::evaluate(
+        runtime_, dualBufferView(), rawDisplay, charPos_, tempAsciiMode_, lastCommitWasAsciiSpace_);
+}
+
+InputIntent MokzSession::currentInputIntent() const {
+    return evaluateCurrentIntent().intent;
+}
+
+std::string MokzSession::makeInputtingDisplayText() const {
+    return evaluateCurrentIntent().displayText;
 }
 
 std::vector<ViterbiSegment> MokzSession::segmentCurrentPreedit() {
@@ -336,10 +355,17 @@ SessionOutput MokzSession::snapshot(bool consumed, std::string committedText) co
     const std::string& pending = romajiConverter_.pending();
 
     if (currentMode_ == ImeMode::INPUTTING) {
-        const std::string display = makeInputtingDisplayText();
-        const size_t byteBefore = KanaUtils::charIndexToByteOffset(currentPreedit_, charPos_);
-        out.charPos             = charPos_ + static_cast<int>(KanaUtils::countUtf8Chars(pending));
-        out.preeditCursorByte   = static_cast<int>(byteBefore + pending.size());
+        const IntentEvaluation intentEval = evaluateCurrentIntent();
+        const std::string& display = intentEval.displayText;
+        if (intentEval.intent == InputIntent::LikelyEnglish ||
+            intentEval.intent == InputIntent::MixedEnJaPreview) {
+            out.charPos           = static_cast<int>(KanaUtils::countUtf8Chars(display));
+            out.preeditCursorByte = static_cast<int>(display.size());
+        } else {
+            const size_t byteBefore = KanaUtils::charIndexToByteOffset(currentPreedit_, charPos_);
+            out.charPos             = charPos_ + static_cast<int>(KanaUtils::countUtf8Chars(pending));
+            out.preeditCursorByte   = static_cast<int>(byteBefore + pending.size());
+        }
         if (!display.empty()) {
             out.preeditSegments.push_back({display, PreeditStyle::Underline});
         }
@@ -583,10 +609,11 @@ void MokzSession::resegmentFromFocused(int chosenCharLen, const std::string& cho
 
 void MokzSession::buildSegmentCandidateList() {
     if (currentSegments_.empty()) return;
+    const DualBufferView dualView = dualBufferView();
     CandidateBuilder::buildConversionCandidatesDynamic(
         runtime_, workspace_, currentPreedit_, rawInput_, currentSegments_,
         focusedSegmentIndex_, segmentEdited_,
-        currentSegmentCandidates_, candidateCharLengths_, currentCandidateIsWhole_);
+        currentSegmentCandidates_, candidateCharLengths_, currentCandidateIsWhole_, &dualView);
     showCandidatePopup_ = !currentSegmentCandidates_.empty();
 }
 
@@ -621,10 +648,11 @@ void MokzSession::resetInternal() {
     focusedSegmentIndex_ = 0;
     selectedIndex_       = 0;
     charPos_             = 0;
-    segmentEdited_       = false;
-    showCandidatePopup_  = false;
-    tempAsciiMode_       = false;
-    stage1FromPending_   = false;
+    segmentEdited_           = false;
+    showCandidatePopup_      = false;
+    tempAsciiMode_           = false;
+    lastCommitWasAsciiSpace_ = false;
+    stage1FromPending_       = false;
     singleKanjiExpanded_ = false;
     preSingleKanjiWord_.clear();
     currentMode_         = ImeMode::INPUTTING;
@@ -966,6 +994,7 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
 
         if ((isLeft || isRight) && !hasCtrl && !hasAlt) {
             if (hasComposition()) {
+                lastCommitWasAsciiSpace_ = false;
                 flushPendingAtCursor();
                 const int totalChars = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
                 charPos_ = std::clamp(charPos_ + (isRight ? 1 : -1), 0, totalChars);
@@ -974,6 +1003,7 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                 }
                 return snapshot(true);
             }
+            lastCommitWasAsciiSpace_ = false;
             return snapshot(false);
         }
 
@@ -989,8 +1019,11 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                 (!currentPreedit_.empty() || !romajiConverter_.pending().empty())) {
                 flushPendingAtCursor();
                 std::string commitStr = currentPreedit_;
+                const bool pureAsciiCommit = InputIntentEvaluator::isPureAsciiPrintable(commitStr);
                 commitStr.push_back(' ');
                 resetInternal(); // 確定＋スペース出力と同時に tempAsciiMode_ = false で日本語へ自動復帰
+                // 直前確定が純半角英字＋スペースなら英文連続入力（例: "I use mokz "）を可能にする
+                lastCommitWasAsciiSpace_ = pureAsciiCommit;
                 return snapshot(true, std::move(commitStr));
             }
 
@@ -1075,14 +1108,34 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
             return snapshot(true);
         }
 
-        // 1回目の Space のみを自動文節区切り変換（CONVERT_STAGE2）のトリガーとする
+        // Space キー押下時の 3 分岐:
+        //   1. LikelyEnglish かつ即確定条件全適合 (en_dict Tier1 完全一致 / 連続英文 / 助詞余地なし識別子):
+        //      変換窓を出さず surface + " " を即確定し lastCommitWasAsciiSpace_ = true
+        //   2. Ambiguous / MixedEnJaPreview / 未知語・タイポ: Stage 1 ラティス競合変換 (CONVERT_STAGE2)
+        //   3. LikelyJapanese: 従来通りの日本語連文節変換 (CONVERT_STAGE2)
         if (isSpace && (!currentPreedit_.empty() || !romajiConverter_.pending().empty())) {
+            const IntentEvaluation intentEval = evaluateCurrentIntent();
+            if (intentEval.intent == InputIntent::LikelyEnglish && intentEval.canImmediateCommit &&
+                !intentEval.commitSurface.empty()) {
+                std::string commitStr = intentEval.commitSurface;
+                commitStr.push_back(' ');
+                resetInternal();
+                lastCommitWasAsciiSpace_ = true;
+                return snapshot(true, std::move(commitStr));
+            }
+            lastCommitWasAsciiSpace_ = false;
             startViterbiConversion();
             return snapshot(true);
         }
 
         if (isEnter && (!currentPreedit_.empty() || !romajiConverter_.pending().empty())) {
+            const IntentEvaluation intentEval = evaluateCurrentIntent();
             tempAsciiMode_ = false;
+            if (intentEval.intent == InputIntent::LikelyEnglish && !intentEval.displayText.empty()) {
+                std::string commitStr = intentEval.displayText;
+                resetInternal();
+                return snapshot(true, std::move(commitStr));
+            }
             flushPendingAtCursor();
             std::string commitStr = currentPreedit_;
             runtime_.history().recordCommit(commitStr, commitStr);
@@ -1091,6 +1144,7 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
         }
 
         if (isEscape) {
+            lastCommitWasAsciiSpace_ = false;
             if (!currentPreedit_.empty() || !romajiConverter_.pending().empty()) {
                 resetInternal();
                 return snapshot(true);
@@ -1104,6 +1158,23 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
         }
 
         if (!hasCtrl && !hasAlt && !hasTab && isPrintable) {
+            // 記号保護ルール:
+            // LikelyEnglish 状態での記号 (. / _ - ( ) :) は日本語記号へ変換せず半角 ASCII のまま連結する。
+            // LikelyJapanese / Ambiguous 状態での , . / - 等は 1 ビットも変えず RomajiConverter へ通す。
+            const bool isCodeSymbol =
+                (ev.ascii == '.' || ev.ascii == '/' || ev.ascii == '_' || ev.ascii == '-' ||
+                 ev.ascii == '(' || ev.ascii == ')' || ev.ascii == ':');
+            if (isCodeSymbol && (!currentPreedit_.empty() || !romajiConverter_.pending().empty())) {
+                const IntentEvaluation curIntent = evaluateCurrentIntent();
+                if (curIntent.intent == InputIntent::LikelyEnglish) {
+                    flushPendingAtCursor();
+                    rawInput_ += ev.ascii;
+                    const std::string sym(1, ev.ascii);
+                    insertUnitsAtCursor({{sym, sym, false}}, FLAG_NONE);
+                    updateInputtingSuggestions();
+                    return snapshot(true);
+                }
+            }
             rawInput_ += ev.ascii;
             auto res = romajiConverter_.feedWithUnits(ev.ascii);
             if (!res.units.empty()) {

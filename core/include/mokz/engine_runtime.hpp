@@ -28,6 +28,9 @@ public:
     // 英語名詞辞書 (en_dict.bin) の追加ゼロコピー読み込み（未存在／失敗時は英語注入無効のまま安全継続）
     bool loadEnDict(const std::filesystem::path& enDictPath);
 
+    // OOV 限定 BIO Tagger (bio_tagger.bin) の追加ゼロコピー読み込み（未存在／失敗時は安全フォールバック）
+    bool loadBioTagger(const std::filesystem::path& bioTaggerPath);
+
     // 学習履歴のみ初期化（辞書なし単体テスト用）
     void initHistoryOnly(const std::filesystem::path& userDataDir);
 

@@ -1,4 +1,5 @@
 #pragma once
+#include "bio_tagger.hpp"
 #include "dict_format.hpp"
 #include "en_dict_format.hpp"
 #include "kenlm4_format.hpp"
@@ -43,6 +44,7 @@ struct WordSegment {
 };
 
 static constexpr uint8_t kBeamFlagEnglish = 0x01u;
+static constexpr uint8_t kBeamFlagBioOov  = 0x02u;
 
 struct alignas(32) BeamNode {
     uint32_t token_idx;      // WordToken index (UINT32_MAX = BOS or OOV; when English = en_dict key ID)
@@ -70,7 +72,9 @@ struct Stage1Workspace {
 
     alignas(64) BeamNode arena[kMaxArenaNodes];
     alignas(64) BeamNode buckets[kMaxChars + 1][kBucketCap];
-    size_t arena_size = 0;
+    BioTaggerWorkspace   bio_ws;
+    size_t               arena_size       = 0;
+    uint64_t             bio_invoke_count = 0; // BIO Tagger 発動回数カウンタ（テスト検証用）
 };
 
 namespace detail {
@@ -332,6 +336,98 @@ public:
     uint32_t enDictEntryCount() const noexcept { return en_hdr_ ? en_hdr_->entry_count : 0u; }
     size_t enDictByteSize() const noexcept { return en_dict_bytes_; }
 
+    // bio_tagger.bin のゼロコピー mmap 読み込み（未存在／失敗時は OOV 救済のみ無効化し安全フォールバック）
+    bool initBioTagger(const std::filesystem::path& path) { return bio_tagger_.init(path); }
+    bool initBioTagger(const char* path_utf8) { return bio_tagger_.init(path_utf8); }
+    bool initBioTaggerFromMemory(const void* data, size_t size) noexcept {
+        return bio_tagger_.initFromMemory(data, size);
+    }
+    bool hasBioTagger() const noexcept { return bio_tagger_.isInitialized(); }
+    const BioTagger& bioTagger() const noexcept { return bio_tagger_; }
+
+    // Stage 5 UX 意図判定向けの軽量・ゼロヒープ en_dict 参照 API
+    struct EnLookupResult {
+        bool             found     = false;
+        uint8_t          tier      = 0;
+        uint8_t          flags     = 0;
+        int16_t          base_cost = 0;
+        size_t           match_len = 0;
+        std::string_view canonical{}; // string_pool 内ポインタ（空なら小文字キー同一）
+    };
+
+    // 完全一致検索（raw_ascii の大文字小文字を CASE_SENSITIVE_ONLY 判定に使用）
+    EnLookupResult lookupEnDictExact(std::string_view raw_ascii) const noexcept {
+        EnLookupResult res{};
+        if (!en_hdr_ || raw_ascii.empty() || raw_ascii.size() > 32) return res;
+        char lower_buf[32];
+        bool has_upper = false;
+        for (size_t i = 0; i < raw_ascii.size(); ++i) {
+            const unsigned char c = static_cast<unsigned char>(raw_ascii[i]);
+            if (c >= 'A' && c <= 'Z') {
+                has_upper = true;
+                lower_buf[i] = static_cast<char>(c - 'A' + 'a');
+            } else {
+                lower_buf[i] = static_cast<char>(c);
+            }
+        }
+        marisa::Agent ag;
+        ag.set_query(lower_buf, raw_ascii.size());
+        if (!en_trie_.lookup(ag)) return res;
+        const uint32_t kid = static_cast<uint32_t>(ag.key().id());
+        if (kid >= en_hdr_->entry_count) return res;
+        const EnDictEntry& ent = en_entries_[kid];
+        if ((ent.flags & kEnFlagCaseSensitiveOnly) != 0u && !has_upper) return res;
+        res.found     = true;
+        res.tier      = ent.tier;
+        res.flags     = ent.flags;
+        res.base_cost = ent.base_cost;
+        res.match_len = raw_ascii.size();
+        if (ent.canonical_offset != kEnDictCanonicalSameAsKey && ent.canonical_offset < en_str_pool_sz_) {
+            res.canonical = std::string_view(en_str_pool_ + ent.canonical_offset);
+        }
+        return res;
+    }
+
+    // 最長プレフィックス検索（Tier 1 限定オプション付き: MixedEnJaPreview 判定用）
+    EnLookupResult lookupEnDictLongestPrefix(std::string_view raw_ascii, bool tier1_only = false) const noexcept {
+        EnLookupResult best{};
+        if (!en_hdr_ || raw_ascii.empty()) return best;
+        char lower_buf[32];
+        const size_t copy_len = std::min<size_t>(raw_ascii.size(), sizeof(lower_buf));
+        for (size_t i = 0; i < copy_len; ++i) {
+            const unsigned char c = static_cast<unsigned char>(raw_ascii[i]);
+            lower_buf[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
+        }
+        marisa::Agent ag;
+        ag.set_query(lower_buf, copy_len);
+        while (en_trie_.common_prefix_search(ag)) {
+            const size_t mlen = ag.key().length();
+            const uint32_t kid = static_cast<uint32_t>(ag.key().id());
+            if (kid >= en_hdr_->entry_count) continue;
+            const EnDictEntry& ent = en_entries_[kid];
+            if (tier1_only && ent.tier != kEnDictTier1Safe) continue;
+            if ((ent.flags & kEnFlagCaseSensitiveOnly) != 0u) {
+                bool has_upper = false;
+                for (size_t i = 0; i < mlen; ++i) {
+                    if (raw_ascii[i] >= 'A' && raw_ascii[i] <= 'Z') { has_upper = true; break; }
+                }
+                if (!has_upper) continue;
+            }
+            if (mlen >= best.match_len) {
+                best.found     = true;
+                best.tier      = ent.tier;
+                best.flags     = ent.flags;
+                best.base_cost = ent.base_cost;
+                best.match_len = mlen;
+                best.canonical = (ent.canonical_offset != kEnDictCanonicalSameAsKey &&
+                                  ent.canonical_offset < en_str_pool_sz_)
+                                     ? std::string_view(en_str_pool_ + ent.canonical_offset)
+                                     : std::string_view{};
+            }
+        }
+        return best;
+    }
+
     bool isInitialized() const noexcept {
         return dict_hdr_ != nullptr && lm_hdr_ != nullptr;
     }
@@ -438,8 +534,12 @@ public:
         char_offsets[n_chars] = yomi.size();
         if (n_chars == 0) return;
 
-        const bool use_en_dict = (en_hdr_ != nullptr && align != nullptr &&
-                                  align->isValid() && align->meta_count == static_cast<size_t>(n_chars));
+        const bool has_valid_align = (align != nullptr && align->isValid() &&
+                                      align->meta_count == static_cast<size_t>(n_chars));
+        const bool use_en_dict     = (en_hdr_ != nullptr && has_valid_align);
+        const bool can_use_bio     = (bio_tagger_.isInitialized() && has_valid_align);
+        const EnAlignmentView* active_align = (use_en_dict || can_use_bio) ? align : nullptr;
+        int        en_pos0_max_end = 0;
 
         // 2. Arena と各文字位置の仮説リングバッファ初期化（ヒープ確保済み ws を利用）
         ws.arena_size = 0;
@@ -479,7 +579,7 @@ public:
             if (pos > 0 && bucket_sz[pos] > 0) {
                 finalizePositionBeam(ws, ws.buckets[pos], bucket_sz[pos], pos,
                                      active_start[pos], active_count[pos],
-                                     use_en_dict ? align : nullptr);
+                                     active_align);
             }
 
             const uint16_t b_start = active_start[pos];
@@ -684,6 +784,9 @@ public:
                                             });
                                             ++pushed;
                                         }
+                                        if (pushed > 0 && pos == 0 && bridge_end > en_pos0_max_end) {
+                                            en_pos0_max_end = bridge_end;
+                                        }
                                         break;
                                     }
                                 }
@@ -747,6 +850,65 @@ public:
                                 next_depth, kBeamFlagEnglish,
                                 static_cast<uint8_t>(std::min<size_t>(en_raw_len, 255u)), 0
                             });
+                            if (pos == 0 && end_char > en_pos0_max_end) {
+                                en_pos0_max_end = end_char;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // --- [B2. OOV 限定 BIO Tagger 並列エッジ注入（ローマ字破綻/識別子あり かつ en_dict 未カバー時のみ発動）] ---
+            if (pos == 0 && can_use_bio && align->raw_size >= 4 && align->raw_size <= kBioTaggerMaxLen) {
+                int first_oov_char = -1;
+                for (int ci = 0; ci < n_chars; ++ci) {
+                    const auto& m = align->meta[ci];
+                    bool has_ident_sym = false;
+                    for (size_t ri = m.raw_start; ri < m.raw_end && ri < align->raw_size; ++ri) {
+                        if (align->raw_ascii[ri] == '_') { has_ident_sym = true; break; }
+                    }
+                    if ((m.flags & EnAlignmentView::kFlagRomajiBroken) != 0u || has_ident_sym) {
+                        first_oov_char = ci;
+                        break;
+                    }
+                }
+                // 純日本語 (first_oov_char < 0) および en_dict カバー済み語 (en_pos0_max_end > first_oov_char) は
+                // 推論関数自体を一切呼ばない（0回厳守）
+                if (first_oov_char >= 0 && en_pos0_max_end <= first_oov_char) {
+                    ++ws.bio_invoke_count;
+                    const BioPrediction pred = bio_tagger_.predictBoundary(
+                        ws.bio_ws, std::string_view(align->raw_ascii, align->raw_size), 0.75f);
+                    if (pred.valid && pred.split_raw_offset >= 2 && pred.split_raw_offset < align->raw_size) {
+                        const size_t k_raw = pred.split_raw_offset;
+                        int end_char = 1;
+                        while (end_char < n_chars &&
+                               static_cast<size_t>(align->meta[end_char - 1].raw_end) < k_raw) {
+                            ++end_char;
+                        }
+                        while (end_char < n_chars &&
+                               !align->isValidBoundary(static_cast<size_t>(end_char)) &&
+                               static_cast<size_t>(align->meta[end_char - 1].raw_end) == k_raw) {
+                            ++end_char;
+                        }
+                        if (end_char > 0 && end_char < n_chars &&
+                            align->isValidBoundary(static_cast<size_t>(end_char)) &&
+                            static_cast<size_t>(align->meta[end_char - 1].raw_end) == k_raw &&
+                            !align->hasRomajiBrokenInRange(static_cast<size_t>(end_char), static_cast<size_t>(n_chars))) {
+                            bool cross = false;
+                            if (forced_boundaries) {
+                                for (int fb : *forced_boundaries) {
+                                    if (0 < fb && end_char > fb) { cross = true; break; }
+                                }
+                            }
+                            if (!cross) {
+                                const int32_t bio_cost = getPosCost(0, kEnNounPosId) + 3200;
+                                push_to_bucket(end_char, BeamNode{
+                                    UINT32_MAX, 0, bio_cost, {0, 0, 0},
+                                    kEnNounPosId, 0, static_cast<uint8_t>(end_char),
+                                    1, static_cast<uint8_t>(kBeamFlagEnglish | kBeamFlagBioOov),
+                                    static_cast<uint8_t>(std::min<size_t>(k_raw, 255u)), 0
+                                });
+                            }
                         }
                     }
                 }
@@ -866,7 +1028,7 @@ public:
         if (bucket_sz[n_chars] > 0) {
             finalizePositionBeam(ws, ws.buckets[n_chars], bucket_sz[n_chars], n_chars,
                                  active_start[n_chars], active_count[n_chars],
-                                 use_en_dict ? align : nullptr);
+                                 active_align);
         }
 
         // 4. EOS 連接評価 ＆ Top-N 文字列パス復元 (重複表記排除つき)
@@ -935,9 +1097,10 @@ public:
                             seg.surface      = std::string(en_sv);
                             seg.left_pos_id  = kEnNounPosId;
                             seg.right_pos_id = kEnNounPosId;
-                            seg.cost         = (bn.token_idx < en_hdr_->entry_count)
+                            seg.cost         = ((bn.flags & kBeamFlagBioOov) == 0u &&
+                                                en_hdr_ != nullptr && bn.token_idx < en_hdr_->entry_count)
                                                    ? en_entries_[bn.token_idx].base_cost
-                                                   : 3500;
+                                                   : 3200;
                         } else if (bn.token_idx == UINT32_MAX) {
                             seg.surface      = seg.yomi;
                             seg.left_pos_id  = bn.right_pos_id;
@@ -1138,6 +1301,20 @@ private:
         char* scratch,
         size_t scratch_cap
     ) const noexcept {
+        // BIO Tagger OOV 注入ノード: 生 ASCII 原表記をそのままゼロコピー返却（大文字・_ 保持）
+        if ((node.flags & kBeamFlagBioOov) != 0u) {
+            if (align == nullptr || !align->isValid() ||
+                node.start_char >= align->meta_count || node.end_char == 0 ||
+                node.end_char > align->meta_count) {
+                return {};
+            }
+            const size_t rs = align->meta[node.start_char].raw_start;
+            const size_t re = (node.en_raw_len > 0)
+                                  ? std::min<size_t>(rs + node.en_raw_len, align->raw_size)
+                                  : static_cast<size_t>(align->meta[node.end_char - 1].raw_end);
+            if (rs > re || re > align->raw_size) return {};
+            return std::string_view(align->raw_ascii + rs, re - rs);
+        }
         if (en_hdr_ == nullptr || node.token_idx >= en_hdr_->entry_count) {
             return {};
         }
@@ -1289,6 +1466,7 @@ private:
     void resetState() noexcept {
         resetPointers();
         resetEnDict();
+        bio_tagger_.reset();
         dict_file_.close();
         lm_file_.close();
     }
@@ -1296,6 +1474,7 @@ private:
     MappedFile dict_file_;
     MappedFile lm_file_;
     MappedFile en_dict_file_;
+    BioTagger  bio_tagger_;
 
     const DictHeader*     dict_hdr_      = nullptr;
     marisa::Trie          trie_;
