@@ -1,0 +1,117 @@
+# fcitx5-mokz English Proper-Noun & Technical Dictionary Binary Format Specification
+# Target consumer: hp_ime::Stage1Engine (zero-copy mmap, Stage 4)
+
+format:
+  name: en_dict.bin
+  magic: "MOKZENDC"
+  version: 1
+  endianness: little
+  section_alignment_bytes: 64
+  design_reference: third_party/hp-ime/include/dict_format.hpp
+
+layout:
+  description: >
+    All sections start on 64-byte boundaries (align64). The file can be memory-mapped
+    directly and queried without deserialization or heap allocation.
+  sections:
+    - name: header
+      offset: 0
+      size_bytes: 64
+      alignment: 64
+      description: Fixed 64-byte EnDictHeader (alignas(64), zero implicit padding).
+    - name: marisa_trie
+      offset: header.marisa_offset
+      size_bytes: header.marisa_size
+      alignment: 64
+      description: >
+        Serialized MARISA-Trie (libmarisa) storing unique lowercase-normalized ASCII keys.
+        Supports marisa::Trie::map(), common_prefix_search(), and lookup().
+        Each key ID (0 <= id < header.entry_count) directly indexes entry_table[id].
+    - name: entry_table
+      offset: header.entry_table_offset
+      size_bytes: "header.entry_count * header.entry_stride"
+      alignment: 64
+      description: Contiguous array of EnDictEntry structs indexed by MARISA key ID.
+    - name: string_pool
+      offset: header.string_pool_offset
+      size_bytes: header.string_pool_size
+      alignment: 64
+      description: >
+        NUL-terminated UTF-8/ASCII canonical surface strings (e.g., "GitHub", "TypeScript", "NAT")
+        for truecase restoration. Entries whose canonical form equals the lowercase trie key use
+        canonical_offset == 0xFFFFFFFF to save space.
+
+structs:
+  EnDictHeader:
+    size_bytes: 64
+    alignment_bytes: 64
+    fields:
+      - { name: magic,              type: "char[8]",  offset: 0,  size: 8, desc: 'Fixed magic "MOKZENDC"' }
+      - { name: version,            type: uint32_t,   offset: 8,  size: 4, desc: "Format version (currently 1)" }
+      - { name: entry_count,        type: uint32_t,   offset: 12, size: 4, desc: "Total entries (equals MARISA key count)" }
+      - { name: marisa_offset,      type: uint64_t,   offset: 16, size: 8, desc: "64B-aligned byte offset to MARISA-Trie blob" }
+      - { name: marisa_size,        type: uint32_t,   offset: 24, size: 4, desc: "MARISA-Trie blob byte size" }
+      - { name: entry_stride,       type: uint32_t,   offset: 28, size: 4, desc: "sizeof(EnDictEntry) == 8" }
+      - { name: entry_table_offset, type: uint64_t,   offset: 32, size: 8, desc: "64B-aligned byte offset to EnDictEntry array" }
+      - { name: string_pool_offset, type: uint64_t,   offset: 40, size: 8, desc: "64B-aligned byte offset to canonical string pool" }
+      - { name: string_pool_size,   type: uint32_t,   offset: 48, size: 4, desc: "Byte size of string pool" }
+      - { name: tier1_count,        type: uint32_t,   offset: 52, size: 4, desc: "Number of Tier 1 (SAFE_EN) entries" }
+      - { name: tier2_count,        type: uint32_t,   offset: 56, size: 4, desc: "Number of Tier 2 (AMBIGUOUS_EN) entries" }
+      - { name: reserved,           type: uint32_t,   offset: 60, size: 4, desc: "Reserved (0)" }
+
+  EnDictEntry:
+    size_bytes: 8
+    alignment_bytes: 4
+    fields:
+      - { name: canonical_offset, type: uint32_t, offset: 0, size: 4, desc: "Byte offset in string_pool, or 0xFFFFFFFF if identical to lowercase key" }
+      - { name: tier,             type: uint8_t,  offset: 4, size: 1, desc: "1 = TIER1_SAFE_EN, 2 = TIER2_AMBIGUOUS_EN" }
+      - { name: flags,            type: uint8_t,  offset: 5, size: 1, desc: "Bitmask of EnDictFlags" }
+      - { name: base_cost,        type: int16_t,  offset: 6, size: 2, desc: "Base emission cost for Stage 1 lattice" }
+
+constants:
+  CANONICAL_SAME_AS_KEY: 0xFFFFFFFF
+
+  tiers:
+    TIER1_SAFE_EN:
+      value: 1
+      cost_range: [2000, 4500]
+      description: >
+        Unambiguous English proper nouns, tech terms, or >=4-char English words that either
+        contain illegal Japanese romaji patterns or do not collide with Japanese readings/syllables.
+    TIER2_AMBIGUOUS_EN:
+      value: 2
+      cost_range: [7500, 11000]
+      description: >
+        Valid-romaji English words that may collide with Japanese vocabulary (e.g., sudo, make,
+        take, note, node, code, piano, potato). Compete only in the Stage 1 lattice with a higher
+        initial cost so Japanese wins unless supported by KenLM context or exact-match bonus.
+
+  flags:
+    CASE_SENSITIVE_ONLY:
+      bit: 0x01
+      description: >
+        Entry MUST NOT fire on all-lowercase input. Input substring must contain at least one
+        uppercase letter (or match canonical case) to activate. Used for 2-3 char abbreviations
+        (OS, AI, UI, NAT, API, etc.) and romaji-colliding acronyms.
+    ALLOW_SUFFIX_PARTICLE:
+      bit: 0x02
+      description: >
+        Entry may be followed directly by Japanese particles in mixed input
+        (e.g., githubni -> GitHub + に, typescriptde -> TypeScript + で).
+    HAS_UPPERCASE_CANONICAL:
+      bit: 0x04
+      description: >
+        Canonical surface differs from lowercase key (canonical_offset != 0xFFFFFFFF).
+    CLI_OR_TECH_TERM:
+      bit: 0x08
+      description: >
+        Entry originates from CLI command list (tldr-pages), technical proper nouns, or IT lexicon.
+
+lookup_semantics:
+  - Query input is normalized to lowercase ASCII for MARISA-Trie common_prefix_search / lookup.
+  - For each matched key ID, inspect entry = entry_table[id].
+  - If (entry.flags & CASE_SENSITIVE_ONLY) != 0:
+      Reject the candidate if the corresponding raw input slice contains no uppercase ASCII letters.
+  - Restore surface string:
+      If entry.canonical_offset == 0xFFFFFFFF, surface = matched lowercase key;
+      else surface = C-string at (string_pool + entry.canonical_offset).
