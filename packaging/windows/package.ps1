@@ -108,6 +108,20 @@ try {
         Copy-Item -LiteralPath $connPath -Destination (Join-Path $stageDataDir "connection.bin") -Force
     }
 
+    # 第2〜6段 新設 v2 アセット (dict_tools/ を正とし、不在時のみ $resolvedDataDir へフォールバック)
+    $dictToolsDir = Join-Path $repoRoot "dict_tools"
+    foreach ($v2Asset in @("en_dict.bin", "bio_tagger.bin", "reranker_v2.bin")) {
+        $srcFromRepo = Join-Path $dictToolsDir $v2Asset
+        $srcFromData = Join-Path $resolvedDataDir $v2Asset
+        if (Test-Path -LiteralPath $srcFromRepo) {
+            Copy-Item -LiteralPath $srcFromRepo -Destination (Join-Path $stageDataDir $v2Asset) -Force
+        } elseif (Test-Path -LiteralPath $srcFromData) {
+            Copy-Item -LiteralPath $srcFromData -Destination (Join-Path $stageDataDir $v2Asset) -Force
+        } else {
+            throw "必須 v2 アセットが見つかりません: $v2Asset (dict_tools/ または $resolvedDataDir)"
+        }
+    }
+
     # ルート構成の厳格検証（install.bat, uninstall.bat, README.txt の 3 ファイル + bin/ のみ）
     $rootFiles = @(Get-ChildItem -LiteralPath $stageDir -File | Select-Object -ExpandProperty Name | Sort-Object)
     $expectedRootFiles = @("install.bat", "README.txt", "uninstall.bat") | Sort-Object

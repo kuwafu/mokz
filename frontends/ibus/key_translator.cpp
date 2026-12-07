@@ -41,7 +41,8 @@ void appendSplitPaths(std::string_view colonList,
 
 mokz::KeyEvent translateIBusKey(std::uint32_t keyval,
                                 std::uint32_t keycode,
-                                std::uint32_t state) noexcept {
+                                std::uint32_t state,
+                                bool          tabHeld) noexcept {
     (void)keycode;
 
     mokz::KeyEvent ev;
@@ -172,15 +173,25 @@ mokz::KeyEvent translateIBusKey(std::uint32_t keyval,
     }
 
     if (keyval >= kKeyKP0 && keyval <= kKeyKP9) {
+        const char digit = static_cast<char>('0' + (keyval - kKeyKP0));
+        if (tabHeld && !ev.hasShift() && !ev.hasCtrl() && !ev.hasAlt() &&
+            digit >= '1' && digit <= '9') {
+            ev.modifiers |= mokz::KeyMod_Tab;
+        }
         ev.code  = mokz::KeyCode::PrintableAscii;
-        ev.ascii = static_cast<char>('0' + (keyval - kKeyKP0));
+        ev.ascii = digit;
         return ev;
     }
 
     // 印字可能 ASCII (0x21..0x7E; 0x20 は kKeySpace で処理済み)
     if (keyval >= 0x21u && keyval <= 0x7Eu) {
+        const char ch = static_cast<char>(keyval);
+        if (tabHeld && !ev.hasShift() && !ev.hasCtrl() && !ev.hasAlt() &&
+            ch >= '1' && ch <= '9') {
+            ev.modifiers |= mokz::KeyMod_Tab;
+        }
         ev.code  = mokz::KeyCode::PrintableAscii;
-        ev.ascii = static_cast<char>(keyval);
+        ev.ascii = ch;
         return ev;
     }
 

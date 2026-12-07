@@ -130,9 +130,11 @@ try {
         }
         Copy-Item -LiteralPath $modelSrc -Destination (Join-Path $destDataDir $model) -Force
     }
-    $connSrc = Join-Path $srcDataDir "connection.bin"
-    if (Test-Path -LiteralPath $connSrc) {
-        Copy-Item -LiteralPath $connSrc -Destination (Join-Path $destDataDir "connection.bin") -Force
+    foreach ($optModel in @("connection.bin", "en_dict.bin", "bio_tagger.bin", "reranker_v2.bin")) {
+        $optModelSrc = Join-Path $srcDataDir $optModel
+        if (Test-Path -LiteralPath $optModelSrc) {
+            Copy-Item -LiteralPath $optModelSrc -Destination (Join-Path $destDataDir $optModel) -Force
+        }
     }
 
     # コピー先に引き継がれた Zone.Identifier (Mark of the Web) を念のため再解除する

@@ -105,6 +105,7 @@ struct _IBusMokzEngine {
     gboolean           preedit_visible;
     gboolean           lookup_visible;
     gboolean           aux_visible;
+    gboolean           tab_held;
 };
 
 struct _IBusMokzEngineClass {
@@ -277,10 +278,21 @@ gboolean ibus_mokz_engine_process_key_event(IBusEngine* engine,
                                             guint       state) {
     IBusMokzEngine* self = IBUS_MOKZ_ENGINE(engine);
     if (!self || !self->session) return FALSE;
-    if ((state & IBUS_RELEASE_MASK) != 0u) return FALSE;
+    if ((state & IBUS_RELEASE_MASK) != 0u) {
+        if (keyval == IBUS_KEY_Tab || keyval == IBUS_KEY_KP_Tab ||
+            keyval == IBUS_KEY_ISO_Left_Tab) {
+            self->tab_held = FALSE;
+        }
+        return FALSE;
+    }
+
+    if (keyval == IBUS_KEY_Tab || keyval == IBUS_KEY_KP_Tab) {
+        self->tab_held = TRUE;
+    }
 
     try {
-        const mokz::KeyEvent ev = mokz::ibus_fe::translateIBusKey(keyval, keycode, state);
+        const mokz::KeyEvent ev = mokz::ibus_fe::translateIBusKey(
+            keyval, keycode, state, self->tab_held != FALSE);
         if (ev.code == mokz::KeyCode::Unknown) {
             return FALSE;
         }
@@ -324,6 +336,7 @@ void ibus_mokz_engine_focus_in(IBusEngine* engine) {
 void ibus_mokz_engine_focus_out(IBusEngine* engine) {
     IBusMokzEngine* self = IBUS_MOKZ_ENGINE(engine);
     if (self && self->session) {
+        self->tab_held = FALSE;
         try {
             // IBUS_ENGINE_PREEDIT_COMMIT によりフォーカス喪失時のプレエディット確定は
             // IBus / クライアント側で実行されるため、二重確定を防ぎつつセッションと左文脈を安全に初期化する。
@@ -343,6 +356,7 @@ void ibus_mokz_engine_focus_out(IBusEngine* engine) {
 void ibus_mokz_engine_reset(IBusEngine* engine) {
     IBusMokzEngine* self = IBUS_MOKZ_ENGINE(engine);
     if (self && self->session) {
+        self->tab_held = FALSE;
         try {
             const auto out = self->session->reset();
             renderSessionOutput(self, out);
@@ -366,6 +380,7 @@ void ibus_mokz_engine_enable(IBusEngine* engine) {
 void ibus_mokz_engine_disable(IBusEngine* engine) {
     IBusMokzEngine* self = IBUS_MOKZ_ENGINE(engine);
     if (self && self->session) {
+        self->tab_held = FALSE;
         try {
             const auto out = self->session->commitOnDeactivate();
             renderSessionOutput(self, out);
@@ -461,6 +476,7 @@ static void ibus_mokz_engine_init(IBusMokzEngine* self) {
     self->preedit_visible   = FALSE;
     self->lookup_visible    = FALSE;
     self->aux_visible       = FALSE;
+    self->tab_held          = FALSE;
 
     if (self->table) {
         g_object_ref_sink(self->table);

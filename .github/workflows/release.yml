@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.1.2)'
+        description: 'Release tag (e.g. v2.0.0-exp.1)'
         required: true
         type: string
 
@@ -15,13 +15,13 @@ permissions:
   contents: write
 
 env:
-  # 辞書・言語モデルデータ（160万語 MARISA-trie / KenLM / Neural Reranker）の不変アーカイブ
+  # ベース辞書・言語モデルデータ（160万語 MARISA-trie / KenLM / GRU Reranker）の不変アーカイブ
   MODEL_ARCHIVE_URL: "https://github.com/kuwafu/mokz/releases/download/v1.0.1/fcitx5-mokz-v1.0.1-x86_64.tar.gz"
   MODEL_ARCHIVE_SHA256: "b29fc0959126e2d9a16c435a9a8e5798058eaaf6086925ad3948cbd04d43dc3c"
 
 jobs:
   build-linux:
-    name: Build Linux Release Assets (x86_64 tar.gz / source tar.gz / amd64 .deb)
+    name: Build Linux Release Assets (Fcitx5 + IBus x86_64 tar.gz / source tar.gz / amd64 .deb)
     runs-on: ubuntu-latest
     container:
       image: ubuntu:22.04
@@ -41,6 +41,8 @@ jobs:
             pkg-config \
             libfcitx5core-dev \
             fcitx5 \
+            libibus-1.0-dev \
+            libglib2.0-dev \
             curl \
             ca-certificates \
             tar \
@@ -97,17 +99,35 @@ jobs:
           test -f "$BIN_TAR"
           test -f "$SRC_TAR"
 
-          # ソースアーカイブの内容検証（CMakeLists.txt, core, frontends/fcitx5, frontends/windows, data）
-          tar -tzf "$SRC_TAR" | grep -F "fcitx5-mokz-v${VERSION}-source/CMakeLists.txt" >/dev/null
-          tar -tzf "$SRC_TAR" | grep -F "fcitx5-mokz-v${VERSION}-source/frontends/fcitx5/CMakeLists.txt" >/dev/null
-          tar -tzf "$SRC_TAR" | grep -F "fcitx5-mokz-v${VERSION}-source/frontends/windows/ipc/CMakeLists.txt" >/dev/null
-          tar -tzf "$SRC_TAR" | grep -F "fcitx5-mokz-v${VERSION}-source/data/dict.bin" >/dev/null
+          # バイナリアーカイブ内容検証（Fcitx5 + IBus + 全 6 アセット）
+          BIN_LIST="$(tar -tzf "$BIN_TAR")"
+          echo "$BIN_LIST" | grep -F "fcitx5-mokz-v${VERSION}-x86_64/libmokz.so" >/dev/null
+          echo "$BIN_LIST" | grep -F "fcitx5-mokz-v${VERSION}-x86_64/ibus/ibus-engine-mokz" >/dev/null
+          echo "$BIN_LIST" | grep -F "fcitx5-mokz-v${VERSION}-x86_64/ibus/mokz.xml" >/dev/null
+          for f in dict.bin kenlm.binary reranker.bin en_dict.bin bio_tagger.bin reranker_v2.bin; do
+            echo "$BIN_LIST" | grep -F "fcitx5-mokz-v${VERSION}-x86_64/data/${f}" >/dev/null
+          done
+
+          # ソースアーカイブ内容検証
+          SRC_LIST="$(tar -tzf "$SRC_TAR")"
+          echo "$SRC_LIST" | grep -F "fcitx5-mokz-v${VERSION}-source/CMakeLists.txt" >/dev/null
+          echo "$SRC_LIST" | grep -F "fcitx5-mokz-v${VERSION}-source/frontends/fcitx5/CMakeLists.txt" >/dev/null
+          echo "$SRC_LIST" | grep -F "fcitx5-mokz-v${VERSION}-source/frontends/ibus/CMakeLists.txt" >/dev/null
+          echo "$SRC_LIST" | grep -F "fcitx5-mokz-v${VERSION}-source/frontends/windows/ipc/CMakeLists.txt" >/dev/null
+          for f in dict.bin kenlm.binary reranker.bin en_dict.bin bio_tagger.bin reranker_v2.bin; do
+            echo "$SRC_LIST" | grep -F "fcitx5-mokz-v${VERSION}-source/data/${f}" >/dev/null
+          done
 
           # .deb パッケージ生成 & 検証
           ./packaging/deb/build-deb.sh --version "${VERSION}" --archive "$BIN_TAR" --output "$DEB_PKG"
           dpkg-deb --info "$DEB_PKG"
-          dpkg-deb --contents "$DEB_PKG" | grep -F "./usr/lib/x86_64-linux-gnu/fcitx5/libmokz.so" >/dev/null
-          dpkg-deb --contents "$DEB_PKG" | grep -F "./usr/share/fcitx5/mokz/dict.bin" >/dev/null
+          DEB_LIST="$(dpkg-deb --contents "$DEB_PKG")"
+          echo "$DEB_LIST" | grep -F "./usr/lib/x86_64-linux-gnu/fcitx5/libmokz.so" >/dev/null
+          echo "$DEB_LIST" | grep -F "./usr/libexec/ibus-engine-mokz" >/dev/null
+          echo "$DEB_LIST" | grep -F "./usr/share/ibus/component/mokz.xml" >/dev/null
+          for f in dict.bin kenlm.binary reranker.bin en_dict.bin bio_tagger.bin reranker_v2.bin; do
+            echo "$DEB_LIST" | grep -F "./usr/share/fcitx5/mokz/${f}" >/dev/null
+          done
 
           ls -lh dist/
 
@@ -122,7 +142,7 @@ jobs:
           if-no-files-found: error
 
   build-windows:
-    name: Build Windows x64 Release ZIP (TSF x64/x86 + Server)
+    name: Build Windows x64 Release ZIP (TSF x64/x86 + Server + v2 Assets)
     runs-on: windows-latest
 
     steps:
@@ -145,6 +165,7 @@ jobs:
           cmake -B build-win64 -A x64 `
             -DMOKZ_BUILD_CORE=ON `
             -DMOKZ_BUILD_FCITX5=OFF `
+            -DMOKZ_BUILD_IBUS=OFF `
             -DMOKZ_BUILD_IPC=ON `
             -DMOKZ_BUILD_WIN_SERVER=ON `
             -DMOKZ_BUILD_WIN_CLI=ON `
@@ -159,6 +180,7 @@ jobs:
           cmake -B build-win32 -A Win32 `
             -DMOKZ_BUILD_CORE=OFF `
             -DMOKZ_BUILD_FCITX5=OFF `
+            -DMOKZ_BUILD_IBUS=OFF `
             -DMOKZ_BUILD_IPC=ON `
             -DMOKZ_BUILD_WIN_SERVER=OFF `
             -DMOKZ_BUILD_WIN_CLI=ON `
@@ -222,8 +244,13 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
           fi
           VERSION="${TAG#v}"
+          IS_PRERELEASE="false"
+          if [[ "$TAG" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
 
       - name: Download Linux release artifacts
         uses: actions/download-artifact@v4
@@ -237,7 +264,7 @@ jobs:
           name: windows-release-assets
           path: release-assets
 
-      - name: Verify all 4 release assets exist
+      - name: Verify all release assets and generate SHA256SUMS.txt
         run: |
           set -euo pipefail
           VERSION="${{ steps.meta.outputs.version }}"
@@ -246,6 +273,16 @@ jobs:
           test -f "release-assets/fcitx5-mokz-v${VERSION}-source.tar.gz"
           test -f "release-assets/fcitx5-mokz-v${VERSION}-x86_64.tar.gz"
           test -f "release-assets/fcitx5-mokz_${VERSION}_amd64.deb"
+          (
+            cd release-assets
+            sha256sum \
+              "fcitx5-mokz-v${VERSION}-windows-x64.zip" \
+              "fcitx5-mokz-v${VERSION}-x86_64.tar.gz" \
+              "fcitx5-mokz_${VERSION}_amd64.deb" \
+              "fcitx5-mokz-v${VERSION}-source.tar.gz" \
+              > SHA256SUMS.txt
+          )
+          cat release-assets/SHA256SUMS.txt
 
       - name: Generate release notes and publish GitHub Release
         env:
@@ -255,62 +292,78 @@ jobs:
           set -euo pipefail
           TAG="${{ steps.meta.outputs.tag }}"
           VERSION="${{ steps.meta.outputs.version }}"
+          IS_PRERELEASE="${{ steps.meta.outputs.prerelease }}"
 
           cat > release-notes.md <<'EOF'
-          ### 環境別ダウンロード早見表
+          ### ダウンロード一覧 (__TAG__)
 
-          | 対象環境 | ダウンロードファイル | 備考 |
+          | 対象環境 | ダウンロードファイル | 内容 |
           | --- | --- | --- |
-          | **Windows 10 / 11 (x64)** | `fcitx5-mokz-v__VERSION__-windows-x64.zip` | 解凍後 `install.bat` をダブルクリックで自動導入（x64/x86 TSF + 辞書同梱） |
-          | **Linux 汎用 (Fedora / Ubuntu / Arch / x86_64)** | `fcitx5-mokz-v__VERSION__-x86_64.tar.gz` | ビルド済みバイナリ + 辞書同梱（`sudo ./install.sh`） |
-          | **Ubuntu / Debian 系 (amd64)** | `fcitx5-mokz___VERSION___amd64.deb` | `sudo apt install ./fcitx5-mokz___VERSION___amd64.deb` |
-          | **Linux ソースコード版（ローカルビルド）** | `fcitx5-mokz-v__VERSION__-source.tar.gz` | marisa-trie ソース + 辞書同梱（`sudo ./build_and_install.sh`） |
+          | **Windows 10 / 11 (x64)** | `fcitx5-mokz-v__VERSION__-windows-x64.zip` | x64/x86 TSF DLL + `mokz_server.exe` + 全辞書・v2 モデル同梱（展開後 `install.bat`） |
+          | **Linux 汎用 (Fedora / Ubuntu / Arch / x86_64)** | `fcitx5-mokz-v__VERSION__-x86_64.tar.gz` | Fcitx5 (`libmokz.so`) + IBus (`ibus-engine-mokz`, `mokz.xml`) + 全辞書・v2 モデル同梱（`sudo ./install.sh`） |
+          | **Ubuntu / Debian 系 (amd64)** | `fcitx5-mokz___VERSION___amd64.deb` | Fcitx5 + IBus + 全辞書・v2 モデル同梱（`sudo apt install ./fcitx5-mokz___VERSION___amd64.deb`） |
+          | **Linux ソースコード版** | `fcitx5-mokz-v__VERSION__-source.tar.gz` | ソース一式 + `marisa-trie` + 全辞書・v2 モデル同梱（`sudo ./build_and_install.sh`） |
+          | **チェックサム** | `SHA256SUMS.txt` | 全配布パッケージの SHA-256 チェックサム |
 
           ---
 
-          ### 主な変更点 (__TAG__)
+          ### 再構築概要（v1 ベースライン → 第1〜9段）
 
-          * **Shift + 大文字による一時英語入力モードと大文字起点の日英自動境界判別 (#8 / #9)**: 入力中・変換中・予測選択中のいずれからでも `Shift + 英字 (A-Z)` で直前の未確定日本語文を保持したまま一時英語入力モードへ切り替えられるようにし、さらに大文字起点の英語語幹と後続日本語ローマ字の境界（例: `GitHubwo` → `GitHubを`、`Windowsnosettei` → `Windowsの設定`）を自動判別して日本語入力・変換へシームレスに移行できるようにしました。
-          * **数詞・助数詞および複数桁の漢数字変換を改善 (#10)**: 組み込み `NumberConverter` を追加し、`いちわ`・`にわ`・`さんわ` 等の変換で `一羽`・`二羽`・`三羽` などの漢数字＋助数詞候補を上位に生成・ランクインさせるとともに、`一万五千七百` 等の複数桁漢数字を一括変換できるようにしました。
-          * **括弧・記号類の変換候補を拡充 (#11)**: 組み込み `SymbolDict` を追加し、`かっこ`・`にじゅうかぎかっこ`・`きごう`・`「` 等から `『』`・`【】`・`〈〉`・`《》`・`〔〕`・`・`・`※`・`〒` などの記号類を直接変換できるようにしました。
-          * **管理者権限の Windows 11 モダンアプリでの「半角/全角」トグル対応 (#13)**: タスクマネージャー検索バーや管理者メモ帳など `GUID_COMPARTMENT_EMPTYCONTEXT` が立つ WinUI 3 / XAML Islands 環境でも「半角/全角」キーによる日本語⇔英数トグルが動作するように改善しました。
-          * **未確定状態での単体数字キー誤選択の廃止と `Tab + 1〜9` 同時押し候補選択への統一 (#14)**: 入力中・変換中の単体数字キーは通常の数字入力として扱い、予測・変換候補の番号選択は `Tab + 1〜9` 同時押しでのみ発動する仕様へ統一しました。
-          * **候補ウィンドウのコンパクトな複数列グリッド展開（最大 4列×9行）と「単漢字...」専用枠分離 (#15)**: 通常候補リストへの単漢字一括展開を廃止して末尾に「単漢字...」専用枠を分離し、展開時や 2 列目以降へ進んだ際はコンパクトな複数列グリッド（最大 4列×9行・選択列のみ 1〜9 番号表示・`←` / `→` キーでの列移動対応）で表示するようにしました。
-          * **パフォーマンス計測用ベンチマーク CLI（`mokz_bench`）追加と IPC v1 互換性維持**: x86 SIMD ディスパッチ結果・実辞書ロード時間・変換エンジン単体および Named Pipe IPC 往復レイテンシを計測できる `mokz_bench` を追加しつつ、既存の Windows Named Pipe IPC v1 ワイヤー互換性を維持しました。
+          1. **第1段（Windows TSF 安定化）**: 非同期 `EditSession` 厳密 FIFO 直列化キュー（`edit_session_queue.hpp`）による確定直後打鍵の文字順逆転防止、およびハイフン長音フォールバック修正。
+          2. **第2段（厳選英語辞書 `en_dict.bin` / 483.6 KiB）**: 日本語一般語との衝突を排除したキュレーション英単語・IT 固有名詞 Trie をゼロコピー `mmap` 形式で構築。
+          3. **第3段（座標同期デュアルバッファ）**: かな文字列と生 ASCII キー列の 1 対 1 座標対応を常時維持する `DualInputBuffer` を `MokzSession` へ統合。
+          4. **第4段（Stage 1 英日並列ラティス＆助詞連接制限）**: `Stage1Engine` に英語ノード並列注入と後続助詞・機能語連接制限を統合し、日本語誤爆ゼロのまま `githubni` → `GitHubに` / `NATde` → `NATで` 等を実現。
+          5. **第5段（シームレス UX 意図層＆OOV 限定 BIO Tagger `bio_tagger.bin` / 54.4 KiB）**: 打鍵中リアルタイムプレエディット切替（`GitHub` / `GitHubに`）、`github` + `Space` 即確定（`GitHub `）、未知英単語向け INT8 1D-CNN BIO Tagger（`mokzni` → `mokzに`）を統合。
+          6. **第6段（Stage 2 リランカー `reranker_v2.bin` / 188.5 KiB & 左文脈バッファ）**: 確定済み左文脈 `LeftContextBuffer` と Bi-CNN + LambdaMART 識別的リランカーを統合。
+          7. **第7段（Linux IBus フロントエンド `ibus-engine-mokz`）**: プロセス内シングルトン `EngineRuntime` 共有・独立セッション・`<layout>default</layout>`・`IBUS_ENGINE_PREEDIT_COMMIT` 対応のネイティブ IBus エンジンを新設。
+          8. **第8段（GitHub Issues 全件監査 & Windows UI/TSF 仕上げ）**: 既存 Issue #1〜#15 全件の非再発を確認し、Windows 候補窓の 4K DPI 二重拡大防止・高コントラスト対応・バッチ中間チラつき抑止・フォーカス移動時左文脈クリアを実施。
+          9. **第9段（3 フロントエンド挙動パリティ統一 & リリース統合）**: Fcitx5 / IBus に `Tab + 1〜9` 同時押し候補選択・`Super` 透過・テンキー統一・`MOKZ_DATA_DIR` 探索統一を横展開し、全プラットフォームで v2 アセット（計 +726.5 KiB）を完全同梱。
 
           ---
 
-          ### クイックインストール
+          ### Stage 2 バックエンド採用状況・ベンチマーク
+
+          - **採用バックエンド**: `RerankerBackend::CnnGbdtV2`（既定有効。`reranker_v2.bin` 不在時は自動で `RerankerBackend::GruV1` へ安全フォールバック）
+          - **モデル構成**: `reranker_v2.bin`（188.5 KiB、126 GBDT ツリー、語彙 2,863）、推論時動的ヒープ確保ゼロ・GCC `-Wstack-usage=8192` 警告ゼロ
+          - **Stage 2 単体推論レイテンシ（16 候補一括スコアリング実測）**: **P50 = 0.22 ms / P95 = 0.34 ms**
+          - **v2 新規アセット合計増分**: `en_dict.bin` (483.6 KiB) + `bio_tagger.bin` (54.4 KiB) + `reranker_v2.bin` (188.5 KiB) = **約 0.71 MiB**（30MB 級省フットプリント制約を維持）
+
+          ---
+
+          ### Fcitx5 / IBus / Windows 挙動パリティ表
+
+          | 機能・挙動 | Windows (TSF) | Linux (Fcitx5) | Linux (IBus) |
+          | --- | --- | --- | --- |
+          | 確定前次文字入力の強制確定・変換後 `BackSpace` 末尾削除確定 (#3/#4) | 再現済み | 再現済み | 再現済み |
+          | `Tab + 1〜9` 同時押し候補選択・単体数字キー入力 (#14) | 再現済み | 再現済み | 再現済み |
+          | `Super` / `Ctrl+C,V` / キーリリース透過・テンキー・記号 (`-`/`.`/`/`/`_`) | 再現済み | 再現済み | 再現済み |
+          | Stage 5 リアルタイム切替・`Space` 即確定（確定→プレエディット→候補窓の厳密順序） | 再現済み | 再現済み | 再現済み |
+          | 変換中フォーカス文節ハイライト・末尾固定キャレット・`F6`〜`F10` | 再現済み | 再現済み | 再現済み |
+          | フォーカス喪失・リセット時の未確定処理＆左文脈バッファクリア | 再現済み | 再現済み | 再現済み |
+          | 「単漢字...」遅延展開＆±9 候補ジャンプ操作 (#15 コア側) | 再現済み | 再現済み | 再現済み |
+          | 4×9 独自グリッド候補窓描画・DPI 手動制御・高コントラスト独自配色・タスクバー独自アイコン | 再現済み | フレームワーク制約（Fcitx5 UI 管轄） | フレームワーク制約（GNOME/IBus 管轄） |
+          | 未確定保持のままの `半角/全角` トグル (#6/#13) | 再現済み | フレームワーク制約（Fcitx5 管轄） | フレームワーク制約（IBus 管轄） |
+
+          ---
+
+          ### インストール・動作確認手順
 
           #### Windows 10 / 11 (x64)
-          Releases から `fcitx5-mokz-v__VERSION__-windows-x64.zip` をダウンロードして**すべて展開**し、ルートにある `install.bat` をダブルクリックしてください（自動で管理者昇格してインストール・登録されます）。
-          登録完了後、`Win + Space` またはタスクバーから **Mokz Japanese IME** を選択してください。
+          1. `fcitx5-mokz-v__VERSION__-windows-x64.zip` を展開し、`install.bat` を実行。
+          2. `Win + Space` で **Mokz Japanese IME** を選択し、`de-ta` → `データ` / `githubni` → `GitHubに` / `github` + `Space` → `GitHub ` を確認。
 
-          #### Linux 汎用アーカイブ（Fedora / Ubuntu / Arch 共通 / x86_64）
-          Releases から `fcitx5-mokz-v__VERSION__-x86_64.tar.gz` をダウンロードして実行します。
-
+          #### Linux（Fcitx5 / IBus 共通アーカイブ）
           ```bash
-          F=$(find . ~/Downloads ~/ダウンロード -maxdepth 1 -name "fcitx5-mokz-v__VERSION__-x86_64.tar.gz" 2>/dev/null | head -n1) && \
-          tar -xzf "$F" && \
-          cd fcitx5-mokz-v__VERSION__-x86_64 && \
-          sudo ./install.sh && \
-          fcitx5 -r -d
+          tar -xzf fcitx5-mokz-v__VERSION__-x86_64.tar.gz
+          cd fcitx5-mokz-v__VERSION__-x86_64
+          sudo ./install.sh
           ```
+          - **Fcitx5**: X11 は `fcitx5 -r -d`（Wayland は再ログイン）後、Fcitx5 設定から **Mokz** を追加。
+          - **IBus (GNOME / Fedora 等)**: `ibus write-cache && ibus restart` 後、GNOME 設定 → キーボード → 入力ソース → 日本語 → **Mokz** を追加。
 
-          #### Ubuntu / Debian 系（`.deb` パッケージ）
-          Releases から `fcitx5-mokz___VERSION___amd64.deb` をダウンロードして実行します。
-
+          #### Ubuntu / Debian 系（`.deb`）
           ```bash
           sudo apt install ./fcitx5-mokz___VERSION___amd64.deb
-          ```
-
-          #### Arch Linux 系（`PKGBUILD`）
-          リポジトリ同梱の `PKGBUILD` からビルド・インストールできます。
-
-          ```bash
-          git clone https://github.com/kuwafu/mokz.git
-          cd mokz/packaging/arch
-          makepkg -si
           ```
           EOF
           sed -i "s/__VERSION__/${VERSION}/g; s/__TAG__/${TAG}/g" release-notes.md
@@ -320,11 +373,17 @@ jobs:
             "release-assets/fcitx5-mokz-v${VERSION}-source.tar.gz"
             "release-assets/fcitx5-mokz-v${VERSION}-x86_64.tar.gz"
             "release-assets/fcitx5-mokz_${VERSION}_amd64.deb"
+            "release-assets/SHA256SUMS.txt"
           )
 
+          EXTRA_FLAGS=()
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            EXTRA_FLAGS+=(--prerelease)
+          fi
+
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --title "$TAG" --notes-file release-notes.md
+            gh release edit "$TAG" --title "$TAG" --notes-file release-notes.md "${EXTRA_FLAGS[@]}"
             gh release upload "$TAG" "${ASSETS[@]}" --clobber
           else
-            gh release create "$TAG" "${ASSETS[@]}" --title "$TAG" --notes-file release-notes.md
+            gh release create "$TAG" "${ASSETS[@]}" --title "$TAG" --notes-file release-notes.md "${EXTRA_FLAGS[@]}"
           fi

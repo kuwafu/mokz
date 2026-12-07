@@ -74,9 +74,11 @@ inline constexpr std::uint32_t kKeyISOLeftTab      = 0xfe20u;
 
 // IBus の (keyval, keycode, state) を mokz::KeyEvent へ変換する純粋関数。
 // キーリリース・Super/Hyper 修飾・IME トグルキー・未対応キーは KeyCode::Unknown（非消費）を返す。
+// tabHeld == true かつ無修飾の '1'..'9'（テンキー含む）には KeyMod_Tab を付与する（Issue #14 パリティ）。
 mokz::KeyEvent translateIBusKey(std::uint32_t keyval,
                                 std::uint32_t keycode,
-                                std::uint32_t state) noexcept;
+                                std::uint32_t state,
+                                bool          tabHeld = false) noexcept;
 
 // IBus プレエディット描画用の UTF-8 文字位置ベース表現
 struct PreeditSpan {

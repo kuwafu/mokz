@@ -64,9 +64,11 @@ public:
 
         fcitx::Text text;
         for (const auto& seg : out.preeditSegments) {
-            const auto flag = (seg.style == PreeditStyle::Highlight)
-                                  ? fcitx::TextFormatFlag::HighLight
-                                  : fcitx::TextFormatFlag::Underline;
+            const fcitx::TextFormatFlags flag =
+                (seg.style == PreeditStyle::Highlight)
+                    ? fcitx::TextFormatFlags{fcitx::TextFormatFlag::HighLight,
+                                             fcitx::TextFormatFlag::Underline}
+                    : fcitx::TextFormatFlags{fcitx::TextFormatFlag::Underline};
             text.append(seg.text, flag);
         }
         const std::string fullPreedit = text.toString();

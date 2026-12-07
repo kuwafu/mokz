@@ -380,6 +380,27 @@ MOKZ_TEST(IBusKeyTranslator_SymbolsDigitsAndSpecialKeys) {
     EXPECT_EQ(translateIBusKey(kKeyKPSubtract, 0, 0).ascii, '-');
     EXPECT_EQ(translateIBusKey(kKeyKPDecimal, 0, 0).ascii, '.');
     EXPECT_EQ(translateIBusKey(kKeyKPDivide, 0, 0).ascii, '/');
+
+    // Issue #14 パリティ: Tab 同時押し中の 1..9 / KP_1..KP_9 に KeyMod_Tab 付与（単体数字・0・Shift 併用は非付与）
+    {
+        const auto evBare1 = translateIBusKey('1', 0, 0, false);
+        EXPECT_FALSE(evBare1.hasTab());
+
+        const auto evTab1 = translateIBusKey('1', 0, 0, true);
+        EXPECT_EQ(evTab1.code, mokz::KeyCode::PrintableAscii);
+        EXPECT_EQ(evTab1.ascii, '1');
+        EXPECT_TRUE(evTab1.hasTab());
+
+        const auto evTabKp9 = translateIBusKey(kKeyKP9, 0, 0, true);
+        EXPECT_EQ(evTabKp9.ascii, '9');
+        EXPECT_TRUE(evTabKp9.hasTab());
+
+        const auto evTab0 = translateIBusKey('0', 0, 0, true);
+        EXPECT_FALSE(evTab0.hasTab());
+
+        const auto evTabShift1 = translateIBusKey('1', 0, kShiftMask, true);
+        EXPECT_FALSE(evTabShift1.hasTab());
+    }
 }
 
 MOKZ_TEST(IBusKeyTranslator_ReleaseModifiersAndPassthrough) {

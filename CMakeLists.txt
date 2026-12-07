@@ -146,3 +146,14 @@ if(MOKZ_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
 endif()
+
+if(UNIX AND NOT APPLE AND (MOKZ_BUILD_FCITX5 OR MOKZ_IBUS_ENABLED))
+    include(GNUInstallDirs)
+    foreach(_mokz_v2_asset en_dict.bin bio_tagger.bin reranker_v2.bin)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/dict_tools/${_mokz_v2_asset}")
+            install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/dict_tools/${_mokz_v2_asset}"
+                DESTINATION "${CMAKE_INSTALL_DATADIR}/fcitx5/mokz"
+            )
+        endif()
+    endforeach()
+endif()
