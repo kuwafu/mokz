@@ -163,6 +163,7 @@ mokz/
 │   └── marisa/                 # marisa-trie (静的リンク)
 ├── frontends/
 │   ├── fcitx5/                 # Linux Fcitx5 アドオン (libmokz.so)
+│   ├── ibus/                   # Linux IBus エンジン (ibus-engine-mokz + mokz.xml)
 │   └── windows/                # Windows Out-of-Process 構成
 │       ├── ipc/                #   Named Pipe バイナリ IPC (AppContainer SDDL・二段認証・タイムアウト/CB)
 │       ├── server/             #   常駐変換サーバー mokz_server.exe (x64, 接続別 EngineWorkspace 並列変換)
@@ -193,6 +194,36 @@ sudo cmake --install build
 ```
 
 > **Fedora 等（`lib64` 環境）の場合**: `-DFCITX5_INSTALL_ADDON_DIR=lib64/fcitx5` を指定して configure してください。
+
+### Linux（IBus エンジン `ibus-engine-mokz` / GNOME・Fedora 向け）
+
+`ibus-1.0`（`ibus-devel` / `libibus-1.0-dev`）が導入されている Linux 環境では、`MOKZ_BUILD_IBUS=AUTO`（既定）により `ibus-engine-mokz` と `mokz.xml` が自動ビルドされます（未導入環境では IBus ターゲットのみ安全にスキップされます）。
+
+```bash
+# 依存パッケージ例:
+#   Fedora:        sudo dnf install ibus-devel glib2-devel pkgconf-pkg-config cmake ninja-build gcc-c++
+#   Ubuntu/Debian: sudo apt install libibus-1.0-dev libglib2.0-dev pkg-config cmake ninja-build g++
+
+cmake -B build/ibus-release -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX=/usr \
+  -DMOKZ_BUILD_IBUS=ON \
+  -DMOKZ_BUILD_FCITX5=OFF
+cmake --build build/ibus-release -j"$(nproc)"
+ctest --test-dir build/ibus-release --output-on-failure
+
+# インストール（/usr/libexec/ibus-engine-mokz および /usr/share/ibus/component/mokz.xml）
+sudo cmake --install build/ibus-release
+
+# IBus レジストリキャッシュ更新とデーモン再起動
+ibus write-cache
+ibus restart
+```
+
+登録確認と有効化手順：
+1. `/usr/libexec/ibus-engine-mokz --xml` および `ibus list-engine | grep -i mokz` で `mokz` が認識されていることを確認します。
+2. **GNOME 設定 → キーボード → 入力ソース →「＋」→「日本語」→「Mokz」** を追加します（`mokz.xml` は `<layout>default</layout>` のため、US 配列環境でもキーボード配列を上書きしません）。
+3. 辞書・モデルファイルは既定で `/usr/share/fcitx5/mokz`（または環境変数 `MOKZ_DATA_DIR` / XDG データディレクトリ配下の `mokz`）からゼロコピー `mmap` ロードされます。
 
 ### Windows 10 / 11（MSVC x64 + x86 TSF + CTest）
 

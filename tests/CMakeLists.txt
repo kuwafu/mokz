@@ -43,3 +43,13 @@ if(MOKZ_BUILD_CORE AND MOKZ_BUILD_IPC)
     target_link_libraries(test_server_session PRIVATE mokz_server_core mokz_tsf_logic)
     mokz_configure_test_target(test_server_session)
 endif()
+
+if(MOKZ_IBUS_ENABLED AND MOKZ_BUILD_CORE)
+    # IBus キー変換単体テスト＆ヘッドレス E2E 結合テスト（IBus デーモン不要）
+    add_executable(test_ibus_frontend test_ibus_frontend.cpp)
+    target_link_libraries(test_ibus_frontend PRIVATE mokz_ibus_key_translator mokz_core)
+    mokz_configure_test_target(test_ibus_frontend)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(test_ibus_frontend PRIVATE -Wstack-usage=8192)
+    endif()
+endif()
