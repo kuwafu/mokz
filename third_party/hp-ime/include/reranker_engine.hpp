@@ -1,5 +1,6 @@
 #pragma once
 #include "reranker_format.hpp"
+#include "reranker_v2_engine.hpp"
 #include "mapped_file.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -29,8 +30,9 @@ struct RerankerWorkspace {
         uint8_t  pad[55];
     };
 
-    alignas(64) TrieNode trie_arena[kMaxTrieNodes];
-    alignas(64) float    p_cache[kMaxTrieNodes][kEmbedDim];
+    alignas(64) TrieNode        trie_arena[kMaxTrieNodes];
+    alignas(64) float           p_cache[kMaxTrieNodes][kEmbedDim];
+    alignas(64) RerankerV2Workspace v2;
 };
 
 class RerankerEngine {

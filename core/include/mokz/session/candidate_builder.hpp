@@ -34,7 +34,8 @@ public:
         const std::set<int>& forcedBoundaries,
         std::vector<std::string>& outCandidates,
         std::vector<bool>& outIsWhole,
-        const DualBufferView* dualView = nullptr)
+        const DualBufferView* dualView = nullptr,
+        const hp_ime::LeftContextView* leftCtx = nullptr)
     {
         outCandidates.clear();
         outIsWhole.clear();
@@ -96,7 +97,7 @@ public:
             }
 
             auto liveSegments = ViterbiEngine::convertToSegments(
-                runtime, ws, evalYomi, forcedBoundaries, dualView);
+                runtime, ws, evalYomi, forcedBoundaries, dualView, leftCtx);
             std::string fullViterbi;
             for (const auto& seg : liveSegments) {
                 fullViterbi += seg.word;
@@ -114,7 +115,7 @@ public:
 
             std::vector<std::string> ranked;
             if (runtime.enginesReady()) {
-                ViterbiEngine::rankTopCandidates(runtime, ws, evalYomi, 8, ranked, dualView);
+                ViterbiEngine::rankTopCandidates(runtime, ws, evalYomi, 8, ranked, dualView, leftCtx);
             }
 
             size_t pushedRanked = 0;
@@ -143,7 +144,8 @@ public:
             for (const auto& p : expandedPendingPrefixes) {
                 if (p == "ん") {
                     const std::string withN = evalYomi + "ん";
-                    auto liveSegments = ViterbiEngine::convertToSegments(runtime, ws, withN, forcedBoundaries);
+                    auto liveSegments = ViterbiEngine::convertToSegments(
+                        runtime, ws, withN, forcedBoundaries, nullptr, leftCtx);
                     std::string fullViterbi;
                     for (const auto& seg : liveSegments) fullViterbi += seg.word;
                     if (!fullViterbi.empty()) pushCandidate(fullViterbi);
@@ -194,7 +196,8 @@ public:
         std::vector<std::string>& outCandidates,
         std::vector<int>& outCandidateCharLengths,
         std::vector<bool>& outIsWhole,
-        const DualBufferView* dualView = nullptr)
+        const DualBufferView* dualView = nullptr,
+        const hp_ime::LeftContextView* leftCtx = nullptr)
     {
         (void)currentPreedit;
         (void)rawInput;
@@ -333,8 +336,9 @@ public:
 
         // 5. N-best 上位分割パス候補（Viterbi + KenLM + Reranker）
         if (runtime.enginesReady()) {
+            const hp_ime::LeftContextView* segLeftCtx = (focusedSegmentIndex == 0) ? leftCtx : nullptr;
             std::vector<std::string> nbestFull;
-            ViterbiEngine::rankTopCandidates(runtime, ws, activeSeg.yomi, 12, nbestFull);
+            ViterbiEngine::rankTopCandidates(runtime, ws, activeSeg.yomi, 12, nbestFull, nullptr, segLeftCtx);
             size_t pushedNbest = 0;
             for (const auto& c : nbestFull) {
                 pushCandidate(c);
@@ -357,7 +361,7 @@ public:
 
             if (!suffixWord.empty() && stemYomi != activeSeg.yomi) {
                 std::vector<std::string> nbestStem;
-                ViterbiEngine::rankTopCandidates(runtime, ws, stemYomi, 8, nbestStem);
+                ViterbiEngine::rankTopCandidates(runtime, ws, stemYomi, 8, nbestStem, nullptr, segLeftCtx);
                 for (std::string c : nbestStem) {
                     if (c.size() < suffixWord.size() ||
                         c.compare(c.size() - suffixWord.size(), suffixWord.size(), suffixWord) != 0) {

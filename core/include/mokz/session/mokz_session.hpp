@@ -7,6 +7,7 @@
 #include "mokz/nlp/engine_workspace.hpp"
 #include "mokz/nlp/viterbi.hpp"
 #include "mokz/session/input_intent.hpp"
+#include "mokz/session/left_context.hpp"
 #include "mokz/session/session_types.hpp"
 #include <memory>
 #include <set>
@@ -60,6 +61,14 @@ public:
     DualBufferView dualBufferView() const noexcept {
         return dualBuffer_.view(romajiConverter_.pending(), romajiConverter_.pendingRaw());
     }
+    const LeftContextBuffer& leftContext() const noexcept { return leftContext_; }
+    hp_ime::LeftContextView leftContextView() const noexcept {
+        return leftContext_.makeView(&runtime_.stage1());
+    }
+    void clearLeftContext() noexcept { leftContext_.clear(); }
+    void appendLeftContextForTest(std::string_view utf8) noexcept {
+        leftContext_.appendCommitted(utf8, &runtime_.stage1());
+    }
     SessionOutput snapshot(bool consumed = false, std::string committedText = {}) const;
 
 private:
@@ -93,8 +102,9 @@ private:
     EngineRuntime&                   runtime_;
     std::unique_ptr<EngineWorkspace> ownedWorkspace_; // workspace_ より先に宣言（初期化順序依存）
     EngineWorkspace&                 workspace_;
-    RomajiConverter romajiConverter_;
-    DualInputBuffer dualBuffer_;
+    RomajiConverter   romajiConverter_;
+    DualInputBuffer   dualBuffer_;
+    LeftContextBuffer leftContext_;
 
     bool segmentEdited_       = false;
     bool showCandidatePopup_  = false;

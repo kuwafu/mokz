@@ -43,7 +43,8 @@ public:
         EngineWorkspace& ws,
         const std::string& preedit,
         const std::set<int>& forcedBoundaries = emptyIntSet(),
-        const DualBufferView* dualView = nullptr)
+        const DualBufferView* dualView = nullptr,
+        const hp_ime::LeftContextView* leftCtx = nullptr)
     {
         if (preedit.empty() || !runtime.enginesReady()) {
             return {};
@@ -155,7 +156,7 @@ public:
                         splitRes.englishPart, splitRes.englishPart, splitRes.englishPart, ""
                     });
 
-                    auto kanaSegs = convertKanaSpan(runtime, ws, splitRes.kanaPart, engEnd, {});
+                    auto kanaSegs = convertKanaSpan(runtime, ws, splitRes.kanaPart, engEnd, {}, nullptr, leftCtx);
                     if (kanaSegs.empty()) {
                         result.push_back(ViterbiSegment{
                             engEnd, span.endChar,
@@ -206,7 +207,7 @@ public:
 
             auto kanaSegs = convertKanaSpan(
                 runtime, ws, spanText, span.startChar, localFb,
-                hasValidDual ? dualView : nullptr);
+                hasValidDual ? dualView : nullptr, leftCtx);
             for (auto& seg : kanaSegs) {
                 result.push_back(std::move(seg));
             }
@@ -221,7 +222,8 @@ public:
         std::string_view yomi,
         size_t topN,
         std::vector<std::string>& outCandidates,
-        const DualBufferView* dualView = nullptr)
+        const DualBufferView* dualView = nullptr,
+        const hp_ime::LeftContextView* leftCtx = nullptr)
     {
         outCandidates.clear();
         if (yomi.empty() || !runtime.enginesReady() || topN == 0) return;
@@ -250,17 +252,29 @@ public:
         }
         if (cands.empty()) return;
 
-        std::vector<float> scores(cands.size(), 0.0f);
-        size_t evalNodes = 0;
-        runtime.reranker().scoreCandidatesTrie(ws.reranker(), cands, scores.data(), evalNodes);
+        attachHistoryFeatures(runtime, ws.stage1(), yomi, cands);
 
+        std::vector<float> scores(cands.size(), 0.0f);
         std::vector<size_t> order(cands.size());
         std::iota(order.begin(), order.end(), 0);
-        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-            const int32_t sa = (a < costs.size() ? costs[a] : 0) - static_cast<int32_t>(scores[a] * 600.0f);
-            const int32_t sb = (b < costs.size() ? costs[b] : 0) - static_cast<int32_t>(scores[b] * 600.0f);
-            return sa < sb;
-        });
+
+        if (runtime.activeRerankerBackend() == RerankerBackend::CnnGbdtV2 &&
+            ws.stage1().cand_feature_count >= cands.size()) {
+            runtime.rerankerV2().scoreCandidates(
+                ws.reranker().v2, cands, ws.stage1().cand_features,
+                ws.stage1().cand_feature_count, leftCtx, scores.data());
+            std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                return scores[a] > scores[b];
+            });
+        } else {
+            size_t evalNodes = 0;
+            runtime.reranker().scoreCandidatesTrie(ws.reranker(), cands, scores.data(), evalNodes);
+            std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                const int32_t sa = (a < costs.size() ? costs[a] : 0) - static_cast<int32_t>(scores[a] * 600.0f);
+                const int32_t sb = (b < costs.size() ? costs[b] : 0) - static_cast<int32_t>(scores[b] * 600.0f);
+                return sa < sb;
+            });
+        }
 
         std::unordered_set<std::string> seen;
         seen.reserve(topN * 2);
@@ -272,6 +286,31 @@ public:
         }
     }
 
+    static void attachHistoryFeatures(
+        const EngineRuntime& runtime,
+        hp_ime::Stage1Workspace& s1ws,
+        std::string_view yomi,
+        const std::vector<std::string>& cands)
+    {
+        const size_t n = std::min(s1ws.cand_feature_count, cands.size());
+        if (n == 0 || yomi.empty()) return;
+        const std::string yomiStr(yomi);
+        const auto decayExact  = runtime.history().getDecayExact(yomiStr);
+        const auto commitExact = runtime.history().getCommitExact(yomiStr);
+        if (decayExact.empty() && commitExact.empty()) return;
+        for (size_t i = 0; i < n; ++i) {
+            const auto& c = cands[i];
+            if (!decayExact.empty() &&
+                std::find(decayExact.begin(), decayExact.end(), c) != decayExact.end()) {
+                s1ws.cand_features[i].v[hp_ime::S1F_HISTORY_DECAY_EXACT] = 1.0f;
+            }
+            if (!commitExact.empty() &&
+                std::find(commitExact.begin(), commitExact.end(), c) != commitExact.end()) {
+                s1ws.cand_features[i].v[hp_ime::S1F_HISTORY_COMMIT_EXACT] = 1.0f;
+            }
+        }
+    }
+
 private:
     static std::vector<ViterbiSegment> convertKanaSpan(
         const EngineRuntime& runtime,
@@ -279,7 +318,8 @@ private:
         const std::string& preedit,
         int baseCharOffset,
         const std::vector<int>& fbVec,
-        const DualBufferView* dualView = nullptr)
+        const DualBufferView* dualView = nullptr,
+        const hp_ime::LeftContextView* leftCtx = nullptr)
     {
         std::vector<size_t> charOffsets;
         for (size_t i = 0; i <= preedit.size(); ++i) {
@@ -335,18 +375,35 @@ private:
         runtime.stage1().decodeTopN(ws.stage1(), preedit, 16, cands, &costs, &fbVec, &segLists, alignPtr);
         if (cands.empty()) return makeFallback();
 
-        std::vector<float> scores(cands.size(), 0.0f);
-        size_t evalNodes = 0;
-        runtime.reranker().scoreCandidatesTrie(ws.reranker(), cands, scores.data(), evalNodes);
+        attachHistoryFeatures(runtime, ws.stage1(), preedit, cands);
 
-        size_t bestIdx    = 0;
-        int32_t bestScore = std::numeric_limits<int32_t>::max();
-        for (size_t i = 0; i < cands.size(); ++i) {
-            const int32_t lmTerm   = static_cast<int32_t>(scores[i] * 600.0f);
-            const int32_t combined = (i < costs.size()) ? (costs[i] - lmTerm) : (-lmTerm);
-            if (combined < bestScore) {
-                bestScore = combined;
-                bestIdx   = i;
+        std::vector<float> scores(cands.size(), 0.0f);
+        size_t bestIdx = 0;
+
+        if (runtime.activeRerankerBackend() == RerankerBackend::CnnGbdtV2 &&
+            ws.stage1().cand_feature_count >= cands.size()) {
+            runtime.rerankerV2().scoreCandidates(
+                ws.reranker().v2, cands, ws.stage1().cand_features,
+                ws.stage1().cand_feature_count, leftCtx, scores.data());
+            float bestGbdt = -std::numeric_limits<float>::infinity();
+            for (size_t i = 0; i < cands.size(); ++i) {
+                if (scores[i] > bestGbdt) {
+                    bestGbdt = scores[i];
+                    bestIdx  = i;
+                }
+            }
+        } else {
+            size_t evalNodes = 0;
+            runtime.reranker().scoreCandidatesTrie(ws.reranker(), cands, scores.data(), evalNodes);
+
+            int32_t bestScore = std::numeric_limits<int32_t>::max();
+            for (size_t i = 0; i < cands.size(); ++i) {
+                const int32_t lmTerm   = static_cast<int32_t>(scores[i] * 600.0f);
+                const int32_t combined = (i < costs.size()) ? (costs[i] - lmTerm) : (-lmTerm);
+                if (combined < bestScore) {
+                    bestScore = combined;
+                    bestIdx   = i;
+                }
             }
         }
 

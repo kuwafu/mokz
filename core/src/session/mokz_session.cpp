@@ -159,8 +159,9 @@ std::vector<ViterbiSegment> MokzSession::segmentCurrentPreedit() {
     if (currentPreedit_.empty()) return {};
 
     const DualBufferView dualView = dualBufferView();
+    const hp_ime::LeftContextView leftCtx = leftContextView();
     auto segments = ViterbiEngine::convertToSegments(
-        runtime_, workspace_, currentPreedit_, forcedBoundaries_, &dualView);
+        runtime_, workspace_, currentPreedit_, forcedBoundaries_, &dualView, &leftCtx);
     if (!segments.empty()) {
         return segments;
     }
@@ -209,6 +210,7 @@ void MokzSession::flushPending() {
 
 void MokzSession::restoreInputtingText(std::string preedit, int charPos) {
     resetInternal();
+    leftContext_.clear();
     currentPreedit_ = std::move(preedit);
     dualBuffer_.assignPlainText(currentPreedit_);
     const int totalChars = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
@@ -468,9 +470,10 @@ void MokzSession::updateInputtingSuggestions() {
 
     const DualBufferView dualView = dualBufferView();
     const DualBufferView* dualPtr = pending.empty() ? &dualView : nullptr;
+    const hp_ime::LeftContextView leftCtx = leftContextView();
     CandidateBuilder::buildInputtingSuggestions(
         runtime_, workspace_, evalYomi, expandedPrefixes, rawInput_, forcedBoundaries_,
-        currentSegmentCandidates_, currentCandidateIsWhole_, dualPtr);
+        currentSegmentCandidates_, currentCandidateIsWhole_, dualPtr, &leftCtx);
 
     selectedIndex_      = 0;
     showCandidatePopup_ = !currentSegmentCandidates_.empty();
@@ -590,8 +593,9 @@ void MokzSession::resegmentFromFocused(int chosenCharLen, const std::string& cho
     boundaries.insert(newEnd);
 
     const DualBufferView dualView = dualBufferView();
+    const hp_ime::LeftContextView leftCtx = leftContextView();
     auto reseg = ViterbiEngine::convertToSegments(
-        runtime_, workspace_, currentPreedit_, boundaries, &dualView);
+        runtime_, workspace_, currentPreedit_, boundaries, &dualView, &leftCtx);
 
     std::vector<ViterbiSegment> updated;
     updated.reserve(currentSegments_.size());
@@ -610,10 +614,11 @@ void MokzSession::resegmentFromFocused(int chosenCharLen, const std::string& cho
 void MokzSession::buildSegmentCandidateList() {
     if (currentSegments_.empty()) return;
     const DualBufferView dualView = dualBufferView();
+    const hp_ime::LeftContextView leftCtx = leftContextView();
     CandidateBuilder::buildConversionCandidatesDynamic(
         runtime_, workspace_, currentPreedit_, rawInput_, currentSegments_,
         focusedSegmentIndex_, segmentEdited_,
-        currentSegmentCandidates_, candidateCharLengths_, currentCandidateIsWhole_, &dualView);
+        currentSegmentCandidates_, candidateCharLengths_, currentCandidateIsWhole_, &dualView, &leftCtx);
     showCandidatePopup_ = !currentSegmentCandidates_.empty();
 }
 
@@ -743,6 +748,7 @@ std::string MokzSession::commitStage1Selection() {
     if (!wasPending) {
         runtime_.history().recordCommit(yomi, chosen);
     }
+    leftContext_.appendCommitted(chosen, &runtime_.stage1());
     resetInternal();
     return chosen;
 }
@@ -783,10 +789,12 @@ std::string MokzSession::commitCurrentSelection() {
     if (isCurrentSelectionWhole() && currentSegments_.size() == 1) {
         if (trailingFlushed.empty()) {
             runtime_.history().recordCommit(currentPreedit_, chosen);
+            leftContext_.appendCommitted(chosen, &runtime_.stage1());
             resetInternal();
             return chosen;
         }
         std::string commitStr = chosen + trailingFlushed;
+        leftContext_.appendCommitted(commitStr, &runtime_.stage1());
         resetInternal();
         return commitStr;
     }
@@ -798,6 +806,7 @@ std::string MokzSession::commitCurrentSelection() {
         learnSegment(seg);
     }
     commitStr += trailingFlushed;
+    leftContext_.appendCommitted(commitStr, &runtime_.stage1());
     resetInternal();
     return commitStr;
 }
@@ -823,11 +832,13 @@ SessionOutput MokzSession::selectCandidate(int index) {
 SessionOutput MokzSession::commitOnDeactivate() {
     std::string committed = makeDisplayedTextForCommit();
     resetInternal();
+    leftContext_.clear();
     return snapshot(!committed.empty(), std::move(committed));
 }
 
 SessionOutput MokzSession::reset() {
     resetInternal();
+    leftContext_.clear();
     return snapshot(false);
 }
 
@@ -1021,6 +1032,7 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                 std::string commitStr = currentPreedit_;
                 const bool pureAsciiCommit = InputIntentEvaluator::isPureAsciiPrintable(commitStr);
                 commitStr.push_back(' ');
+                leftContext_.appendCommitted(commitStr, &runtime_.stage1());
                 resetInternal(); // 確定＋スペース出力と同時に tempAsciiMode_ = false で日本語へ自動復帰
                 // 直前確定が純半角英字＋スペースなら英文連続入力（例: "I use mokz "）を可能にする
                 lastCommitWasAsciiSpace_ = pureAsciiCommit;
@@ -1030,6 +1042,7 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
             if (isEnter && (!currentPreedit_.empty() || !romajiConverter_.pending().empty())) {
                 flushPendingAtCursor();
                 std::string commitStr = currentPreedit_;
+                leftContext_.appendCommitted(commitStr, &runtime_.stage1());
                 resetInternal(); // 確定と同時に tempAsciiMode_ = false で日本語へ自動復帰
                 return snapshot(true, std::move(commitStr));
             }
@@ -1119,6 +1132,7 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                 !intentEval.commitSurface.empty()) {
                 std::string commitStr = intentEval.commitSurface;
                 commitStr.push_back(' ');
+                leftContext_.appendCommitted(commitStr, &runtime_.stage1());
                 resetInternal();
                 lastCommitWasAsciiSpace_ = true;
                 return snapshot(true, std::move(commitStr));
@@ -1128,19 +1142,26 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
             return snapshot(true);
         }
 
-        if (isEnter && (!currentPreedit_.empty() || !romajiConverter_.pending().empty())) {
-            const IntentEvaluation intentEval = evaluateCurrentIntent();
-            tempAsciiMode_ = false;
-            if (intentEval.intent == InputIntent::LikelyEnglish && !intentEval.displayText.empty()) {
-                std::string commitStr = intentEval.displayText;
+        if (isEnter) {
+            if (!currentPreedit_.empty() || !romajiConverter_.pending().empty()) {
+                const IntentEvaluation intentEval = evaluateCurrentIntent();
+                tempAsciiMode_ = false;
+                if (intentEval.intent == InputIntent::LikelyEnglish && !intentEval.displayText.empty()) {
+                    std::string commitStr = intentEval.displayText;
+                    leftContext_.appendCommitted(commitStr, &runtime_.stage1());
+                    resetInternal();
+                    return snapshot(true, std::move(commitStr));
+                }
+                flushPendingAtCursor();
+                std::string commitStr = currentPreedit_;
+                runtime_.history().recordCommit(commitStr, commitStr);
+                leftContext_.appendCommitted(commitStr, &runtime_.stage1());
                 resetInternal();
                 return snapshot(true, std::move(commitStr));
             }
-            flushPendingAtCursor();
-            std::string commitStr = currentPreedit_;
-            runtime_.history().recordCommit(commitStr, commitStr);
-            resetInternal();
-            return snapshot(true, std::move(commitStr));
+            // 未確定文字なしでの Enter（アプリ側改行）時は左文脈をクリア
+            leftContext_.clear();
+            return snapshot(false);
         }
 
         if (isEscape) {
@@ -1227,6 +1248,7 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
             // （元の文字列が 1 文字のみだった場合は空文字列として確定しコンポジション終了）
             std::string committed = makeDisplayedTextForCommit();
             KanaUtils::popBackUtf8(committed);
+            leftContext_.appendCommitted(committed, &runtime_.stage1());
             resetInternal();
             return snapshot(true, std::move(committed));
         }
@@ -1351,6 +1373,7 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
             // （元の文字列が 1 文字のみだった場合は空文字列として確定しコンポジション終了）
             std::string committed = makeDisplayedTextForCommit();
             KanaUtils::popBackUtf8(committed);
+            leftContext_.appendCommitted(committed, &runtime_.stage1());
             resetInternal();
             return snapshot(true, std::move(committed));
         }

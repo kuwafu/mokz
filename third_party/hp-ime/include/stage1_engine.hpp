@@ -4,10 +4,12 @@
 #include "en_dict_format.hpp"
 #include "kenlm4_format.hpp"
 #include "mapped_file.hpp"
+#include "stage1_features.hpp"
 #include <marisa.h>
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -72,9 +74,11 @@ struct Stage1Workspace {
 
     alignas(64) BeamNode arena[kMaxArenaNodes];
     alignas(64) BeamNode buckets[kMaxChars + 1][kBucketCap];
-    BioTaggerWorkspace   bio_ws;
-    size_t               arena_size       = 0;
-    uint64_t             bio_invoke_count = 0; // BIO Tagger 発動回数カウンタ（テスト検証用）
+    BioTaggerWorkspace      bio_ws;
+    Stage1CandidateFeatures cand_features[kMaxRankCandidates];
+    size_t                  cand_feature_count = 0;
+    size_t                  arena_size         = 0;
+    uint64_t                bio_invoke_count   = 0; // BIO Tagger 発動回数カウンタ（テスト検証用）
 };
 
 namespace detail {
@@ -518,6 +522,7 @@ public:
         if (out_segments) out_segments->clear();
         if (out_costs) out_costs->clear();
         out_candidates.clear();
+        ws.cand_feature_count = 0;
         if (yomi.empty() || !isInitialized()) return;
 
         // 1. UTF-8文字境界の抽出
@@ -1050,6 +1055,9 @@ public:
             return a.total_cost < b.total_cost;
         });
 
+        const bool input_has_broken =
+            (has_valid_align && align->hasRomajiBrokenInRange(0, static_cast<size_t>(n_chars)));
+
         std::unordered_set<std::string> seen_candidates;
         seen_candidates.reserve(top_n * 2);
         int32_t node_chain[kMaxChars];
@@ -1078,6 +1086,166 @@ public:
                 }
             }
             if (seen_candidates.insert(candidate).second) {
+                const size_t cand_idx = out_candidates.size();
+                if (cand_idx < kMaxRankCandidates) {
+                    Stage1CandidateFeatures& feat = ws.cand_features[cand_idx];
+                    feat.clear();
+
+                    float word_cost_sum = 0.0f;
+                    float word_cost_max = -1e9f;
+                    float pos_cost_sum  = 0.0f;
+                    float pos_cost_max  = -1e9f;
+                    float lm_cost_sum   = 0.0f;
+                    float lm_lp_sum     = 0.0f;
+                    float lm_lp_min     = 0.0f;
+                    int   oov_cnt       = 0;
+                    int   short_pen_cnt = 0;
+                    int   lm_cnt[5]     = {0, 0, 0, 0, 0};
+                    int   min_lm_ord    = 4;
+                    int   en_cnt        = 0;
+                    int   en_t1_cnt     = 0;
+                    int   en_t2_cnt     = 0;
+                    int   bio_cnt       = 0;
+                    int   en_char_cnt   = 0;
+                    bool  covers_broken = false;
+                    uint16_t prev_rid   = 0;
+
+                    for (int k = p_len - 1; k >= 0; --k) {
+                        const BeamNode& bn   = ws.arena[node_chain[k]];
+                        const BeamNode& prev = ws.arena[bn.prev_node_idx >= 0 ? bn.prev_node_idx : 0];
+                        const int char_len   = static_cast<int>(bn.end_char) - static_cast<int>(bn.start_char);
+                        const bool is_en     = (bn.flags & kBeamFlagEnglish) != 0u;
+                        const bool is_bio    = (bn.flags & kBeamFlagBioOov) != 0u;
+
+                        float wcost   = 0.0f;
+                        uint16_t lid  = 0;
+                        if (is_en) {
+                            ++en_cnt;
+                            en_char_cnt += char_len;
+                            lid = kEnNounPosId;
+                            if (is_bio) {
+                                ++bio_cnt;
+                                wcost = 3200.0f;
+                            } else if (en_hdr_ != nullptr && bn.token_idx < en_hdr_->entry_count) {
+                                const EnDictEntry& e = en_entries_[bn.token_idx];
+                                wcost = static_cast<float>(e.base_cost);
+                                if (e.tier == kEnDictTier1Safe) ++en_t1_cnt;
+                                else if (e.tier == kEnDictTier2Ambiguous) ++en_t2_cnt;
+                            } else {
+                                wcost = 3200.0f;
+                            }
+                            if (has_valid_align &&
+                                align->hasRomajiBrokenInRange(static_cast<size_t>(bn.start_char),
+                                                              static_cast<size_t>(bn.end_char))) {
+                                covers_broken = true;
+                            }
+                        } else if (bn.token_idx == UINT32_MAX) {
+                            lid = bn.right_pos_id;
+                            if (bn.right_pos_id == 2044) {
+                                wcost = static_cast<float>(3500 + char_len * 200);
+                            } else {
+                                ++oov_cnt;
+                                wcost = 18000.0f;
+                            }
+                        } else {
+                            const WordToken& tok = tokens_[bn.token_idx];
+                            lid = tok.left_pos_id;
+                            wcost = static_cast<float>(tok.cost);
+                            const std::string_view surf(str_pool_ + tok.string_offset);
+                            if (shortTokenPenalty(surf, char_len, tok.cost) > 0) {
+                                ++short_pen_cnt;
+                            }
+                        }
+
+                        const float pcost = static_cast<float>(getPosCost(prev_rid, lid));
+                        word_cost_sum += wcost;
+                        if (wcost > word_cost_max) word_cost_max = wcost;
+                        pos_cost_sum += pcost;
+                        if (pcost > pos_cost_max) pos_cost_max = pcost;
+                        prev_rid = bn.right_pos_id;
+
+                        const HybridLMScore lm = evaluateHybrid4Gram(
+                            prev.w_hash[0], prev.w_hash[1], prev.w_hash[2], bn.w_hash[2], bn.depth);
+                        const int ord = (lm.matched_order <= 4) ? static_cast<int>(lm.matched_order) : 4;
+                        ++lm_cnt[ord];
+                        if (ord < min_lm_ord) min_lm_ord = ord;
+                        lm_cost_sum += static_cast<float>(lm.cost_adjustment);
+                        lm_lp_sum   += lm.log_prob;
+                        if (k == p_len - 1 || lm.log_prob < lm_lp_min) lm_lp_min = lm.log_prob;
+                    }
+
+                    const float eos_pcost = static_cast<float>(getPosCost(prev_rid, 0));
+                    pos_cost_sum += eos_pcost;
+                    if (eos_pcost > pos_cost_max) pos_cost_max = eos_pcost;
+
+                    const float segs_f = static_cast<float>(p_len > 0 ? p_len : 1);
+                    const float pos_edges_f = static_cast<float>(p_len + 1);
+
+                    // 表面文字列の文字種分布・文字種遷移数
+                    int surf_chars = 0, kanji_c = 0, hira_c = 0, kata_c = 0, ascii_c = 0, sw_cnt = 0;
+                    uint8_t prev_sc = 0;
+                    for (size_t sp = 0; sp < candidate.size();) {
+                        const uint32_t cp = decodeUtf8Cp(candidate.data(), candidate.size(), sp);
+                        const uint8_t sc  = classifyUnicodeScript(cp);
+                        ++surf_chars;
+                        if (sc == 1) ++ascii_c;
+                        else if (sc == 2) ++kanji_c;
+                        else if (sc == 3) ++hira_c;
+                        else if (sc == 4) ++kata_c;
+                        if (prev_sc != 0 && sc != prev_sc) ++sw_cnt;
+                        prev_sc = sc;
+                    }
+                    const float surf_f = static_cast<float>(surf_chars > 0 ? surf_chars : 1);
+
+                    const bool full_en = (p_len == 1 && (ws.arena[node_chain[0]].flags & kBeamFlagEnglish) != 0u &&
+                                          ws.arena[node_chain[0]].start_char == 0 &&
+                                          ws.arena[node_chain[0]].end_char == static_cast<uint8_t>(n_chars));
+
+                    feat.v[S1F_STAGE1_TOTAL_COST]       = static_cast<float>(finals[i].total_cost);
+                    feat.v[S1F_STAGE1_RANK]             = static_cast<float>(cand_idx);
+                    feat.v[S1F_WORD_COST_SUM]           = word_cost_sum;
+                    feat.v[S1F_WORD_COST_MAX]           = (p_len > 0) ? word_cost_max : 0.0f;
+                    feat.v[S1F_WORD_COST_MEAN]          = word_cost_sum / segs_f;
+                    feat.v[S1F_POS_COST_SUM]            = pos_cost_sum;
+                    feat.v[S1F_POS_COST_MAX]            = pos_cost_max;
+                    feat.v[S1F_POS_COST_MEAN]           = pos_cost_sum / pos_edges_f;
+                    feat.v[S1F_EOS_POS_COST]            = eos_pcost;
+                    feat.v[S1F_LM_COST_SUM]             = lm_cost_sum;
+                    feat.v[S1F_LM_LOGPROB_MEAN]         = lm_lp_sum / segs_f;
+                    feat.v[S1F_LM_LOGPROB_MIN]          = (p_len > 0) ? lm_lp_min : 0.0f;
+                    feat.v[S1F_NUM_SEGMENTS]            = static_cast<float>(p_len);
+                    feat.v[S1F_NUM_CHARS]               = static_cast<float>(surf_chars);
+                    feat.v[S1F_YOMI_CHARS]              = static_cast<float>(n_chars);
+                    feat.v[S1F_AVG_SEG_LEN]             = static_cast<float>(n_chars) / segs_f;
+                    feat.v[S1F_OOV_COUNT]               = static_cast<float>(oov_cnt);
+                    feat.v[S1F_SHORT_PENALTY_COUNT]     = static_cast<float>(short_pen_cnt);
+                    feat.v[S1F_LM_4G_COUNT]             = static_cast<float>(lm_cnt[4]);
+                    feat.v[S1F_LM_3G_COUNT]             = static_cast<float>(lm_cnt[3]);
+                    feat.v[S1F_LM_2G_COUNT]             = static_cast<float>(lm_cnt[2]);
+                    feat.v[S1F_LM_1G_COUNT]             = static_cast<float>(lm_cnt[1]);
+                    feat.v[S1F_LM_UNK_COUNT]            = static_cast<float>(lm_cnt[0]);
+                    feat.v[S1F_LM_4G_RATE]              = static_cast<float>(lm_cnt[4]) / segs_f;
+                    feat.v[S1F_LM_3G_RATE]              = static_cast<float>(lm_cnt[3]) / segs_f;
+                    feat.v[S1F_LM_2G_RATE]              = static_cast<float>(lm_cnt[2]) / segs_f;
+                    feat.v[S1F_LM_1G_RATE]              = static_cast<float>(lm_cnt[1]) / segs_f;
+                    feat.v[S1F_LM_UNK_RATE]             = static_cast<float>(lm_cnt[0]) / segs_f;
+                    feat.v[S1F_MIN_LM_ORDER]            = static_cast<float>(p_len > 0 ? min_lm_ord : 0);
+                    feat.v[S1F_EN_NODE_COUNT]           = static_cast<float>(en_cnt);
+                    feat.v[S1F_EN_TIER1_COUNT]          = static_cast<float>(en_t1_cnt);
+                    feat.v[S1F_EN_TIER2_COUNT]          = static_cast<float>(en_t2_cnt);
+                    feat.v[S1F_BIO_OOV_COUNT]           = static_cast<float>(bio_cnt);
+                    feat.v[S1F_SCRIPT_SWITCH_COUNT]     = static_cast<float>(sw_cnt);
+                    feat.v[S1F_COVERS_ROMAJI_BROKEN]    = covers_broken ? 1.0f : 0.0f;
+                    feat.v[S1F_INPUT_HAS_ROMAJI_BROKEN] = input_has_broken ? 1.0f : 0.0f;
+                    feat.v[S1F_FULL_SPAN_EN_EXACT]      = full_en ? 1.0f : 0.0f;
+                    feat.v[S1F_EN_CHAR_RATIO]           = static_cast<float>(en_char_cnt) / static_cast<float>(n_chars);
+                    feat.v[S1F_KANJI_RATIO]             = static_cast<float>(kanji_c) / surf_f;
+                    feat.v[S1F_HIRA_RATIO]              = static_cast<float>(hira_c) / surf_f;
+                    feat.v[S1F_KATA_RATIO]              = static_cast<float>(kata_c) / surf_f;
+                    feat.v[S1F_ASCII_RATIO]             = static_cast<float>(ascii_c) / surf_f;
+                    ws.cand_feature_count = cand_idx + 1;
+                }
+
                 out_candidates.push_back(std::move(candidate));
                 if (out_costs) out_costs->push_back(finals[i].total_cost);
                 if (out_segments) {
@@ -1117,6 +1285,29 @@ public:
                     }
                     out_segments->push_back(std::move(segs));
                 }
+            }
+        }
+
+        // グループ内コスト相対特徴量（cost_diff_from_best / cost_zscore）を確定
+        if (ws.cand_feature_count > 0) {
+            float best_cost = ws.cand_features[0].v[S1F_STAGE1_TOTAL_COST];
+            float sum_cost  = 0.0f;
+            for (size_t ci = 0; ci < ws.cand_feature_count; ++ci) {
+                const float c = ws.cand_features[ci].v[S1F_STAGE1_TOTAL_COST];
+                if (c < best_cost) best_cost = c;
+                sum_cost += c;
+            }
+            const float mean_cost = sum_cost / static_cast<float>(ws.cand_feature_count);
+            float var_sum = 0.0f;
+            for (size_t ci = 0; ci < ws.cand_feature_count; ++ci) {
+                const float d = ws.cand_features[ci].v[S1F_STAGE1_TOTAL_COST] - mean_cost;
+                var_sum += d * d;
+            }
+            const float std_cost = std::sqrt(var_sum / static_cast<float>(ws.cand_feature_count));
+            for (size_t ci = 0; ci < ws.cand_feature_count; ++ci) {
+                const float c = ws.cand_features[ci].v[S1F_STAGE1_TOTAL_COST];
+                ws.cand_features[ci].v[S1F_COST_DIFF_FROM_BEST] = c - best_cost;
+                ws.cand_features[ci].v[S1F_COST_ZSCORE]         = (c - mean_cost) / (std_cost + 1.0f);
             }
         }
     }
