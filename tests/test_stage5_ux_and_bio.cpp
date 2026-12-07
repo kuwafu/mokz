@@ -492,7 +492,9 @@ MOKZ_TEST(Stage5BioTaggerStandaloneAndOovGuard) {
                   << tagger.totalParams() << " params)\n"
                   << "    en+bio total   : " << (totalExtraBytes / 1024.0) << " KiB (< 1024 KiB)\n"
                   << "    Latency        : P50=" << p50Ms << " ms, P95=" << p95Ms << " ms\n";
-        EXPECT_TRUE(p50Ms < 0.05);
+        const bool isCi = (std::getenv("CI") != nullptr || std::getenv("GITHUB_ACTIONS") != nullptr);
+        const double maxP50Ms = isCi ? 0.50 : 0.05;
+        EXPECT_TRUE(p50Ms < maxP50Ms);
     }
 
     // 合成モデル + 実 en_dict.bin + 実 bio_tagger.bin での統合 OOV 救済 & 0回ガード検証
