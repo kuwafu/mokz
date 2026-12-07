@@ -124,7 +124,8 @@ private:
     HRESULT drainEditSessionQueueInEditSession(ITfContext* pic, TfEditCookie ec);
     HRESULT applySnapshotInEditSession(ITfContext* pic,
                                        TfEditCookie ec,
-                                       const ipc::SessionSnapshot& snap);
+                                       const ipc::SessionSnapshot& snap,
+                                       bool updateCandidateUi = true);
     HRESULT failSafeEndCompositionInEditSession(ITfContext* pic, TfEditCookie ec) noexcept;
 
     void clearDisplayAttribute(ITfContext* pic, TfEditCookie ec, ITfRange* range) const noexcept;

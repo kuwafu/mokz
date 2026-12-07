@@ -16,8 +16,14 @@ constexpr DWORD kDwmwaWindowCornerPreference = 33;
 constexpr DWORD kDwmwaBorderColor            = 34;
 constexpr DWORD kDwmwcpRound                 = 2;
 
-using PfnDwmSetWindowAttribute = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
-using PfnGetDpiForMonitor      = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+using PfnDwmSetWindowAttribute              = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+using PfnGetDpiForMonitor                   = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+using PfnGetDpiForWindow                    = UINT(WINAPI*)(HWND);
+using PfnGetThreadDpiAwarenessContext       = HANDLE(WINAPI*)();
+using PfnGetAwarenessFromDpiAwarenessContext = int(WINAPI*)(HANDLE);
+
+constexpr int kDpiAwarenessInvalid          = -1;
+constexpr int kDpiAwarenessPerMonitorAware  = 2;
 
 struct ThemePalette {
     COLORREF bg;
@@ -64,6 +70,47 @@ constexpr ThemePalette kDarkPalette{
     RGB(52, 52, 56),    // divider
 };
 
+bool querySystemHighContrast() noexcept {
+    HIGHCONTRASTW hc{};
+    hc.cbSize = sizeof(hc);
+    if (::SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) != FALSE) {
+        return (hc.dwFlags & HCF_HIGHCONTRASTON) != 0;
+    }
+    return false;
+}
+
+ThemePalette buildHighContrastPalette() noexcept {
+    const COLORREF bg     = ::GetSysColor(COLOR_WINDOW);
+    const COLORREF fg     = ::GetSysColor(COLOR_WINDOWTEXT);
+    const COLORREF selBg  = ::GetSysColor(COLOR_HIGHLIGHT);
+    const COLORREF selFg  = ::GetSysColor(COLOR_HIGHLIGHTTEXT);
+    const COLORREF frame  = ::GetSysColor(COLOR_WINDOWFRAME);
+    const COLORREF border = (frame != bg) ? frame : fg;
+    const COLORREF btnBg  = ::GetSysColor(COLOR_BTNFACE);
+    const COLORREF hover  = (btnBg != bg && btnBg != selBg) ? btnBg : bg;
+    return ThemePalette{
+        bg,     // bg
+        border, // border
+        fg,     // text
+        fg,     // indexText
+        selBg,  // selBg
+        selFg,  // selAccent
+        selFg,  // selText
+        selFg,  // selIndexText
+        hover,  // hoverBg
+        bg,     // footerBg
+        fg,     // footerText
+        border, // divider
+    };
+}
+
+ThemePalette resolveActivePalette(bool darkTheme, bool highContrast) noexcept {
+    if (highContrast) {
+        return buildHighContrastPalette();
+    }
+    return darkTheme ? kDarkPalette : kLightPalette;
+}
+
 bool querySystemDarkTheme() noexcept {
     DWORD value     = 1;
     DWORD valueSize = sizeof(value);
@@ -85,7 +132,34 @@ int scaleByDpi(int px96, int dpi) noexcept {
     return (px96 * dpi + 48) / 96;
 }
 
-int queryDpiYForRect(const RECT& rc) noexcept {
+int queryDpiYForRect(const RECT& rc, HWND hwnd) noexcept {
+    // ホストスレッドが DPI-Unaware または System-DPI-Aware の場合は GetDpiForWindow(hwnd) を優先し、
+    // 4K 200% 環境での DWM 仮想化による二重拡大 (400%) を防ぐ。
+    // Per-Monitor DPI Aware の場合は移動先モニタの物理 DPI (GetDpiForMonitor) を即座に取得する。
+    HMODULE hUser32 = ::GetModuleHandleW(L"user32.dll");
+    int awareness = kDpiAwarenessInvalid;
+    if (hUser32 != nullptr) {
+        const auto pGetThreadCtx = reinterpret_cast<PfnGetThreadDpiAwarenessContext>(
+            ::GetProcAddress(hUser32, "GetThreadDpiAwarenessContext"));
+        const auto pGetAwareness = reinterpret_cast<PfnGetAwarenessFromDpiAwarenessContext>(
+            ::GetProcAddress(hUser32, "GetAwarenessFromDpiAwarenessContext"));
+        if (pGetThreadCtx != nullptr && pGetAwareness != nullptr) {
+            awareness = pGetAwareness(pGetThreadCtx());
+        }
+        if (hwnd != nullptr &&
+            awareness != kDpiAwarenessInvalid &&
+            awareness != kDpiAwarenessPerMonitorAware) {
+            const auto pGetDpiForWindow = reinterpret_cast<PfnGetDpiForWindow>(
+                ::GetProcAddress(hUser32, "GetDpiForWindow"));
+            if (pGetDpiForWindow != nullptr) {
+                const UINT winDpi = pGetDpiForWindow(hwnd);
+                if (winDpi > 0) {
+                    return static_cast<int>(winDpi);
+                }
+            }
+        }
+    }
+
     HMONITOR hMon = ::MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
     if (hMon != nullptr) {
         HMODULE hShcore = ::GetModuleHandleW(L"shcore.dll");
@@ -193,9 +267,14 @@ bool CandidateWindow::ensureCreated(HWND ownerHint) noexcept {
 }
 
 void CandidateWindow::applyThemeAndDwmAttributes() noexcept {
-    darkTheme_ = querySystemDarkTheme();
+    darkTheme_    = querySystemDarkTheme();
+    highContrast_ = querySystemHighContrast();
     if (hwnd_ == nullptr) return;
-    if (dwmInitialized_ && lastDwmDark_ == darkTheme_) return;
+    if (dwmInitialized_ && lastDwmDark_ == darkTheme_ && lastDwmHighCont_ == highContrast_) {
+        return;
+    }
+
+    const ThemePalette pal = resolveActivePalette(darkTheme_, highContrast_);
 
     HMODULE hDwm = ::GetModuleHandleW(L"dwmapi.dll");
     bool loadedHere = false;
@@ -215,7 +294,7 @@ void CandidateWindow::applyThemeAndDwmAttributes() noexcept {
             (void)pDwmSetWindowAttribute(
                 hwnd_, kDwmwaUseImmersiveDarkMode, &darkVal, sizeof(darkVal));
 
-            const COLORREF borderColor = darkTheme_ ? kDarkPalette.border : kLightPalette.border;
+            const COLORREF borderColor = pal.border;
             (void)pDwmSetWindowAttribute(
                 hwnd_, kDwmwaBorderColor, &borderColor, sizeof(borderColor));
         }
@@ -224,8 +303,9 @@ void CandidateWindow::applyThemeAndDwmAttributes() noexcept {
         }
     }
 
-    dwmInitialized_ = true;
-    lastDwmDark_    = darkTheme_;
+    dwmInitialized_  = true;
+    lastDwmDark_     = darkTheme_;
+    lastDwmHighCont_ = highContrast_;
 }
 
 void CandidateWindow::ensureFont(int dpiY) noexcept {
@@ -377,7 +457,7 @@ void CandidateWindow::show(const ipc::CandidateList& candidates,
 
     applyThemeAndDwmAttributes();
 
-    const int dpiY = queryDpiYForRect(targetRect);
+    const int dpiY = queryDpiYForRect(targetRect, hwnd_);
     ensureFont(dpiY);
     computeLayoutAndPosition(targetRect, dpiY);
 
@@ -387,8 +467,9 @@ void CandidateWindow::show(const ipc::CandidateList& candidates,
 }
 
 void CandidateWindow::hide() noexcept {
-    visible_  = false;
-    hoverRow_ = -1;
+    visible_       = false;
+    hoverRow_      = -1;
+    trackingMouse_ = false;
     if (hwnd_ != nullptr && ::IsWindow(hwnd_)) {
         ::ShowWindow(hwnd_, SW_HIDE);
     }
@@ -396,6 +477,8 @@ void CandidateWindow::hide() noexcept {
 
 void CandidateWindow::destroy() noexcept {
     visible_        = false;
+    hoverRow_       = -1;
+    trackingMouse_  = false;
     dwmInitialized_ = false;
     if (hwnd_ != nullptr && ::IsWindow(hwnd_)) {
         ::DestroyWindow(hwnd_);
@@ -433,7 +516,7 @@ void CandidateWindow::paint(HDC hdc) noexcept {
     const int h = rc.bottom - rc.top;
     if (w <= 0 || h <= 0) return;
 
-    const ThemePalette& pal = darkTheme_ ? kDarkPalette : kLightPalette;
+    const ThemePalette pal = resolveActivePalette(darkTheme_, highContrast_);
 
     // ダブルバッファ描画でフリッカーを防止
     HDC     memDc  = ::CreateCompatibleDC(hdc);

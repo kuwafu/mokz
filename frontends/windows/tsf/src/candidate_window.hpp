@@ -7,7 +7,6 @@
 
 #include "mokz/ipc/messages.hpp"
 #include "mokz/tsf/candidate_layout.hpp"
-#include "mokz/tsf/candidate_layout.hpp"
 #include "tsf_compat.hpp"
 
 #include <cstdint>
@@ -57,10 +56,12 @@ private:
     HFONT indexFont_ = nullptr;
     int   fontDpiY_  = 0;
 
-    bool                       visible_       = false;
-    bool                       darkTheme_     = false;
-    bool                       dwmInitialized_ = false;
-    bool                       lastDwmDark_   = false;
+    bool                       visible_         = false;
+    bool                       darkTheme_       = false;
+    bool                       highContrast_    = false;
+    bool                       dwmInitialized_  = false;
+    bool                       lastDwmDark_     = false;
+    bool                       lastDwmHighCont_ = false;
     std::uint32_t              pageStart_     = 0;
     std::uint32_t              selectedLocal_ = 0;
     std::uint32_t              pageNumber_    = 1;

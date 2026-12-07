@@ -1,0 +1,469 @@
+#include "test_framework.hpp"
+
+#include "mokz/engine_runtime.hpp"
+#include "mokz/ipc/messages.hpp"
+#include "mokz/server/server_dispatcher.hpp"
+#include "mokz/server/session_manager.hpp"
+#include "mokz/session/mokz_session.hpp"
+#include "mokz/tsf/candidate_layout.hpp"
+#include "mokz/tsf/edit_session_queue.hpp"
+#include "mokz/tsf/key_translator.hpp"
+
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <marisa.h>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+std::filesystem::path findRepoFile(const char* rel) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path cur = fs::current_path(ec);
+    for (int depth = 0; depth < 6; ++depth) {
+        fs::path cand = cur / rel;
+        if (std::filesystem::is_regular_file(cand, ec)) return cand;
+        if (!cur.has_parent_path() || cur == cur.parent_path()) break;
+        cur = cur.parent_path();
+    }
+    return {};
+}
+
+bool createSyntheticDictForIssues(const std::filesystem::path& dir) {
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+
+    struct Entry {
+        std::string yomi;
+        std::string surf;
+        uint16_t    pos;
+        int16_t     cost;
+    };
+    const std::vector<Entry> entries = {
+        {"に", "に", 372, 2200},
+        {"で", "で", 370, 2200},
+        {"の", "の", 374, 2200},
+        {"を", "を", 379, 2200},
+        {"は", "は", 376, 2200},
+        {"かんじ", "漢字", 1851, 3000},
+        {"かんじ", "感じ", 1851, 3300},
+        {"かんじ", "幹事", 1851, 3600},
+        {"にほんご", "日本語", 1851, 3100},
+        {"がくしゅう", "学習", 1841, 3100},
+        {"ぎ", "ぎ", 1851, 7000},
+        {"てゅ", "てゅ", 1851, 8000},
+        {"ちい", "小い", 1851, 5000},
+        {"こう", "高", 1851, 3200},
+        {"こう", "公", 1851, 3400},
+        {"こう", "校", 1851, 3600},
+    };
+
+    marisa::Keyset ks;
+    std::map<std::string, std::vector<Entry>> grouped;
+    for (const auto& e : entries) grouped[e.yomi].push_back(e);
+    for (const auto& [y, _] : grouped) ks.push_back(y.c_str(), y.size());
+    marisa::Trie trie;
+    trie.build(ks);
+
+    const auto triePath = dir / "tmp.marisa";
+    trie.save(triePath.string().c_str());
+    std::ifstream tif(triePath, std::ios::binary);
+    std::vector<char> trieBytes((std::istreambuf_iterator<char>(tif)),
+                                std::istreambuf_iterator<char>());
+    tif.close();
+    std::filesystem::remove(triePath, ec);
+
+    std::vector<uint32_t>           tokenOffsets(trie.size() + 1, 0);
+    std::vector<hp_ime::WordToken>  tokens;
+    std::string                     strPool;
+    marisa::Agent                   ag;
+    std::vector<std::vector<Entry>> byId(trie.size());
+    for (const auto& [y, vec] : grouped) {
+        ag.set_query(y.c_str(), y.size());
+        if (trie.lookup(ag)) byId[ag.key().id()] = vec;
+    }
+    for (size_t id = 0; id < trie.size(); ++id) {
+        tokenOffsets[id] = static_cast<uint32_t>(tokens.size());
+        for (const auto& e : byId[id]) {
+            hp_ime::WordToken wt{};
+            wt.string_offset = static_cast<uint32_t>(strPool.size());
+            strPool.append(e.surf);
+            strPool.push_back('\0');
+            wt.left_pos_id  = e.pos;
+            wt.right_pos_id = e.pos;
+            wt.cost         = e.cost;
+            wt.flags        = 0;
+            tokens.push_back(wt);
+        }
+    }
+    tokenOffsets[trie.size()] = static_cast<uint32_t>(tokens.size());
+
+    constexpr uint32_t kPosDim = 2672;
+    std::vector<int16_t> posMatrix(static_cast<size_t>(kPosDim) * kPosDim, 1500);
+    for (uint32_t r = 0; r < kPosDim; ++r) {
+        posMatrix[static_cast<size_t>(r) * kPosDim + 0] = 0;
+    }
+
+    hp_ime::DictHeader dh{};
+    std::memcpy(dh.magic, "MYIMEDIC", 8);
+    dh.version                 = 1;
+    dh.marisa_size             = static_cast<uint32_t>(trieBytes.size());
+    dh.marisa_offset           = hp_ime::align64(sizeof(hp_ime::DictHeader));
+    const uint64_t tokOff      = hp_ime::align64(dh.marisa_offset + dh.marisa_size);
+    const uint64_t tokOffBytes = (static_cast<uint64_t>(trie.size()) + 1ULL) * sizeof(uint32_t);
+    dh.token_table_offset      = hp_ime::align64(tokOff + tokOffBytes);
+    dh.token_count             = static_cast<uint32_t>(tokens.size());
+    dh.token_stride            = sizeof(hp_ime::WordToken);
+    dh.string_pool_offset =
+        hp_ime::align64(dh.token_table_offset + tokens.size() * sizeof(hp_ime::WordToken));
+    dh.string_pool_size   = static_cast<uint32_t>(strPool.size());
+    dh.pos_count          = kPosDim;
+    dh.pos_matrix_offset  = hp_ime::align64(dh.string_pool_offset + dh.string_pool_size);
+    const uint64_t totalDictSize = dh.pos_matrix_offset + posMatrix.size() * sizeof(int16_t);
+
+    std::vector<char> dictBuf(totalDictSize, 0);
+    std::memcpy(dictBuf.data(), &dh, sizeof(dh));
+    std::memcpy(dictBuf.data() + dh.marisa_offset, trieBytes.data(), trieBytes.size());
+    std::memcpy(dictBuf.data() + tokOff, tokenOffsets.data(), tokOffBytes);
+    std::memcpy(dictBuf.data() + dh.token_table_offset, tokens.data(),
+                tokens.size() * sizeof(hp_ime::WordToken));
+    std::memcpy(dictBuf.data() + dh.string_pool_offset, strPool.data(), strPool.size());
+    std::memcpy(dictBuf.data() + dh.pos_matrix_offset, posMatrix.data(),
+                posMatrix.size() * sizeof(int16_t));
+    {
+        std::ofstream ofs(dir / "dict.bin", std::ios::binary | std::ios::trunc);
+        ofs.write(dictBuf.data(), static_cast<std::streamsize>(dictBuf.size()));
+    }
+
+    hp_ime::KenLM4Header lh{};
+    std::memcpy(lh.magic, "MYKENLM4", 8);
+    lh.version = 1;
+    const uint64_t lmOff =
+        hp_ime::align64(sizeof(hp_ime::KenLM4Header) + sizeof(hp_ime::QuantCodebook));
+    for (int i = 0; i < 4; ++i) {
+        lh.counts[i]  = 0;
+        lh.offsets[i] = lmOff;
+    }
+    std::vector<char> lmBuf(lmOff, 0);
+    std::memcpy(lmBuf.data(), &lh, sizeof(lh));
+    {
+        std::ofstream ofs(dir / "kenlm.binary", std::ios::binary | std::ios::trunc);
+        ofs.write(lmBuf.data(), static_cast<std::streamsize>(lmBuf.size()));
+    }
+
+    constexpr uint32_t kVocab = 16;
+    auto align64Sz = [](size_t v) { return (v + 63) & ~size_t(63); };
+    hp_ime::RerankerHeader rhdr{};
+    std::memcpy(rhdr.magic, "MYGRULM1", 8);
+    rhdr.version         = 1;
+    rhdr.vocab_size      = kVocab;
+    rhdr.embed_dim       = 64;
+    rhdr.hidden_dim      = 128;
+    rhdr.num_layers      = 2;
+    rhdr.char_map_count  = 1;
+    rhdr.char_map_offset = 64;
+    rhdr.weights_offset  = 128;
+    size_t off           = rhdr.weights_offset;
+    auto advance         = [&](size_t len) { off = align64Sz(off + len); };
+    advance(kVocab * 64); advance(kVocab * sizeof(float));
+    advance(384 * 64); advance(384 * sizeof(float)); advance(384 * sizeof(float));
+    advance(384 * 128); advance(384 * sizeof(float)); advance(384 * sizeof(float));
+    advance(384 * 128); advance(384 * sizeof(float)); advance(384 * sizeof(float));
+    advance(384 * 128); advance(384 * sizeof(float)); advance(384 * sizeof(float));
+    advance(64 * 128); advance(64 * sizeof(float)); advance(64 * sizeof(float));
+    advance(kVocab * sizeof(float));
+    std::vector<char> rrBuf(off, 0);
+    std::memcpy(rrBuf.data(), &rhdr, sizeof(rhdr));
+    hp_ime::CharMapEntry cme{0x4ECA, 4, 0};
+    std::memcpy(rrBuf.data() + rhdr.char_map_offset, &cme, sizeof(cme));
+    {
+        std::ofstream ofs(dir / "reranker.bin", std::ios::binary | std::ios::trunc);
+        ofs.write(rrBuf.data(), static_cast<std::streamsize>(rrBuf.size()));
+    }
+    return true;
+}
+
+struct SharedIssueRuntime {
+    mokz::EngineRuntime   rt;
+    std::filesystem::path dir;
+
+    SharedIssueRuntime() {
+        dir = std::filesystem::temp_directory_path() / "mokz_test_issue_regressions";
+        (void)createSyntheticDictForIssues(dir);
+        (void)rt.initEnginesOnly(dir);
+        if (auto p = findRepoFile("dict_tools/en_dict.bin"); !p.empty()) {
+            (void)rt.loadEnDict(p);
+        }
+        if (auto p = findRepoFile("dict_tools/bio_tagger.bin"); !p.empty()) {
+            (void)rt.loadBioTagger(p);
+        }
+        if (auto p = findRepoFile("dict_tools/reranker_v2.bin"); !p.empty()) {
+            (void)rt.loadRerankerV2(p);
+        }
+    }
+
+    ~SharedIssueRuntime() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+mokz::EngineRuntime& issueRuntime() {
+    static SharedIssueRuntime holder;
+    return holder.rt;
+}
+
+mokz::KeyEvent asciiEv(char c, uint8_t mods = mokz::KeyMod_None) {
+    mokz::KeyEvent ev;
+    ev.code      = mokz::KeyCode::PrintableAscii;
+    ev.ascii     = c;
+    ev.modifiers = mods;
+    return ev;
+}
+
+mokz::KeyEvent specialEv(mokz::KeyCode code, uint8_t mods = mokz::KeyMod_None) {
+    mokz::KeyEvent ev;
+    ev.code      = code;
+    ev.modifiers = mods;
+    return ev;
+}
+
+std::string joinPreedit(const mokz::SessionOutput& out) {
+    std::string s;
+    for (const auto& seg : out.preeditSegments) s += seg.text;
+    return s;
+}
+
+mokz::SessionOutput sendVerified(mokz::MokzSession& s, const mokz::KeyEvent& ev) {
+    const bool pred = s.wouldConsume(ev);
+    const auto out  = s.handleKeyEvent(ev);
+    EXPECT_EQ(pred, out.consumed);
+    return out;
+}
+
+} // namespace
+
+// Issue #3 & #4: 確定前次文字入力の強制確定・候補インデックス 0 リセット・変換後 BackSpace 末尾削除確定
+MOKZ_TEST(Issue3And4_ForcedCommitIndexResetAndConvertedBackSpace) {
+    mokz::EngineRuntime& rt = issueRuntime();
+    mokz::MokzSession    s(rt);
+
+    for (char c : std::string_view("nihongo")) {
+        (void)sendVerified(s, asciiEv(c));
+    }
+    const auto conv = sendVerified(s, specialEv(mokz::KeyCode::Space));
+    EXPECT_TRUE(conv.consumed);
+    EXPECT_EQ(conv.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_EQ(conv.candidates.selectedIndex, 0);
+    EXPECT_EQ(joinPreedit(conv), std::string("日本語"));
+
+    // 変換中に次文字 'a' を打鍵 -> 「日本語」を強制確定して新規 INPUTTING 「あ」開始
+    const auto nextChar = sendVerified(s, asciiEv('a'));
+    EXPECT_TRUE(nextChar.consumed);
+    EXPECT_EQ(nextChar.committedText, std::string("日本語"));
+    EXPECT_EQ(nextChar.mode, mokz::ImeMode::INPUTTING);
+    EXPECT_EQ(joinPreedit(nextChar), std::string("あ"));
+
+    // リセット後、「日本語」変換状態で BackSpace -> 末尾 1 文字削除して「日本」を即確定・コンポジション終了
+    (void)s.reset();
+    for (char c : std::string_view("nihongo")) {
+        (void)sendVerified(s, asciiEv(c));
+    }
+    (void)sendVerified(s, specialEv(mokz::KeyCode::Space));
+    const auto bs = sendVerified(s, specialEv(mokz::KeyCode::BackSpace));
+    EXPECT_TRUE(bs.consumed);
+    EXPECT_EQ(bs.committedText, std::string("日本"));
+    EXPECT_FALSE(bs.hasComposition);
+}
+
+// Issue #12 & #13: Ctrl+Shift での半角カタカナ非遷移と EMPTYCONTEXT でのトグルキー保護仕様
+MOKZ_TEST(Issue12And13_NoKatakanaLockAndElevatedToggleKeys) {
+    // Issue #12: 変換モード定義に TF_CONVERSIONMODE_KATAKANA (0x0002) が一切混入していないこと
+    constexpr std::uint32_t kTfConversionModeKatakana = 0x0002u;
+    EXPECT_EQ((mokz::tsf::kConvModeJapanese & kTfConversionModeKatakana), 0u);
+    EXPECT_EQ((mokz::tsf::kConvModeAlphanumeric & kTfConversionModeKatakana), 0u);
+
+    // Ctrl+Shift+任意キーは TSF キー変換で必ず透過されモード破壊しない
+    mokz::tsf::LocalMirrorState mirror;
+    mirror.imeOpen        = true;
+    mirror.hasComposition = true;
+    mokz::ipc::KeyEvent outKey;
+    for (std::uint16_t vk : std::vector<std::uint16_t>{'A', 'C', 'D', 'K', mokz::tsf::kVkSpace, mokz::tsf::kVkShift}) {
+        mokz::tsf::RawKeyInput raw{};
+        raw.vk        = vk;
+        raw.ctrlDown  = true;
+        raw.shiftDown = true;
+        EXPECT_EQ(mokz::tsf::classifyKeyEvent(mirror, raw, outKey), mokz::tsf::KeyDecision::PassThrough);
+    }
+
+    // Issue #13: 半角/全角キー群が TF_MOD_IGNORE_ALL_MODIFIER で登録対象に含まれること
+    const auto& specs = mokz::tsf::imeTogglePreservedKeys();
+    bool hasAuto = false;
+    bool hasEnlw = false;
+    bool hasKanji = false;
+    for (const auto& sp : specs) {
+        if (sp.vk == mokz::tsf::kVkOemAuto && sp.modifiers == mokz::tsf::kTfModIgnoreAllModifier) hasAuto = true;
+        if (sp.vk == mokz::tsf::kVkOemEnlw && sp.modifiers == mokz::tsf::kTfModIgnoreAllModifier) hasEnlw = true;
+        if (sp.vk == mokz::tsf::kVkKanji && sp.modifiers == mokz::tsf::kTfModIgnoreAllModifier) hasKanji = true;
+    }
+    EXPECT_TRUE(hasAuto);
+    EXPECT_TRUE(hasEnlw);
+    EXPECT_TRUE(hasKanji);
+}
+
+// Stage 5 UX 層 (GitHub + Space 即確定) × Windows TSF FIFO キュー / キャレット / 候補窓チラつき抑止回帰
+MOKZ_TEST(Stage5AndWindowsTsf_SpaceImmediateCommitNoFlickerAndCaretSync) {
+    mokz::EngineRuntime& rt = issueRuntime();
+    mokz::server::SessionManager sm(rt);
+    sm.registerConnection(1);
+
+    mokz::ipc::CreateSessionRequest creq{};
+    creq.clientPid  = 1234;
+    creq.clientName = "notepad.exe";
+
+    std::uint64_t       sid = 0;
+    mokz::SessionOutput initOut;
+    bool                imeOpen = true;
+    EXPECT_EQ(sm.createSession(1, creq, sid, initOut, &imeOpen), mokz::ipc::Status::Ok);
+
+    mokz::tsf::LocalMirrorState mirror;
+    mirror.imeOpen = true;
+    mokz::tsf::EditSessionQueue<int> queue;
+
+    // 1. "github" を打鍵して Stage 5 UX プレエディット "GitHub" + UTF-16 キャレット同期を確認
+    mokz::ipc::SessionSnapshot snapBeforeSpace;
+    for (char c : std::string_view("github")) {
+        mokz::SessionOutput out;
+        EXPECT_EQ(sm.handleKeyEvent(1, sid, asciiEv(c), out, &imeOpen), mokz::ipc::Status::Ok);
+        snapBeforeSpace = mokz::server::toIpcSnapshot(out, imeOpen);
+        mirror.updateFromSnapshot(snapBeforeSpace);
+    }
+    EXPECT_TRUE(snapBeforeSpace.hasComposition);
+    EXPECT_EQ(snapBeforeSpace.preedit.size(), 1u);
+    EXPECT_EQ(snapBeforeSpace.preedit[0].text, std::string("GitHub"));
+    EXPECT_EQ(mokz::tsf::computePreeditCaretUtf16Offset(snapBeforeSpace), 6u);
+
+    // 2. 先行スナップショット（候補可視）が inFlight 待機中に Space 即確定 ("GitHub ") が到着したシナリオ
+    snapBeforeSpace.candidates.visible = true;
+    snapBeforeSpace.candidates.items   = {"GitHub"};
+    EXPECT_TRUE(queue.enqueueSnapshot(100, snapBeforeSpace));
+
+    mokz::SessionOutput spaceOut;
+    EXPECT_EQ(sm.handleKeyEvent(1, sid, specialEv(mokz::KeyCode::Space), spaceOut, &imeOpen),
+              mokz::ipc::Status::Ok);
+    const mokz::ipc::SessionSnapshot snapSpace = mokz::server::toIpcSnapshot(spaceOut, imeOpen);
+    EXPECT_TRUE(snapSpace.consumed);
+    EXPECT_EQ(snapSpace.committedText, std::string("GitHub "));
+    EXPECT_FALSE(snapSpace.hasComposition);
+    EXPECT_FALSE(snapSpace.candidates.visible);
+    mirror.updateFromSnapshot(snapSpace);
+    EXPECT_FALSE(mirror.hasComposition);
+    EXPECT_FALSE(mirror.candidateVisible);
+
+    // 確定境界はコアレスされず厳密 FIFO で保持され、バッチ最終要素のみが候補窓 UI を更新する
+    EXPECT_FALSE(queue.enqueueSnapshot(100, snapSpace));
+    const auto batch = queue.drainForContext(100);
+    EXPECT_EQ(batch.size(), 2u);
+    EXPECT_TRUE(batch[0].snapshot.candidates.visible);
+    EXPECT_EQ(batch[1].snapshot.committedText, std::string("GitHub "));
+    EXPECT_FALSE(batch[1].snapshot.candidates.visible);
+
+    // drainEditSessionQueueInEditSession と同一のバッチ最終更新ルールを検証:
+    // 中間スナップショットで show されず、最終スナップショットのみで hide が確定する
+    int showCalls = 0;
+    int hideCalls = 0;
+    for (std::size_t i = 0; i < batch.size(); ++i) {
+        const bool isLastInBatch = (i + 1 == batch.size());
+        if (isLastInBatch) {
+            if (batch[i].snapshot.candidates.visible && !batch[i].snapshot.candidates.items.empty()) {
+                ++showCalls;
+            } else {
+                ++hideCalls;
+            }
+        }
+    }
+    EXPECT_EQ(showCalls, 0);
+    EXPECT_EQ(hideCalls, 1);
+    EXPECT_FALSE(queue.finishEditSession().has_value());
+}
+
+// Stage 6 × Windows TSF フォーカス移動: 未確定なし状態でも CommitAction::Commit が左文脈を安全クリア
+MOKZ_TEST(Stage6AndWindowsTsf_FocusLossClearsLeftContextWithoutEdit) {
+    mokz::EngineRuntime& rt = issueRuntime();
+    mokz::server::SessionManager sm(rt);
+    sm.registerConnection(2);
+
+    mokz::ipc::CreateSessionRequest creq{};
+    creq.clientPid  = 5678;
+    creq.clientName = "win_app.exe";
+
+    std::uint64_t       sid = 0;
+    mokz::SessionOutput initOut;
+    bool                imeOpen = true;
+    EXPECT_EQ(sm.createSession(2, creq, sid, initOut, &imeOpen), mokz::ipc::Status::Ok);
+
+    // テキストボックス A で「日本語」を確定（左文脈が積まれるが hasComposition == false）
+    mokz::SessionOutput out;
+    for (char c : std::string_view("nihongo")) {
+        EXPECT_EQ(sm.handleKeyEvent(2, sid, asciiEv(c), out, &imeOpen), mokz::ipc::Status::Ok);
+    }
+    EXPECT_EQ(sm.handleKeyEvent(2, sid, specialEv(mokz::KeyCode::Space), out, &imeOpen), mokz::ipc::Status::Ok);
+    EXPECT_EQ(sm.handleKeyEvent(2, sid, specialEv(mokz::KeyCode::Enter), out, &imeOpen), mokz::ipc::Status::Ok);
+    EXPECT_EQ(out.committedText, std::string("日本語"));
+    EXPECT_FALSE(out.hasComposition);
+
+    // 別テキストボックスへフォーカス移動時に TSF が送る CommitAction::Commit で
+    // 余計な確定テキストを出さず（空文字・consumed=false）サーバー側左文脈のみ安全クリアする
+    mokz::SessionOutput focusOutSnap;
+    EXPECT_EQ(sm.commitAction(2, sid, mokz::ipc::CommitActionKind::Commit, focusOutSnap, &imeOpen),
+              mokz::ipc::Status::Ok);
+    EXPECT_TRUE(focusOutSnap.committedText.empty());
+    EXPECT_FALSE(focusOutSnap.hasComposition);
+    EXPECT_FALSE(focusOutSnap.consumed);
+
+    // 続けて別テキストボックスで新規入力しても正常に変換できる
+    for (char c : std::string_view("gakushuu")) {
+        EXPECT_EQ(sm.handleKeyEvent(2, sid, asciiEv(c), out, &imeOpen), mokz::ipc::Status::Ok);
+    }
+    EXPECT_EQ(sm.handleKeyEvent(2, sid, specialEv(mokz::KeyCode::Space), out, &imeOpen), mokz::ipc::Status::Ok);
+    EXPECT_EQ(joinPreedit(out), std::string("学習"));
+}
+
+// Multi-Monitor / 4K 200% DPI クランプ＆Issue #15 グリッド境界配置の検証
+MOKZ_TEST(WindowsUi_4kMultiMonitorCandidatePopupClamping) {
+    // 左側サブモニタ（負座標: -1920..0）かつ下端付近のキャレット -> 上側反転＆左端クランプ
+    const mokz::tsf::ScreenRect leftWork{-1920, 0, 0, 1040};
+    const mokz::tsf::ScreenRect caretBottomLeft{-1910, 1010, -1908, 1034};
+    const auto pos1 = mokz::tsf::computeCandidatePopupPosition(caretBottomLeft, 320, 260, leftWork, 4);
+    EXPECT_TRUE(pos1.x >= leftWork.left && pos1.x + 320 <= leftWork.right);
+    EXPECT_TRUE(pos1.y >= leftWork.top && pos1.y + 260 <= leftWork.bottom);
+    EXPECT_TRUE(pos1.y < caretBottomLeft.top); // 上側へフリップ
+
+    // 4K 200% モニタ（3840x2100）の右端付近で 4 列グリッド展開 -> 画面外に飛び出さないこと
+    const mokz::tsf::ScreenRect uhdWork{0, 0, 3840, 2100};
+    const mokz::tsf::ScreenRect caretRightEdge{3750, 200, 3752, 248};
+    const auto grid = mokz::tsf::computeCandidateGridLayout(40, 12, 9, 4, false);
+    EXPECT_TRUE(grid.expanded);
+    EXPECT_EQ(grid.columns, 4u);
+    mokz::tsf::CandidateWindowStyleMetrics m200{};
+    m200.padding       = 8;
+    m200.rowHeight     = 50;
+    m200.footerHeight  = 36;
+    m200.minSingleColW = 280;
+    m200.maxSingleColW = 840;
+    m200.minGridColW   = 160;
+    m200.maxGridColW   = 360;
+    m200.minGridWinW   = 440;
+    m200.cellChromeW   = 76;
+    m200.footerPadW    = 40;
+    const auto dims = mokz::tsf::computeCandidatePopupDimensions(grid.columns, grid.rows, 200, 180, m200);
+    const auto pos2 = mokz::tsf::computeCandidatePopupPosition(caretRightEdge, dims.popupWidth, dims.popupHeight, uhdWork, 8);
+    EXPECT_TRUE(pos2.x >= uhdWork.left && pos2.x + dims.popupWidth <= uhdWork.right);
+    EXPECT_TRUE(pos2.y >= uhdWork.top && pos2.y + dims.popupHeight <= uhdWork.bottom);
+}
+
+MOKZ_TEST_MAIN()

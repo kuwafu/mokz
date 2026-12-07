@@ -42,6 +42,14 @@ if(MOKZ_BUILD_CORE AND MOKZ_BUILD_IPC)
     add_executable(test_server_session test_server_session.cpp)
     target_link_libraries(test_server_session PRIVATE mokz_server_core mokz_tsf_logic)
     mokz_configure_test_target(test_server_session)
+
+    # 第8段: GitHub Issues (#1..#15) および Windows TSF/UI・Stage5/6 連携回帰テスト
+    add_executable(test_issue_regressions test_issue_regressions.cpp)
+    target_link_libraries(test_issue_regressions PRIVATE mokz_server_core mokz_tsf_logic mokz_core)
+    mokz_configure_test_target(test_issue_regressions)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(test_issue_regressions PRIVATE -Wstack-usage=8192)
+    endif()
 endif()
 
 if(MOKZ_IBUS_ENABLED AND MOKZ_BUILD_CORE)
