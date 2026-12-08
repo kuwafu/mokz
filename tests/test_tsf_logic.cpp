@@ -1,6 +1,7 @@
 #include "test_framework.hpp"
 
 #include "mokz/tsf/candidate_layout.hpp"
+#include "mokz/tsf/edit_session_queue.hpp"
 #include "mokz/tsf/key_translator.hpp"
 
 using namespace mokz::tsf;
@@ -590,6 +591,126 @@ MOKZ_TEST(Issue15CandidateGridLayoutCompactWidthAndSingleKanjiMirror) {
         mirror.updateFromSnapshot(normalSnap);
         EXPECT_FALSE(mirror.singleKanjiExpanded);
     }
+}
+
+MOKZ_TEST(Stage1HyphenOemMinusAndSubtractFallback) {
+    KeyEvent outKey;
+    LocalMirrorState composing{true, true, ImeMode::Inputting, false, false, 1};
+    LocalMirrorState idle{true, false, ImeMode::Inputting, false, false, 0};
+
+    // 1. VK_OEM_MINUS (0xBD) は ToUnicodeEx が 0 を返しても非 Shift なら確実に ASCII '-' になる
+    {
+        RawKeyInput rawZero{kVkOemMinus, false, false, false, false, 0, false, 0x0C};
+        EXPECT_EQ(classifyKeyEvent(composing, rawZero, outKey), KeyDecision::QueryServerTestKey);
+        EXPECT_EQ(outKey, (KeyEvent{KeyCode::PrintableAscii, kModNone, '-'}));
+
+        EXPECT_EQ(classifyKeyEvent(idle, rawZero, outKey), KeyDecision::EatLocallyThenKey);
+        EXPECT_EQ(outKey, (KeyEvent{KeyCode::PrintableAscii, kModNone, '-'}));
+    }
+
+    // 2. VK_SUBTRACT (テンキー '-') も ToUnicodeEx == 0 で確実に ASCII '-' になる
+    {
+        RawKeyInput rawSub{kVkSubtract, false, false, false, false, 0, false, 0x4A};
+        EXPECT_EQ(classifyKeyEvent(composing, rawSub, outKey), KeyDecision::QueryServerTestKey);
+        EXPECT_EQ(outKey, (KeyEvent{KeyCode::PrintableAscii, kModNone, '-'}));
+    }
+
+    // 3. ToUnicodeEx が長音符 U+30FC / 全角ハイフン U+FF0D を返した場合も '-' へ正規化される
+    {
+        RawKeyInput rawChoon{kVkOemMinus, false, false, false, false, 0x30FCu, false, 0x0C};
+        EXPECT_TRUE(translateRawKeyToIpc(composing, rawChoon, outKey));
+        EXPECT_EQ(outKey, (KeyEvent{KeyCode::PrintableAscii, kModNone, '-'}));
+
+        RawKeyInput rawFullwidth{0, false, false, false, false, 0xFF0Du, false, 0};
+        EXPECT_TRUE(translateRawKeyToIpc(composing, rawFullwidth, outKey));
+        EXPECT_EQ(outKey, (KeyEvent{KeyCode::PrintableAscii, kModNone, '-'}));
+    }
+
+    // 4. Shift + VK_OEM_MINUS は US ('_') / JIS ('=') の記号をそのまま維持する
+    {
+        RawKeyInput rawUsShift{kVkOemMinus, true, false, false, false, '_', false, 0x0C};
+        EXPECT_TRUE(translateRawKeyToIpc(composing, rawUsShift, outKey));
+        EXPECT_EQ(outKey, (KeyEvent{KeyCode::PrintableAscii, kModShift, '_'}));
+
+        RawKeyInput rawJisShift{kVkOemMinus, true, false, false, false, '=', false, 0x0C};
+        EXPECT_TRUE(translateRawKeyToIpc(composing, rawJisShift, outKey));
+        EXPECT_EQ(outKey, (KeyEvent{KeyCode::PrintableAscii, kModShift, '='}));
+    }
+
+    // 5. 一時英字モード (tempAsciiMode == true) でも VK_OEM_MINUS は ASCII '-' として渡される
+    {
+        LocalMirrorState tempAscii{true, true, ImeMode::Inputting, false, true, 3};
+        RawKeyInput rawMinus{kVkOemMinus, false, false, false, false, 0, false, 0x0C};
+        EXPECT_EQ(classifyKeyEvent(tempAscii, rawMinus, outKey), KeyDecision::QueryServerTestKey);
+        EXPECT_EQ(outKey, (KeyEvent{KeyCode::PrintableAscii, kModNone, '-'}));
+    }
+}
+
+MOKZ_TEST(Stage1EditSessionQueueSerializesCommitAndSubsequentTyping) {
+    auto makeSnap = [](std::string committed, bool hasComp, std::string preedit) {
+        SessionSnapshot s;
+        s.consumed       = true;
+        s.hasComposition = hasComp;
+        s.committedText  = std::move(committed);
+        if (!preedit.empty()) {
+            s.preedit.push_back(PreeditSegment{std::move(preedit), PreeditStyle::Underline});
+        }
+        return s;
+    };
+
+    // 1. 「おそらくだ」確定 (TF_S_ASYNC 待ち) 直後に高速打鍵 k->y->o->d->o->u が到着したケース:
+    //    - 先頭確定のみ RequestEditSession 発行 (true) し、後続は追加発行しない (false) ことで
+    //      後続の同期 EditSession が先行の非同期確定を追い越す順序逆転を構造的に防止する。
+    //    - 確定スナップショットは後続未確定更新とコアレスされず、厳密 FIFO 順で適用される。
+    EditSessionQueue<int> q;
+    EXPECT_TRUE(q.enqueueSnapshot(1, makeSnap("おそらくだ", false, "")));
+    EXPECT_TRUE(q.inFlight());
+    EXPECT_FALSE(q.enqueueSnapshot(1, makeSnap("", true, "k")));
+    EXPECT_FALSE(q.enqueueSnapshot(1, makeSnap("", true, "ky")));
+    EXPECT_FALSE(q.enqueueSnapshot(1, makeSnap("", true, "きょ")));
+    EXPECT_FALSE(q.enqueueSnapshot(1, makeSnap("", true, "きょd")));
+    EXPECT_FALSE(q.enqueueSnapshot(1, makeSnap("", true, "きょど")));
+    EXPECT_FALSE(q.enqueueSnapshot(1, makeSnap("", true, "きょどう")));
+    EXPECT_EQ(q.pendingCount(), 2u); // [確定("おそらくだ"), 最新未確定("きょどう")]
+
+    auto batch = q.drainForContext(1);
+    EXPECT_EQ(batch.size(), 2u);
+    EXPECT_EQ(batch[0].kind, EditSessionOpKind::ApplySnapshot);
+    EXPECT_EQ(batch[0].snapshot.committedText, std::string("おそらくだ"));
+    EXPECT_FALSE(batch[0].snapshot.hasComposition);
+    EXPECT_EQ(batch[1].kind, EditSessionOpKind::ApplySnapshot);
+    EXPECT_TRUE(batch[1].snapshot.committedText.empty());
+    EXPECT_TRUE(batch[1].snapshot.hasComposition);
+    EXPECT_EQ(batch[1].snapshot.preedit.size(), 1u);
+    EXPECT_EQ(batch[1].snapshot.preedit[0].text, std::string("きょどう"));
+    EXPECT_FALSE(q.finishEditSession().has_value());
+    EXPECT_FALSE(q.inFlight());
+
+    // 2. 変換中次文字自動確定 (committedText="おそらくだ" + preedit="k") 直後の後続打鍵 y->o:
+    //    自動確定スナップショットは committedText 非空のため後続未確定更新で上書きされないこと。
+    EXPECT_TRUE(q.enqueueSnapshot(1, makeSnap("おそらくだ", true, "k")));
+    EXPECT_FALSE(q.enqueueSnapshot(1, makeSnap("", true, "ky")));
+    EXPECT_FALSE(q.enqueueSnapshot(1, makeSnap("", true, "きょ")));
+    EXPECT_EQ(q.pendingCount(), 2u);
+    batch = q.drainForContext(1);
+    EXPECT_EQ(batch.size(), 2u);
+    EXPECT_EQ(batch[0].snapshot.committedText, std::string("おそらくだ"));
+    EXPECT_EQ(batch[0].snapshot.preedit[0].text, std::string("k"));
+    EXPECT_EQ(batch[1].snapshot.committedText, std::string(""));
+    EXPECT_EQ(batch[1].snapshot.preedit[0].text, std::string("きょ"));
+    EXPECT_FALSE(q.finishEditSession().has_value());
+
+    // 3. コンテキスト切替 (ctx 1 確定 -> ctx 2 入力) および RequestEditSession 失敗時の回復
+    EXPECT_TRUE(q.enqueueSnapshot(1, makeSnap("おそらくだ", false, "")));
+    EXPECT_FALSE(q.enqueueSnapshot(2, makeSnap("", true, "きょ")));
+    auto nextAfterFail = q.onRequestFailed(1);
+    EXPECT_TRUE(nextAfterFail.has_value());
+    EXPECT_EQ(*nextAfterFail, 2);
+    batch = q.drainForContext(2);
+    EXPECT_EQ(batch.size(), 1u);
+    EXPECT_EQ(batch[0].snapshot.preedit[0].text, std::string("きょ"));
+    EXPECT_FALSE(q.finishEditSession().has_value());
+    EXPECT_FALSE(q.inFlight());
 }
 
 MOKZ_TEST_MAIN()

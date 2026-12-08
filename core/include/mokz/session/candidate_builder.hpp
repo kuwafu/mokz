@@ -33,7 +33,9 @@ public:
         const std::string& rawInput,
         const std::set<int>& forcedBoundaries,
         std::vector<std::string>& outCandidates,
-        std::vector<bool>& outIsWhole)
+        std::vector<bool>& outIsWhole,
+        const DualBufferView* dualView = nullptr,
+        const hp_ime::LeftContextView* leftCtx = nullptr)
     {
         outCandidates.clear();
         outIsWhole.clear();
@@ -94,7 +96,8 @@ public:
                 }
             }
 
-            auto liveSegments = ViterbiEngine::convertToSegments(runtime, ws, evalYomi, forcedBoundaries);
+            auto liveSegments = ViterbiEngine::convertToSegments(
+                runtime, ws, evalYomi, forcedBoundaries, dualView, leftCtx);
             std::string fullViterbi;
             for (const auto& seg : liveSegments) {
                 fullViterbi += seg.word;
@@ -112,7 +115,7 @@ public:
 
             std::vector<std::string> ranked;
             if (runtime.enginesReady()) {
-                ViterbiEngine::rankTopCandidates(runtime, ws, evalYomi, 8, ranked);
+                ViterbiEngine::rankTopCandidates(runtime, ws, evalYomi, 8, ranked, dualView, leftCtx);
             }
 
             size_t pushedRanked = 0;
@@ -141,7 +144,8 @@ public:
             for (const auto& p : expandedPendingPrefixes) {
                 if (p == "ん") {
                     const std::string withN = evalYomi + "ん";
-                    auto liveSegments = ViterbiEngine::convertToSegments(runtime, ws, withN, forcedBoundaries);
+                    auto liveSegments = ViterbiEngine::convertToSegments(
+                        runtime, ws, withN, forcedBoundaries, nullptr, leftCtx);
                     std::string fullViterbi;
                     for (const auto& seg : liveSegments) fullViterbi += seg.word;
                     if (!fullViterbi.empty()) pushCandidate(fullViterbi);
@@ -171,10 +175,13 @@ public:
             }
         }
 
-        // 5. 確定済みひらがなのカタカナ／そのまま表記フォールバック
+        // 5. 確定済みひらがなのカタカナ／そのまま表記／生 ASCII フォールバック
         if (!hasPending && !evalYomi.empty()) {
             pushCandidate(KanaUtils::applyFnConversion(evalYomi, rawInput, FnKey::F7));
             pushCandidate(evalYomi);
+            if (dualView != nullptr && runtime.stage1().hasEnDict() && !dualView->rawAscii().empty()) {
+                pushCandidate(std::string(dualView->rawAscii()));
+            }
         }
     }
 
@@ -188,7 +195,9 @@ public:
         bool segmentEdited,
         std::vector<std::string>& outCandidates,
         std::vector<int>& outCandidateCharLengths,
-        std::vector<bool>& outIsWhole)
+        std::vector<bool>& outIsWhole,
+        const DualBufferView* dualView = nullptr,
+        const hp_ime::LeftContextView* leftCtx = nullptr)
     {
         (void)currentPreedit;
         (void)rawInput;
@@ -327,8 +336,9 @@ public:
 
         // 5. N-best 上位分割パス候補（Viterbi + KenLM + Reranker）
         if (runtime.enginesReady()) {
+            const hp_ime::LeftContextView* segLeftCtx = (focusedSegmentIndex == 0) ? leftCtx : nullptr;
             std::vector<std::string> nbestFull;
-            ViterbiEngine::rankTopCandidates(runtime, ws, activeSeg.yomi, 12, nbestFull);
+            ViterbiEngine::rankTopCandidates(runtime, ws, activeSeg.yomi, 12, nbestFull, nullptr, segLeftCtx);
             size_t pushedNbest = 0;
             for (const auto& c : nbestFull) {
                 pushCandidate(c);
@@ -351,7 +361,7 @@ public:
 
             if (!suffixWord.empty() && stemYomi != activeSeg.yomi) {
                 std::vector<std::string> nbestStem;
-                ViterbiEngine::rankTopCandidates(runtime, ws, stemYomi, 8, nbestStem);
+                ViterbiEngine::rankTopCandidates(runtime, ws, stemYomi, 8, nbestStem, nullptr, segLeftCtx);
                 for (std::string c : nbestStem) {
                     if (c.size() < suffixWord.size() ||
                         c.compare(c.size() - suffixWord.size(), suffixWord.size(), suffixWord) != 0) {
@@ -381,9 +391,17 @@ public:
             }
         }
 
-        // 7. ひらがな・カタカナ表記フォールバック
+        // 7. ひらがな・カタカナ・生 ASCII 表記フォールバック
         pushCandidate(activeSeg.yomi);
         pushCandidate(KanaUtils::applyFnConversion(activeSeg.yomi, "", FnKey::F7));
+        if (dualView != nullptr && runtime.stage1().hasEnDict() &&
+            activeSeg.startChar >= 0 && activeSeg.endChar > activeSeg.startChar) {
+            const std::string_view rawSlice = dualView->rawSliceForKanaRange(
+                static_cast<size_t>(activeSeg.startChar), static_cast<size_t>(activeSeg.endChar));
+            if (!rawSlice.empty()) {
+                pushCandidate(std::string(rawSlice));
+            }
+        }
 
         // 8. Issue #15: 単漢字専用枠「単漢字...」を末尾へ配置（展開は選択・決定時に遅延実行）
         {

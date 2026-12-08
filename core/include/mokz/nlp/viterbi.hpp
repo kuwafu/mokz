@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mokz/engine_runtime.hpp"
+#include "mokz/input/dual_input_buffer.hpp"
 #include "mokz/input/kana_utils.hpp"
 #include "mokz/nlp/engine_workspace.hpp"
 #include "mokz/nlp/en_jp_splitter.hpp"
@@ -41,7 +42,9 @@ public:
         const EngineRuntime& runtime,
         EngineWorkspace& ws,
         const std::string& preedit,
-        const std::set<int>& forcedBoundaries = emptyIntSet())
+        const std::set<int>& forcedBoundaries = emptyIntSet(),
+        const DualBufferView* dualView = nullptr,
+        const hp_ime::LeftContextView* leftCtx = nullptr)
     {
         if (preedit.empty() || !runtime.enginesReady()) {
             return {};
@@ -59,6 +62,9 @@ public:
         const int numChars = static_cast<int>(codepoints.size());
         if (numChars == 0) return {};
 
+        const bool hasValidDual = (dualView != nullptr &&
+                                   dualView->kanaCharCount() == static_cast<size_t>(numChars));
+
         enum class SpanKind : uint8_t { Kana = 0, Ascii = 1, Punct = 2 };
         struct InputSpan {
             SpanKind kind;
@@ -73,6 +79,18 @@ public:
             return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') ||
                    (cp >= 0x21 && cp <= 0x7E && !(cp >= '0' && cp <= '9'));
         };
+        // 第4段重要規則（ハード分割の禁止）:
+        // DualBufferView がある場合、FLAG_ROMAJI_BROKEN によるリテラル ASCII（例: githubni の b）を
+        // SpanKind::Ascii として途中分断せず、明示的 FLAG_EXPLICIT_ASCII（Shift 一時英字等）のみ
+        // SpanKind::Ascii として扱う。
+        auto isHardAsciiChar = [&](int idx) noexcept {
+            const uint32_t cp = codepoints[static_cast<size_t>(idx)];
+            if (!isAsciiTokenChar(cp)) return false;
+            if (hasValidDual) {
+                return (dualView->metaAt(static_cast<size_t>(idx)).flags & FLAG_EXPLICIT_ASCII) != 0u;
+            }
+            return true;
+        };
 
         std::vector<InputSpan> spans;
         for (int i = 0; i < numChars;) {
@@ -82,10 +100,10 @@ public:
                 ++i;
                 continue;
             }
-            if (isAsciiTokenChar(cp)) {
+            if (isHardAsciiChar(i)) {
                 int j = i;
                 bool hasNonDigit = false;
-                while (j < numChars && isAsciiTokenChar(codepoints[static_cast<size_t>(j)])) {
+                while (j < numChars && isHardAsciiChar(j)) {
                     if (isAsciiAlphaOrSymbol(codepoints[static_cast<size_t>(j)])) {
                         hasNonDigit = true;
                     }
@@ -97,15 +115,15 @@ public:
                     continue;
                 }
             }
-            // Kana / pure digits span
+            // Kana / pure digits / romaji-broken chars stay in ONE unbroken span for Stage 1 lattice
             int j = i + 1;
             while (j < numChars) {
                 const uint32_t ncp = codepoints[static_cast<size_t>(j)];
                 if (KanaUtils::isJapanesePunctuationOrSymbol(ncp) || ncp == ' ') break;
-                if (isAsciiTokenChar(ncp)) {
+                if (isHardAsciiChar(j)) {
                     int k = j;
                     bool hasNonDigit = false;
-                    while (k < numChars && isAsciiTokenChar(codepoints[static_cast<size_t>(k)])) {
+                    while (k < numChars && isHardAsciiChar(k)) {
                         if (isAsciiAlphaOrSymbol(codepoints[static_cast<size_t>(k)])) {
                             hasNonDigit = true;
                             break;
@@ -138,7 +156,7 @@ public:
                         splitRes.englishPart, splitRes.englishPart, splitRes.englishPart, ""
                     });
 
-                    auto kanaSegs = convertKanaSpan(runtime, ws, splitRes.kanaPart, engEnd, {});
+                    auto kanaSegs = convertKanaSpan(runtime, ws, splitRes.kanaPart, engEnd, {}, nullptr, leftCtx);
                     if (kanaSegs.empty()) {
                         result.push_back(ViterbiSegment{
                             engEnd, span.endChar,
@@ -187,7 +205,9 @@ public:
                 }
             }
 
-            auto kanaSegs = convertKanaSpan(runtime, ws, spanText, span.startChar, localFb);
+            auto kanaSegs = convertKanaSpan(
+                runtime, ws, spanText, span.startChar, localFb,
+                hasValidDual ? dualView : nullptr, leftCtx);
             for (auto& seg : kanaSegs) {
                 result.push_back(std::move(seg));
             }
@@ -201,7 +221,9 @@ public:
         EngineWorkspace& ws,
         std::string_view yomi,
         size_t topN,
-        std::vector<std::string>& outCandidates)
+        std::vector<std::string>& outCandidates,
+        const DualBufferView* dualView = nullptr,
+        const hp_ime::LeftContextView* leftCtx = nullptr)
     {
         outCandidates.clear();
         if (yomi.empty() || !runtime.enginesReady() || topN == 0) return;
@@ -209,24 +231,50 @@ public:
         const size_t requestN = std::max<size_t>(topN, 16);
         std::vector<std::string> cands;
         std::vector<int32_t> costs;
+        hp_ime::EnAlignmentMeta alignMetaBuf[hp_ime::Stage1Engine::kMaxChars];
+        hp_ime::EnAlignmentView alignView{};
+        const hp_ime::EnAlignmentView* alignPtr = nullptr;
+        if (dualView != nullptr && dualView->kanaCharCount() > 0 &&
+            dualView->kanaCharCount() <= hp_ime::Stage1Engine::kMaxChars &&
+            dualView->kanaText() == yomi) {
+            const size_t n = dualView->kanaCharCount();
+            for (size_t i = 0; i < n; ++i) {
+                const auto& m = dualView->metaAt(i);
+                alignMetaBuf[i] = {m.raw_start, m.raw_end, m.flags};
+            }
+            alignView = {dualView->rawAscii().data(), dualView->rawAscii().size(), alignMetaBuf, n};
+            alignPtr  = &alignView;
+        }
         try {
-            runtime.stage1().decodeTopN(ws.stage1(), yomi, requestN, cands, &costs, nullptr, nullptr);
+            runtime.stage1().decodeTopN(ws.stage1(), yomi, requestN, cands, &costs, nullptr, nullptr, alignPtr);
         } catch (...) {
             return;
         }
         if (cands.empty()) return;
 
-        std::vector<float> scores(cands.size(), 0.0f);
-        size_t evalNodes = 0;
-        runtime.reranker().scoreCandidatesTrie(ws.reranker(), cands, scores.data(), evalNodes);
+        attachHistoryFeatures(runtime, ws.stage1(), yomi, cands);
 
+        std::vector<float> scores(cands.size(), 0.0f);
         std::vector<size_t> order(cands.size());
         std::iota(order.begin(), order.end(), 0);
-        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-            const int32_t sa = (a < costs.size() ? costs[a] : 0) - static_cast<int32_t>(scores[a] * 600.0f);
-            const int32_t sb = (b < costs.size() ? costs[b] : 0) - static_cast<int32_t>(scores[b] * 600.0f);
-            return sa < sb;
-        });
+
+        if (runtime.activeRerankerBackend() == RerankerBackend::CnnGbdtV2 &&
+            ws.stage1().cand_feature_count >= cands.size()) {
+            runtime.rerankerV2().scoreCandidates(
+                ws.reranker().v2, cands, ws.stage1().cand_features,
+                ws.stage1().cand_feature_count, leftCtx, scores.data());
+            std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                return scores[a] > scores[b];
+            });
+        } else {
+            size_t evalNodes = 0;
+            runtime.reranker().scoreCandidatesTrie(ws.reranker(), cands, scores.data(), evalNodes);
+            std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                const int32_t sa = (a < costs.size() ? costs[a] : 0) - static_cast<int32_t>(scores[a] * 600.0f);
+                const int32_t sb = (b < costs.size() ? costs[b] : 0) - static_cast<int32_t>(scores[b] * 600.0f);
+                return sa < sb;
+            });
+        }
 
         std::unordered_set<std::string> seen;
         seen.reserve(topN * 2);
@@ -238,13 +286,40 @@ public:
         }
     }
 
+    static void attachHistoryFeatures(
+        const EngineRuntime& runtime,
+        hp_ime::Stage1Workspace& s1ws,
+        std::string_view yomi,
+        const std::vector<std::string>& cands)
+    {
+        const size_t n = std::min(s1ws.cand_feature_count, cands.size());
+        if (n == 0 || yomi.empty()) return;
+        const std::string yomiStr(yomi);
+        const auto decayExact  = runtime.history().getDecayExact(yomiStr);
+        const auto commitExact = runtime.history().getCommitExact(yomiStr);
+        if (decayExact.empty() && commitExact.empty()) return;
+        for (size_t i = 0; i < n; ++i) {
+            const auto& c = cands[i];
+            if (!decayExact.empty() &&
+                std::find(decayExact.begin(), decayExact.end(), c) != decayExact.end()) {
+                s1ws.cand_features[i].v[hp_ime::S1F_HISTORY_DECAY_EXACT] = 1.0f;
+            }
+            if (!commitExact.empty() &&
+                std::find(commitExact.begin(), commitExact.end(), c) != commitExact.end()) {
+                s1ws.cand_features[i].v[hp_ime::S1F_HISTORY_COMMIT_EXACT] = 1.0f;
+            }
+        }
+    }
+
 private:
     static std::vector<ViterbiSegment> convertKanaSpan(
         const EngineRuntime& runtime,
         EngineWorkspace& ws,
         const std::string& preedit,
         int baseCharOffset,
-        const std::vector<int>& fbVec)
+        const std::vector<int>& fbVec,
+        const DualBufferView* dualView = nullptr,
+        const hp_ime::LeftContextView* leftCtx = nullptr)
     {
         std::vector<size_t> charOffsets;
         for (size_t i = 0; i <= preedit.size(); ++i) {
@@ -277,24 +352,58 @@ private:
             }};
         };
 
+        // DualBufferView の該当スパン区間をゼロヒープで hp_ime::EnAlignmentView へ射影
+        hp_ime::EnAlignmentMeta alignMetaBuf[hp_ime::Stage1Engine::kMaxChars];
+        hp_ime::EnAlignmentView alignView{};
+        const hp_ime::EnAlignmentView* alignPtr = nullptr;
+        if (dualView != nullptr && baseCharOffset >= 0 &&
+            numChars <= hp_ime::Stage1Engine::kMaxChars &&
+            static_cast<size_t>(baseCharOffset) + numChars <= dualView->kanaCharCount()) {
+            for (size_t i = 0; i < numChars; ++i) {
+                const auto& m = dualView->metaAt(static_cast<size_t>(baseCharOffset) + i);
+                uint8_t fl = m.flags;
+                if (i == 0) fl = static_cast<uint8_t>(fl & ~FLAG_MULTI_CHAR_CONT);
+                alignMetaBuf[i] = {m.raw_start, m.raw_end, fl};
+            }
+            alignView = {dualView->rawAscii().data(), dualView->rawAscii().size(), alignMetaBuf, numChars};
+            alignPtr  = &alignView;
+        }
+
         std::vector<std::string> cands;
         std::vector<int32_t> costs;
         std::vector<std::vector<hp_ime::WordSegment>> segLists;
-        runtime.stage1().decodeTopN(ws.stage1(), preedit, 16, cands, &costs, &fbVec, &segLists);
+        runtime.stage1().decodeTopN(ws.stage1(), preedit, 16, cands, &costs, &fbVec, &segLists, alignPtr);
         if (cands.empty()) return makeFallback();
 
-        std::vector<float> scores(cands.size(), 0.0f);
-        size_t evalNodes = 0;
-        runtime.reranker().scoreCandidatesTrie(ws.reranker(), cands, scores.data(), evalNodes);
+        attachHistoryFeatures(runtime, ws.stage1(), preedit, cands);
 
-        size_t bestIdx    = 0;
-        int32_t bestScore = std::numeric_limits<int32_t>::max();
-        for (size_t i = 0; i < cands.size(); ++i) {
-            const int32_t lmTerm   = static_cast<int32_t>(scores[i] * 600.0f);
-            const int32_t combined = (i < costs.size()) ? (costs[i] - lmTerm) : (-lmTerm);
-            if (combined < bestScore) {
-                bestScore = combined;
-                bestIdx   = i;
+        std::vector<float> scores(cands.size(), 0.0f);
+        size_t bestIdx = 0;
+
+        if (runtime.activeRerankerBackend() == RerankerBackend::CnnGbdtV2 &&
+            ws.stage1().cand_feature_count >= cands.size()) {
+            runtime.rerankerV2().scoreCandidates(
+                ws.reranker().v2, cands, ws.stage1().cand_features,
+                ws.stage1().cand_feature_count, leftCtx, scores.data());
+            float bestGbdt = -std::numeric_limits<float>::infinity();
+            for (size_t i = 0; i < cands.size(); ++i) {
+                if (scores[i] > bestGbdt) {
+                    bestGbdt = scores[i];
+                    bestIdx  = i;
+                }
+            }
+        } else {
+            size_t evalNodes = 0;
+            runtime.reranker().scoreCandidatesTrie(ws.reranker(), cands, scores.data(), evalNodes);
+
+            int32_t bestScore = std::numeric_limits<int32_t>::max();
+            for (size_t i = 0; i < cands.size(); ++i) {
+                const int32_t lmTerm   = static_cast<int32_t>(scores[i] * 600.0f);
+                const int32_t combined = (i < costs.size()) ? (costs[i] - lmTerm) : (-lmTerm);
+                if (combined < bestScore) {
+                    bestScore = combined;
+                    bestIdx   = i;
+                }
             }
         }
 

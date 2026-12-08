@@ -1,0 +1,486 @@
+#include "ibus_mokz_engine.hpp"
+
+#include "key_translator.hpp"
+#include "mokz/session/mokz_session.hpp"
+
+#include <algorithm>
+#include <array>
+#include <exception>
+#include <mutex>
+#include <string>
+
+// key_translator.hpp の定数が IBus ヘッダと厳密一致することをコンパイル時検証
+static_assert(mokz::ibus_fe::kShiftMask   == static_cast<std::uint32_t>(IBUS_SHIFT_MASK));
+static_assert(mokz::ibus_fe::kLockMask    == static_cast<std::uint32_t>(IBUS_LOCK_MASK));
+static_assert(mokz::ibus_fe::kControlMask == static_cast<std::uint32_t>(IBUS_CONTROL_MASK));
+static_assert(mokz::ibus_fe::kMod1Mask    == static_cast<std::uint32_t>(IBUS_MOD1_MASK));
+static_assert(mokz::ibus_fe::kMod4Mask    == static_cast<std::uint32_t>(IBUS_MOD4_MASK));
+static_assert(mokz::ibus_fe::kSuperMask   == static_cast<std::uint32_t>(IBUS_SUPER_MASK));
+static_assert(mokz::ibus_fe::kHyperMask   == static_cast<std::uint32_t>(IBUS_HYPER_MASK));
+static_assert(mokz::ibus_fe::kMetaMask    == static_cast<std::uint32_t>(IBUS_META_MASK));
+static_assert(mokz::ibus_fe::kReleaseMask == static_cast<std::uint32_t>(IBUS_RELEASE_MASK));
+
+static_assert(mokz::ibus_fe::kKeySpace          == static_cast<std::uint32_t>(IBUS_KEY_space));
+static_assert(mokz::ibus_fe::kKeyBackSpace      == static_cast<std::uint32_t>(IBUS_KEY_BackSpace));
+static_assert(mokz::ibus_fe::kKeyTab            == static_cast<std::uint32_t>(IBUS_KEY_Tab));
+static_assert(mokz::ibus_fe::kKeyReturn         == static_cast<std::uint32_t>(IBUS_KEY_Return));
+static_assert(mokz::ibus_fe::kKeyEscape         == static_cast<std::uint32_t>(IBUS_KEY_Escape));
+static_assert(mokz::ibus_fe::kKeyDelete         == static_cast<std::uint32_t>(IBUS_KEY_Delete));
+static_assert(mokz::ibus_fe::kKeyHome           == static_cast<std::uint32_t>(IBUS_KEY_Home));
+static_assert(mokz::ibus_fe::kKeyLeft           == static_cast<std::uint32_t>(IBUS_KEY_Left));
+static_assert(mokz::ibus_fe::kKeyUp             == static_cast<std::uint32_t>(IBUS_KEY_Up));
+static_assert(mokz::ibus_fe::kKeyRight          == static_cast<std::uint32_t>(IBUS_KEY_Right));
+static_assert(mokz::ibus_fe::kKeyDown           == static_cast<std::uint32_t>(IBUS_KEY_Down));
+static_assert(mokz::ibus_fe::kKeyPageUp         == static_cast<std::uint32_t>(IBUS_KEY_Page_Up));
+static_assert(mokz::ibus_fe::kKeyPageDown       == static_cast<std::uint32_t>(IBUS_KEY_Page_Down));
+static_assert(mokz::ibus_fe::kKeyEnd            == static_cast<std::uint32_t>(IBUS_KEY_End));
+static_assert(mokz::ibus_fe::kKeyKPEnter        == static_cast<std::uint32_t>(IBUS_KEY_KP_Enter));
+static_assert(mokz::ibus_fe::kKeyKPDelete       == static_cast<std::uint32_t>(IBUS_KEY_KP_Delete));
+static_assert(mokz::ibus_fe::kKeyKPPageUp       == static_cast<std::uint32_t>(IBUS_KEY_KP_Page_Up));
+static_assert(mokz::ibus_fe::kKeyKPPageDown     == static_cast<std::uint32_t>(IBUS_KEY_KP_Page_Down));
+static_assert(mokz::ibus_fe::kKeyKP0            == static_cast<std::uint32_t>(IBUS_KEY_KP_0));
+static_assert(mokz::ibus_fe::kKeyKP1            == static_cast<std::uint32_t>(IBUS_KEY_KP_1));
+static_assert(mokz::ibus_fe::kKeyKP9            == static_cast<std::uint32_t>(IBUS_KEY_KP_9));
+static_assert(mokz::ibus_fe::kKeyF6             == static_cast<std::uint32_t>(IBUS_KEY_F6));
+static_assert(mokz::ibus_fe::kKeyF7             == static_cast<std::uint32_t>(IBUS_KEY_F7));
+static_assert(mokz::ibus_fe::kKeyF8             == static_cast<std::uint32_t>(IBUS_KEY_F8));
+static_assert(mokz::ibus_fe::kKeyF9             == static_cast<std::uint32_t>(IBUS_KEY_F9));
+static_assert(mokz::ibus_fe::kKeyF10            == static_cast<std::uint32_t>(IBUS_KEY_F10));
+static_assert(mokz::ibus_fe::kKeyISOLeftTab     == static_cast<std::uint32_t>(IBUS_KEY_ISO_Left_Tab));
+static_assert(mokz::ibus_fe::kKeyZenkakuHankaku == static_cast<std::uint32_t>(IBUS_KEY_Zenkaku_Hankaku));
+
+namespace mokz::ibus_fe {
+
+namespace {
+
+struct SharedRuntimeState {
+    std::once_flag      initFlag;
+    mokz::EngineRuntime runtime;
+    bool                initialized = false;
+    bool                enginesOk   = false;
+};
+
+SharedRuntimeState& runtimeState() {
+    static SharedRuntimeState state;
+    return state;
+}
+
+} // namespace
+
+bool initSharedEngineRuntime() {
+    auto& state = runtimeState();
+    std::call_once(state.initFlag, [&state]() {
+        const auto dataDir = resolveSystemDataDir();
+        const auto userDir = resolveUserDataDir();
+        state.enginesOk = state.runtime.init(dataDir, userDir);
+        state.initialized = true;
+        if (!state.enginesOk) {
+            g_warning("[ibus-engine-mokz] Failed to load engine assets from '%s' (continuing in fallback mode)",
+                      dataDir.c_str());
+        }
+    });
+    return state.enginesOk;
+}
+
+mokz::EngineRuntime& sharedEngineRuntime() {
+    (void)initSharedEngineRuntime();
+    return runtimeState().runtime;
+}
+
+void shutdownSharedEngineRuntime() {
+    auto& state = runtimeState();
+    if (state.initialized) {
+        state.runtime.saveHistory();
+    }
+}
+
+} // namespace mokz::ibus_fe
+
+struct _IBusMokzEngine {
+    IBusEngine         parent;
+    mokz::MokzSession* session;
+    IBusLookupTable*   table;
+    guint              lookup_page_size;
+    guint              lookup_cursor_pos;
+    gboolean           preedit_visible;
+    gboolean           lookup_visible;
+    gboolean           aux_visible;
+    gboolean           tab_held;
+};
+
+struct _IBusMokzEngineClass {
+    IBusEngineClass parent;
+};
+
+G_DEFINE_TYPE(IBusMokzEngine, ibus_mokz_engine, IBUS_TYPE_ENGINE)
+
+namespace {
+
+constexpr std::array<const char*, 9> kCandidateLabels = {
+    "1", "2", "3", "4", "5", "6", "7", "8", "9"
+};
+
+// GNOME Adwaita に調和する変換フォーカス文節の強調色
+constexpr guint kHighlightBgRgb = 0x3584E4u;
+constexpr guint kHighlightFgRgb = 0xFFFFFFu;
+
+void ensureLookupTableLabels(IBusLookupTable* table) {
+    if (!table) return;
+    if (table->labels && table->labels->len >= kCandidateLabels.size()) {
+        return;
+    }
+    for (guint i = 0; i < static_cast<guint>(kCandidateLabels.size()); ++i) {
+        IBusText* label = ibus_text_new_from_static_string(kCandidateLabels[i]);
+        ibus_lookup_table_set_label(table, i, label);
+    }
+}
+
+void hideUiElements(IBusMokzEngine* self) {
+    IBusEngine* engine = IBUS_ENGINE(self);
+    ibus_engine_hide_preedit_text(engine);
+    ibus_engine_hide_lookup_table(engine);
+    ibus_engine_hide_auxiliary_text(engine);
+    self->preedit_visible = FALSE;
+    self->lookup_visible  = FALSE;
+    self->aux_visible     = FALSE;
+}
+
+void renderSessionOutput(IBusMokzEngine* self, const mokz::SessionOutput& out) {
+    if (!self) return;
+    IBusEngine* engine = IBUS_ENGINE(self);
+
+    // 1. 確定テキストを最優先で送出してから後続のプレエディットを更新／非表示にする
+    if (!out.committedText.empty()) {
+        IBusText* commitText = ibus_text_new_from_string(out.committedText.c_str());
+        ibus_engine_commit_text(engine, commitText);
+    }
+
+    // 2. コンポジションが空ならプレエディット・候補窓・補助テキストをすべて非表示化
+    if (!out.hasComposition && out.preeditSegments.empty()) {
+        hideUiElements(self);
+        return;
+    }
+
+    // 3. プレエディット描画（Wayland / GNOME のフォーカス外れ保護のため PREEDIT_COMMIT を使用）
+    const mokz::ibus_fe::PreeditLayout layout = mokz::ibus_fe::buildPreeditLayout(out);
+    if (layout.text.empty()) {
+        ibus_engine_hide_preedit_text(engine);
+        self->preedit_visible = FALSE;
+    } else {
+        IBusText* preeditText = ibus_text_new_from_string(layout.text.c_str());
+        IBusAttrList* attrs = ibus_attr_list_new();
+        for (const auto& span : layout.spans) {
+            if (span.endChar <= span.startChar) continue;
+            if (span.style == mokz::PreeditStyle::Highlight) {
+                ibus_attr_list_append(
+                    attrs,
+                    ibus_attribute_new(IBUS_ATTR_TYPE_UNDERLINE,
+                                       IBUS_ATTR_UNDERLINE_DOUBLE,
+                                       span.startChar,
+                                       span.endChar));
+                ibus_attr_list_append(
+                    attrs,
+                    ibus_attribute_new(IBUS_ATTR_TYPE_BACKGROUND,
+                                       kHighlightBgRgb,
+                                       span.startChar,
+                                       span.endChar));
+                ibus_attr_list_append(
+                    attrs,
+                    ibus_attribute_new(IBUS_ATTR_TYPE_FOREGROUND,
+                                       kHighlightFgRgb,
+                                       span.startChar,
+                                       span.endChar));
+            } else {
+                ibus_attr_list_append(
+                    attrs,
+                    ibus_attribute_new(IBUS_ATTR_TYPE_UNDERLINE,
+                                       IBUS_ATTR_UNDERLINE_SINGLE,
+                                       span.startChar,
+                                       span.endChar));
+            }
+        }
+        ibus_text_set_attributes(preeditText, attrs);
+        ibus_engine_update_preedit_text_with_mode(
+            engine,
+            preeditText,
+            layout.cursorChar,
+            TRUE,
+            IBUS_ENGINE_PREEDIT_COMMIT);
+        self->preedit_visible = TRUE;
+    }
+
+    // 4. 候補ウィンドウ（IBusLookupTable）描画
+    if (!out.candidates.visible || out.candidates.items.empty() || !self->table) {
+        ibus_engine_hide_lookup_table(engine);
+        ibus_engine_hide_auxiliary_text(engine);
+        self->lookup_visible = FALSE;
+        self->aux_visible    = FALSE;
+        return;
+    }
+
+    const guint pageSize = static_cast<guint>(std::clamp(out.candidates.pageSize, 1, 9));
+    const guint totalItems = static_cast<guint>(out.candidates.items.size());
+    const guint safeIndex = static_cast<guint>(
+        std::clamp(out.candidates.selectedIndex, 0, static_cast<int>(totalItems) - 1));
+
+    ibus_lookup_table_clear(self->table);
+    ibus_lookup_table_set_page_size(self->table, pageSize);
+    ibus_lookup_table_set_orientation(self->table, IBUS_ORIENTATION_VERTICAL);
+    ibus_lookup_table_set_cursor_visible(self->table, TRUE);
+    ibus_lookup_table_set_round(self->table, TRUE);
+    ensureLookupTableLabels(self->table);
+
+    for (const auto& item : out.candidates.items) {
+        IBusText* candText = ibus_text_new_from_string(item.c_str());
+        ibus_lookup_table_append_candidate(self->table, candText);
+    }
+    ibus_lookup_table_set_cursor_pos(self->table, safeIndex);
+
+    self->lookup_page_size  = pageSize;
+    self->lookup_cursor_pos = safeIndex;
+
+    ibus_engine_update_lookup_table_fast(engine, self->table, TRUE);
+    self->lookup_visible = TRUE;
+
+    const guint totalPages = (totalItems + pageSize - 1u) / pageSize;
+    if (totalPages > 1u) {
+        const guint currentPage = (safeIndex / pageSize) + 1u;
+        const std::string pageInfo =
+            std::to_string(currentPage) + "/" + std::to_string(totalPages);
+        IBusText* auxText = ibus_text_new_from_string(pageInfo.c_str());
+        ibus_engine_update_auxiliary_text(engine, auxText, TRUE);
+        self->aux_visible = TRUE;
+    } else {
+        ibus_engine_hide_auxiliary_text(engine);
+        self->aux_visible = FALSE;
+    }
+}
+
+void dispatchSyntheticKey(IBusMokzEngine* self, mokz::KeyCode code) {
+    if (!self || !self->session) return;
+    try {
+        mokz::KeyEvent ev;
+        ev.code = code;
+        const auto out = self->session->handleKeyEvent(ev);
+        if (out.consumed) {
+            renderSessionOutput(self, out);
+        }
+    } catch (const std::exception& e) {
+        g_warning("[ibus-engine-mokz] Exception in synthetic key handler: %s", e.what());
+    } catch (...) {
+        g_warning("[ibus-engine-mokz] Unknown exception in synthetic key handler");
+    }
+}
+
+gboolean ibus_mokz_engine_process_key_event(IBusEngine* engine,
+                                            guint       keyval,
+                                            guint       keycode,
+                                            guint       state) {
+    IBusMokzEngine* self = IBUS_MOKZ_ENGINE(engine);
+    if (!self || !self->session) return FALSE;
+    if ((state & IBUS_RELEASE_MASK) != 0u) {
+        if (keyval == IBUS_KEY_Tab || keyval == IBUS_KEY_KP_Tab ||
+            keyval == IBUS_KEY_ISO_Left_Tab) {
+            self->tab_held = FALSE;
+        }
+        return FALSE;
+    }
+
+    if (keyval == IBUS_KEY_Tab || keyval == IBUS_KEY_KP_Tab) {
+        self->tab_held = TRUE;
+    }
+
+    try {
+        const mokz::KeyEvent ev = mokz::ibus_fe::translateIBusKey(
+            keyval, keycode, state, self->tab_held != FALSE);
+        if (ev.code == mokz::KeyCode::Unknown) {
+            return FALSE;
+        }
+
+        const bool expectedConsume = self->session->wouldConsume(ev);
+        const mokz::SessionOutput out = self->session->handleKeyEvent(ev);
+        if (expectedConsume != out.consumed) {
+            g_warning("[ibus-engine-mokz] wouldConsume(%d) != consumed(%d) for keyval=0x%x state=0x%x",
+                      expectedConsume ? 1 : 0, out.consumed ? 1 : 0, keyval, state);
+        }
+        if (out.consumed) {
+            renderSessionOutput(self, out);
+            return TRUE;
+        }
+        return FALSE;
+    } catch (const std::exception& e) {
+        g_warning("[ibus-engine-mokz] Exception caught in process_key_event: %s", e.what());
+        return FALSE;
+    } catch (...) {
+        g_warning("[ibus-engine-mokz] Unknown exception caught in process_key_event");
+        return FALSE;
+    }
+}
+
+void ibus_mokz_engine_focus_in(IBusEngine* engine) {
+    IBusMokzEngine* self = IBUS_MOKZ_ENGINE(engine);
+    if (self && self->session) {
+        try {
+            renderSessionOutput(self, self->session->snapshot(false));
+        } catch (const std::exception& e) {
+            g_warning("[ibus-engine-mokz] Exception in focus_in: %s", e.what());
+        } catch (...) {
+            g_warning("[ibus-engine-mokz] Unknown exception in focus_in");
+        }
+    }
+    if (IBUS_ENGINE_CLASS(ibus_mokz_engine_parent_class)->focus_in) {
+        IBUS_ENGINE_CLASS(ibus_mokz_engine_parent_class)->focus_in(engine);
+    }
+}
+
+void ibus_mokz_engine_focus_out(IBusEngine* engine) {
+    IBusMokzEngine* self = IBUS_MOKZ_ENGINE(engine);
+    if (self && self->session) {
+        self->tab_held = FALSE;
+        try {
+            // IBUS_ENGINE_PREEDIT_COMMIT によりフォーカス喪失時のプレエディット確定は
+            // IBus / クライアント側で実行されるため、二重確定を防ぎつつセッションと左文脈を安全に初期化する。
+            (void)self->session->commitOnDeactivate();
+            hideUiElements(self);
+        } catch (const std::exception& e) {
+            g_warning("[ibus-engine-mokz] Exception in focus_out: %s", e.what());
+        } catch (...) {
+            g_warning("[ibus-engine-mokz] Unknown exception in focus_out");
+        }
+    }
+    if (IBUS_ENGINE_CLASS(ibus_mokz_engine_parent_class)->focus_out) {
+        IBUS_ENGINE_CLASS(ibus_mokz_engine_parent_class)->focus_out(engine);
+    }
+}
+
+void ibus_mokz_engine_reset(IBusEngine* engine) {
+    IBusMokzEngine* self = IBUS_MOKZ_ENGINE(engine);
+    if (self && self->session) {
+        self->tab_held = FALSE;
+        try {
+            const auto out = self->session->reset();
+            renderSessionOutput(self, out);
+        } catch (const std::exception& e) {
+            g_warning("[ibus-engine-mokz] Exception in reset: %s", e.what());
+        } catch (...) {
+            g_warning("[ibus-engine-mokz] Unknown exception in reset");
+        }
+    }
+    if (IBUS_ENGINE_CLASS(ibus_mokz_engine_parent_class)->reset) {
+        IBUS_ENGINE_CLASS(ibus_mokz_engine_parent_class)->reset(engine);
+    }
+}
+
+void ibus_mokz_engine_enable(IBusEngine* engine) {
+    if (IBUS_ENGINE_CLASS(ibus_mokz_engine_parent_class)->enable) {
+        IBUS_ENGINE_CLASS(ibus_mokz_engine_parent_class)->enable(engine);
+    }
+}
+
+void ibus_mokz_engine_disable(IBusEngine* engine) {
+    IBusMokzEngine* self = IBUS_MOKZ_ENGINE(engine);
+    if (self && self->session) {
+        self->tab_held = FALSE;
+        try {
+            const auto out = self->session->commitOnDeactivate();
+            renderSessionOutput(self, out);
+        } catch (const std::exception& e) {
+            g_warning("[ibus-engine-mokz] Exception in disable: %s", e.what());
+        } catch (...) {
+            g_warning("[ibus-engine-mokz] Unknown exception in disable");
+        }
+    }
+    if (IBUS_ENGINE_CLASS(ibus_mokz_engine_parent_class)->disable) {
+        IBUS_ENGINE_CLASS(ibus_mokz_engine_parent_class)->disable(engine);
+    }
+}
+
+void ibus_mokz_engine_page_up(IBusEngine* engine) {
+    dispatchSyntheticKey(IBUS_MOKZ_ENGINE(engine), mokz::KeyCode::PageUp);
+}
+
+void ibus_mokz_engine_page_down(IBusEngine* engine) {
+    dispatchSyntheticKey(IBUS_MOKZ_ENGINE(engine), mokz::KeyCode::PageDown);
+}
+
+void ibus_mokz_engine_cursor_up(IBusEngine* engine) {
+    dispatchSyntheticKey(IBUS_MOKZ_ENGINE(engine), mokz::KeyCode::Up);
+}
+
+void ibus_mokz_engine_cursor_down(IBusEngine* engine) {
+    dispatchSyntheticKey(IBUS_MOKZ_ENGINE(engine), mokz::KeyCode::Down);
+}
+
+void ibus_mokz_engine_candidate_clicked(IBusEngine* engine,
+                                        guint       index,
+                                        guint       button,
+                                        guint       state) {
+    (void)state;
+    if (button != 1u && button != 0u) return;
+
+    IBusMokzEngine* self = IBUS_MOKZ_ENGINE(engine);
+    if (!self || !self->session) return;
+
+    try {
+        const guint pageSize  = (self->lookup_page_size > 0u) ? self->lookup_page_size : 9u;
+        const guint pageStart = (self->lookup_cursor_pos / pageSize) * pageSize;
+        const int globalIndex = static_cast<int>(pageStart + index);
+        const auto out = self->session->selectCandidate(globalIndex);
+        if (out.consumed) {
+            renderSessionOutput(self, out);
+        }
+    } catch (const std::exception& e) {
+        g_warning("[ibus-engine-mokz] Exception in candidate_clicked: %s", e.what());
+    } catch (...) {
+        g_warning("[ibus-engine-mokz] Unknown exception in candidate_clicked");
+    }
+}
+
+void ibus_mokz_engine_destroy(IBusObject* object) {
+    IBusMokzEngine* self = IBUS_MOKZ_ENGINE(object);
+    if (self) {
+        delete self->session;
+        self->session = nullptr;
+        g_clear_object(&self->table);
+    }
+    if (IBUS_OBJECT_CLASS(ibus_mokz_engine_parent_class)->destroy) {
+        IBUS_OBJECT_CLASS(ibus_mokz_engine_parent_class)->destroy(object);
+    }
+}
+
+} // namespace
+
+static void ibus_mokz_engine_class_init(IBusMokzEngineClass* klass) {
+    IBusObjectClass* ibus_object_class = IBUS_OBJECT_CLASS(klass);
+    ibus_object_class->destroy         = ibus_mokz_engine_destroy;
+
+    IBusEngineClass* engine_class   = IBUS_ENGINE_CLASS(klass);
+    engine_class->process_key_event = ibus_mokz_engine_process_key_event;
+    engine_class->focus_in          = ibus_mokz_engine_focus_in;
+    engine_class->focus_out         = ibus_mokz_engine_focus_out;
+    engine_class->reset             = ibus_mokz_engine_reset;
+    engine_class->enable            = ibus_mokz_engine_enable;
+    engine_class->disable           = ibus_mokz_engine_disable;
+    engine_class->page_up           = ibus_mokz_engine_page_up;
+    engine_class->page_down         = ibus_mokz_engine_page_down;
+    engine_class->cursor_up         = ibus_mokz_engine_cursor_up;
+    engine_class->cursor_down       = ibus_mokz_engine_cursor_down;
+    engine_class->candidate_clicked = ibus_mokz_engine_candidate_clicked;
+}
+
+static void ibus_mokz_engine_init(IBusMokzEngine* self) {
+    self->session           = new mokz::MokzSession(mokz::ibus_fe::sharedEngineRuntime());
+    self->table             = ibus_lookup_table_new(mokz::MokzSession::CANDIDATE_PAGE_SIZE, 0, TRUE, TRUE);
+    self->lookup_page_size  = mokz::MokzSession::CANDIDATE_PAGE_SIZE;
+    self->lookup_cursor_pos = 0;
+    self->preedit_visible   = FALSE;
+    self->lookup_visible    = FALSE;
+    self->aux_visible       = FALSE;
+    self->tab_held          = FALSE;
+
+    if (self->table) {
+        g_object_ref_sink(self->table);
+        ibus_lookup_table_set_orientation(self->table, IBUS_ORIENTATION_VERTICAL);
+        ensureLookupTableLabels(self->table);
+    }
+}

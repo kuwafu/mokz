@@ -124,6 +124,19 @@ if [ "$FROM_BUILD" = true ]; then
   if [ -f "${DATA_DIR}/connection.bin" ]; then
     install -m 644 "${DATA_DIR}/connection.bin" "${PKG_ROOT}/usr/share/fcitx5/mokz/connection.bin"
   fi
+  for f in en_dict.bin bio_tagger.bin reranker_v2.bin; do
+    if [ -f "${REPO_ROOT}/dict_tools/${f}" ]; then
+      install -m 644 "${REPO_ROOT}/dict_tools/${f}" "${PKG_ROOT}/usr/share/fcitx5/mokz/${f}"
+    elif [ -f "${DATA_DIR}/${f}" ]; then
+      install -m 644 "${DATA_DIR}/${f}" "${PKG_ROOT}/usr/share/fcitx5/mokz/${f}"
+    fi
+  done
+
+  if [ -x "${BUILD_DIR}/ibus-engine-mokz" ] && [ -f "${BUILD_DIR}/frontends/ibus/mokz.xml" ]; then
+    install -d -m 755 "${PKG_ROOT}/usr/libexec" "${PKG_ROOT}/usr/share/ibus/component"
+    install -m 755 "${BUILD_DIR}/ibus-engine-mokz" "${PKG_ROOT}/usr/libexec/ibus-engine-mokz"
+    install -m 644 "${BUILD_DIR}/frontends/ibus/mokz.xml" "${PKG_ROOT}/usr/share/ibus/component/mokz.xml"
+  fi
 
   [ -f "${REPO_ROOT}/LICENSE" ] && install -m 644 "${REPO_ROOT}/LICENSE" \
     "${PKG_ROOT}/usr/share/doc/${PKG_NAME}/copyright"
@@ -183,6 +196,12 @@ else
   install -m 644 "${SRC_DIR}/data/"* \
     "${PKG_ROOT}/usr/share/fcitx5/mokz/"
 
+  if [ -f "${SRC_DIR}/ibus/ibus-engine-mokz" ] && [ -f "${SRC_DIR}/ibus/mokz.xml" ]; then
+    install -d -m 755 "${PKG_ROOT}/usr/libexec" "${PKG_ROOT}/usr/share/ibus/component"
+    install -m 755 "${SRC_DIR}/ibus/ibus-engine-mokz" "${PKG_ROOT}/usr/libexec/ibus-engine-mokz"
+    install -m 644 "${SRC_DIR}/ibus/mokz.xml" "${PKG_ROOT}/usr/share/ibus/component/mokz.xml"
+  fi
+
   [ -f "${SRC_DIR}/LICENSE" ] && install -m 644 "${SRC_DIR}/LICENSE" \
     "${PKG_ROOT}/usr/share/doc/${PKG_NAME}/copyright"
   [ -f "${SRC_DIR}/THIRD_PARTY_LICENSES.md" ] && install -m 644 "${SRC_DIR}/THIRD_PARTY_LICENSES.md" \
@@ -200,10 +219,12 @@ Architecture: ${ARCH}
 Maintainer: Kuwafu <https://github.com/kuwafu/mokz>
 Homepage: https://github.com/kuwafu/mokz
 Depends: fcitx5, libc6 (>= 2.33)
+Suggests: ibus, libibus-1.0-5
 Installed-Size: ${INSTALLED_SIZE}
-Description: Japanese IME addon for Fcitx5
- Mokz is a Japanese input method engine for Fcitx5 featuring fast Viterbi
- search, a statically linked MARISA-trie dictionary, and a neural reranker.
+Description: Japanese IME engine for Fcitx5 and IBus
+ Mokz is a Japanese input method engine for Fcitx5 and IBus featuring fast
+ Viterbi search, parallel English/Japanese lattice conversion, a statically
+ linked MARISA-trie dictionary, and an INT8 Bi-CNN + LambdaMART reranker.
 EOF
 chmod 644 "${PKG_ROOT}/DEBIAN/control"
 
@@ -213,7 +234,7 @@ if command -v md5sum >/dev/null 2>&1; then
 fi
 
 mkdir -p "$(dirname "$OUTPUT_PATH")"
-if dpkg-deb --help 2>&1 | grep -q -- '--root-owner-group'; then
+if dpkg-deb --help 2>&1 | grep -F -- '--root-owner-group' >/dev/null; then
   dpkg-deb --build --root-owner-group "${PKG_ROOT}" "${OUTPUT_PATH}"
 else
   dpkg-deb --build "${PKG_ROOT}" "${OUTPUT_PATH}"

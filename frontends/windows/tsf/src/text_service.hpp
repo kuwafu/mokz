@@ -13,6 +13,7 @@
 #include "lang_bar_item.hpp"
 #include "mokz/ipc/messages.hpp"
 #include "mokz/ipc/pipe_client.hpp"
+#include "mokz/tsf/edit_session_queue.hpp"
 #include "mokz/tsf/key_translator.hpp"
 #include "tsf_compat.hpp"
 
@@ -115,13 +116,16 @@ private:
     void handleServerFailure(ITfContext* pic) noexcept;
     void onCandidateClicked(std::uint32_t globalIndex);
 
-    // ITfEditSession スケジューリング＆実行（すべて TF_ES_ASYNCDONTCARE | TF_ES_READWRITE）
+    // ITfEditSession スケジューリング＆実行（FIFO 直列化 + TF_ES_ASYNCDONTCARE | TF_ES_READWRITE）
     void scheduleApplySnapshot(ITfContext* pic, const ipc::SessionSnapshot& snap);
     void scheduleFailSafeEndComposition(ITfContext* pic) noexcept;
+    void dispatchEditSession(ComPtr<ITfContext> ctx) noexcept;
 
+    HRESULT drainEditSessionQueueInEditSession(ITfContext* pic, TfEditCookie ec);
     HRESULT applySnapshotInEditSession(ITfContext* pic,
                                        TfEditCookie ec,
-                                       const ipc::SessionSnapshot& snap);
+                                       const ipc::SessionSnapshot& snap,
+                                       bool updateCandidateUi = true);
     HRESULT failSafeEndCompositionInEditSession(ITfContext* pic, TfEditCookie ec) noexcept;
 
     void clearDisplayAttribute(ITfContext* pic, TfEditCookie ec, ITfRange* range) const noexcept;
@@ -166,10 +170,11 @@ private:
     // 遅延初期化される IPC クライアント・ローカルキャッシュ・候補ウィンドウ
     std::unique_ptr<ipc::PipeClient> pipeClient_;
     std::uint64_t                    sessionId_ = 0;
-    LocalMirrorState                 mirror_;
-    bool                             hasLastTestedKey_ = false;
-    RawKeyInput                      lastTestedRaw_{};
-    CandidateWindow                  candidateWindow_;
+    LocalMirrorState                          mirror_;
+    EditSessionQueue<ComPtr<ITfContext>>      editQueue_;
+    bool                                      hasLastTestedKey_ = false;
+    RawKeyInput                               lastTestedRaw_{};
+    CandidateWindow                           candidateWindow_;
 };
 
 } // namespace mokz::tsf

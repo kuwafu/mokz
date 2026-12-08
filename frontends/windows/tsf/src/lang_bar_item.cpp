@@ -69,12 +69,24 @@ int querySmallIconSize(int dpi) noexcept {
     return fallback > 0 ? fallback : (16 * dpi + 48) / 96;
 }
 
+bool querySystemHighContrast() noexcept {
+    HIGHCONTRASTW hc{};
+    hc.cbSize = sizeof(hc);
+    if (::SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) != FALSE) {
+        return (hc.dwFlags & HCF_HIGHCONTRASTON) != 0;
+    }
+    return false;
+}
+
 HICON createModeGlyphIcon(bool imeOpen) noexcept {
     const int dpi  = querySystemDpi();
     const int size = (std::max)(16, querySmallIconSize(dpi));
 
-    const bool     lightTheme = querySystemUsesLightTheme();
-    const COLORREF fgColor    = lightTheme ? RGB(24, 24, 28) : RGB(255, 255, 255);
+    const bool     highContrast = querySystemHighContrast();
+    const bool     lightTheme   = querySystemUsesLightTheme();
+    const COLORREF fgColor      = highContrast
+                                      ? ::GetSysColor(COLOR_WINDOWTEXT)
+                                      : (lightTheme ? RGB(24, 24, 28) : RGB(255, 255, 255));
     const std::uint8_t fgR    = GetRValue(fgColor);
     const std::uint8_t fgG    = GetGValue(fgColor);
     const std::uint8_t fgB    = GetBValue(fgColor);

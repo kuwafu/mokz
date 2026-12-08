@@ -42,6 +42,7 @@ inline constexpr std::uint16_t kVkRWin             = 0x5C;
 inline constexpr std::uint16_t kVkNumpad0          = 0x60;
 inline constexpr std::uint16_t kVkNumpad1          = 0x61;
 inline constexpr std::uint16_t kVkNumpad9          = 0x69;
+inline constexpr std::uint16_t kVkSubtract         = 0x6D; // Numpad '-'
 inline constexpr std::uint16_t kVkF6               = 0x75;
 inline constexpr std::uint16_t kVkF7               = 0x76;
 inline constexpr std::uint16_t kVkF8               = 0x77;
@@ -55,6 +56,7 @@ inline constexpr std::uint16_t kVkLControl         = 0xA2;
 inline constexpr std::uint16_t kVkRControl         = 0xA3;
 inline constexpr std::uint16_t kVkLMenu            = 0xA4;
 inline constexpr std::uint16_t kVkRMenu            = 0xA5;
+inline constexpr std::uint16_t kVkOemMinus         = 0xBD; // '-' / '_' (US) or '-' / '=' (JIS)
 inline constexpr std::uint16_t kVkOem3             = 0xC0; // ` / ~ (US) or 半角/全角スキャン代替
 inline constexpr std::uint16_t kVkDbeAlphanumeric  = 0xF0;
 inline constexpr std::uint16_t kVkDbeKatakana      = 0xF1;

@@ -1,10 +1,15 @@
 #pragma once
+#include "bio_tagger.hpp"
 #include "dict_format.hpp"
+#include "en_dict_format.hpp"
 #include "kenlm4_format.hpp"
 #include "mapped_file.hpp"
+#include "stage1_features.hpp"
 #include <marisa.h>
 #include <algorithm>
+#include <array>
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -40,8 +45,11 @@ struct WordSegment {
     int32_t cost;
 };
 
+static constexpr uint8_t kBeamFlagEnglish = 0x01u;
+static constexpr uint8_t kBeamFlagBioOov  = 0x02u;
+
 struct alignas(32) BeamNode {
-    uint32_t token_idx;      // WordToken index (UINT32_MAX = BOS or OOV)
+    uint32_t token_idx;      // WordToken index (UINT32_MAX = BOS or OOV; when English = en_dict key ID)
     int32_t  prev_node_idx;  // Arena 内の親ノードインデックス
     int32_t  cum_cost;       // 累積合成コスト
     uint32_t w_hash[3];      // 直近3単語のFNV-1aハッシュ [w_{t-2}, w_{t-1}, w_t]
@@ -49,7 +57,9 @@ struct alignas(32) BeamNode {
     uint8_t  start_char;     // 開始文字インデックス
     uint8_t  end_char;       // 終了文字インデックス
     uint8_t  depth;          // BOSからの単語ステップ数
-    uint8_t  pad[3];
+    uint8_t  flags;          // bit0 = kBeamFlagEnglish (旧 pad[0])
+    uint8_t  en_raw_len;     // 英語ノードの生 ASCII 長（融合境界復元用、旧 pad[1]）
+    uint8_t  pad;            // 合計 32 バイト厳守
 };
 static_assert(sizeof(BeamNode) == 32, "BeamNode must be 32 bytes for cache efficiency");
 
@@ -64,8 +74,31 @@ struct Stage1Workspace {
 
     alignas(64) BeamNode arena[kMaxArenaNodes];
     alignas(64) BeamNode buckets[kMaxChars + 1][kBucketCap];
-    size_t arena_size = 0;
+    BioTaggerWorkspace      bio_ws;
+    Stage1CandidateFeatures cand_features[kMaxRankCandidates];
+    size_t                  cand_feature_count = 0;
+    size_t                  arena_size         = 0;
+    uint64_t                bio_invoke_count   = 0; // BIO Tagger 発動回数カウンタ（テスト検証用）
 };
+
+namespace detail {
+inline constexpr uint16_t kMozcPosCount = 2672;
+constexpr std::array<uint8_t, kMozcPosCount> buildAllowedAfterEnglishPosTable() noexcept {
+    std::array<uint8_t, kMozcPosCount> t{};
+    // Mozc dictionary_oss/id.def (2,672 POS ID) 実測範囲:
+    //   0          : BOS/EOS (<EOS>)
+    //   29 .. 267  : 助動詞（だ・です・な・た 等）
+    //   268 .. 433 : 助詞（並立・係・副・接続・格・特殊・終・連体化）
+    //   617 .. 638 : 動詞,自立,サ変 / サ変・スル（する・した・し・さ・せ・すれ・しろ・せよ）
+    //   2643..2658 : 記号・句読点
+    t[0] = 1;
+    for (uint16_t id = 29; id <= 267; ++id) t[id] = 1;
+    for (uint16_t id = 268; id <= 433; ++id) t[id] = 1;
+    for (uint16_t id = 617; id <= 638; ++id) t[id] = 1;
+    for (uint16_t id = 2643; id <= 2658; ++id) t[id] = 1;
+    return t;
+}
+} // namespace detail
 
 class Stage1Engine {
 public:
@@ -111,14 +144,23 @@ public:
         return 0;
     }
 
-    static constexpr size_t  kMaxChars          = Stage1Workspace::kMaxChars;
-    static constexpr size_t  kMaxArenaNodes     = Stage1Workspace::kMaxArenaNodes;
-    static constexpr size_t  kBucketCap         = Stage1Workspace::kBucketCap;
-    static constexpr size_t  kPrePruneWidth     = 36;   // Stage 1a: POS粗削り幅
-    static constexpr size_t  kBeamWidth         = 20;   // Stage 1b: 4-gram確定ビーム幅
-    static constexpr size_t  kMaxTokensPerSlice = 24;   // 同一読みスライスあたり最大展開語数
-    static constexpr int32_t kMarginCutoff      = 5500; // 相対マージン足切り閾値
-    static constexpr int32_t kInfCost           = 1000000000;
+    static constexpr size_t   kMaxChars          = Stage1Workspace::kMaxChars;
+    static constexpr size_t   kMaxArenaNodes     = Stage1Workspace::kMaxArenaNodes;
+    static constexpr size_t   kBucketCap         = Stage1Workspace::kBucketCap;
+    static constexpr size_t   kPrePruneWidth     = 36;   // Stage 1a: POS粗削り幅
+    static constexpr size_t   kBeamWidth         = 20;   // Stage 1b: 4-gram確定ビーム幅
+    static constexpr size_t   kMaxTokensPerSlice = 24;   // 同一読みスライスあたり最大展開語数
+    static constexpr int32_t  kMarginCutoff      = 5500; // 相対マージン足切り閾値
+    static constexpr int32_t  kInfCost           = 1000000000;
+    static constexpr uint16_t kMozcPosCount      = detail::kMozcPosCount;
+    // Mozc id.def 実測値: 1841 = 名詞,サ変接続 (助詞・助動詞・サ変「する/し」全てに正規連接)
+    static constexpr uint16_t kEnNounPosId       = 1841;
+
+    static inline constexpr auto kAllowedAfterEnglishPosTable = detail::buildAllowedAfterEnglishPosTable();
+
+    static inline bool isAllowedAfterEnglishPos(uint16_t lid) noexcept {
+        return lid < kMozcPosCount && kAllowedAfterEnglishPosTable[lid] != 0u;
+    }
 
     Stage1Engine() = default;
     ~Stage1Engine() = default;
@@ -231,6 +273,165 @@ public:
         return true;
     }
 
+    // en_dict.bin のゼロコピー mmap 読み込み（存在しない／不正時は英語注入のみ無効化し安全フォールバック）
+    bool initEnDict(const std::filesystem::path& en_dict_path) {
+        resetEnDict();
+        if (en_dict_path.empty()) return false;
+        if (!en_dict_file_.open(en_dict_path, true)) return false;
+        if (!initEnDictFromMemory(en_dict_file_.data(), en_dict_file_.size())) {
+            resetEnDict();
+            return false;
+        }
+        return true;
+    }
+
+    bool initEnDict(const char* en_dict_path_utf8) {
+        resetEnDict();
+        if (!en_dict_path_utf8 || !*en_dict_path_utf8) return false;
+        if (!en_dict_file_.openUtf8(en_dict_path_utf8, true)) return false;
+        if (!initEnDictFromMemory(en_dict_file_.data(), en_dict_file_.size())) {
+            resetEnDict();
+            return false;
+        }
+        return true;
+    }
+
+    bool initEnDictFromMemory(const void* data, size_t size) {
+        resetEnDictPointers();
+        if (!data || size < sizeof(EnDictHeader)) return false;
+
+        const char* ptr = static_cast<const char*>(data);
+        const auto* hdr = reinterpret_cast<const EnDictHeader*>(ptr);
+        if (std::memcmp(hdr->magic, "MOKZENDC", 8) != 0) return false;
+        if (hdr->version != kEnDictFormatVersion) return false;
+        if (hdr->entry_stride != sizeof(EnDictEntry)) return false;
+
+        auto inBounds = [](uint64_t off, uint64_t len, size_t total) noexcept -> bool {
+            return off <= total && len <= static_cast<uint64_t>(total) - off;
+        };
+        if (!inBounds(hdr->marisa_offset, hdr->marisa_size, size)) return false;
+        if (!inBounds(hdr->entry_table_offset,
+                      static_cast<uint64_t>(hdr->entry_count) * sizeof(EnDictEntry),
+                      size)) {
+            return false;
+        }
+        if (!inBounds(hdr->string_pool_offset, hdr->string_pool_size, size)) return false;
+
+        try {
+            en_trie_.map(ptr + hdr->marisa_offset, hdr->marisa_size);
+        } catch (...) {
+            resetEnDictPointers();
+            return false;
+        }
+        if (en_trie_.size() != hdr->entry_count) {
+            resetEnDictPointers();
+            return false;
+        }
+
+        en_hdr_          = hdr;
+        en_entries_      = reinterpret_cast<const EnDictEntry*>(ptr + hdr->entry_table_offset);
+        en_str_pool_     = ptr + hdr->string_pool_offset;
+        en_str_pool_sz_  = hdr->string_pool_size;
+        en_dict_bytes_   = size;
+        return true;
+    }
+
+    bool hasEnDict() const noexcept { return en_hdr_ != nullptr; }
+    uint32_t enDictEntryCount() const noexcept { return en_hdr_ ? en_hdr_->entry_count : 0u; }
+    size_t enDictByteSize() const noexcept { return en_dict_bytes_; }
+
+    // bio_tagger.bin のゼロコピー mmap 読み込み（未存在／失敗時は OOV 救済のみ無効化し安全フォールバック）
+    bool initBioTagger(const std::filesystem::path& path) { return bio_tagger_.init(path); }
+    bool initBioTagger(const char* path_utf8) { return bio_tagger_.init(path_utf8); }
+    bool initBioTaggerFromMemory(const void* data, size_t size) noexcept {
+        return bio_tagger_.initFromMemory(data, size);
+    }
+    bool hasBioTagger() const noexcept { return bio_tagger_.isInitialized(); }
+    const BioTagger& bioTagger() const noexcept { return bio_tagger_; }
+
+    // Stage 5 UX 意図判定向けの軽量・ゼロヒープ en_dict 参照 API
+    struct EnLookupResult {
+        bool             found     = false;
+        uint8_t          tier      = 0;
+        uint8_t          flags     = 0;
+        int16_t          base_cost = 0;
+        size_t           match_len = 0;
+        std::string_view canonical{}; // string_pool 内ポインタ（空なら小文字キー同一）
+    };
+
+    // 完全一致検索（raw_ascii の大文字小文字を CASE_SENSITIVE_ONLY 判定に使用）
+    EnLookupResult lookupEnDictExact(std::string_view raw_ascii) const noexcept {
+        EnLookupResult res{};
+        if (!en_hdr_ || raw_ascii.empty() || raw_ascii.size() > 32) return res;
+        char lower_buf[32];
+        bool has_upper = false;
+        for (size_t i = 0; i < raw_ascii.size(); ++i) {
+            const unsigned char c = static_cast<unsigned char>(raw_ascii[i]);
+            if (c >= 'A' && c <= 'Z') {
+                has_upper = true;
+                lower_buf[i] = static_cast<char>(c - 'A' + 'a');
+            } else {
+                lower_buf[i] = static_cast<char>(c);
+            }
+        }
+        marisa::Agent ag;
+        ag.set_query(lower_buf, raw_ascii.size());
+        if (!en_trie_.lookup(ag)) return res;
+        const uint32_t kid = static_cast<uint32_t>(ag.key().id());
+        if (kid >= en_hdr_->entry_count) return res;
+        const EnDictEntry& ent = en_entries_[kid];
+        if ((ent.flags & kEnFlagCaseSensitiveOnly) != 0u && !has_upper) return res;
+        res.found     = true;
+        res.tier      = ent.tier;
+        res.flags     = ent.flags;
+        res.base_cost = ent.base_cost;
+        res.match_len = raw_ascii.size();
+        if (ent.canonical_offset != kEnDictCanonicalSameAsKey && ent.canonical_offset < en_str_pool_sz_) {
+            res.canonical = std::string_view(en_str_pool_ + ent.canonical_offset);
+        }
+        return res;
+    }
+
+    // 最長プレフィックス検索（Tier 1 限定オプション付き: MixedEnJaPreview 判定用）
+    EnLookupResult lookupEnDictLongestPrefix(std::string_view raw_ascii, bool tier1_only = false) const noexcept {
+        EnLookupResult best{};
+        if (!en_hdr_ || raw_ascii.empty()) return best;
+        char lower_buf[32];
+        const size_t copy_len = std::min<size_t>(raw_ascii.size(), sizeof(lower_buf));
+        for (size_t i = 0; i < copy_len; ++i) {
+            const unsigned char c = static_cast<unsigned char>(raw_ascii[i]);
+            lower_buf[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
+        }
+        marisa::Agent ag;
+        ag.set_query(lower_buf, copy_len);
+        while (en_trie_.common_prefix_search(ag)) {
+            const size_t mlen = ag.key().length();
+            const uint32_t kid = static_cast<uint32_t>(ag.key().id());
+            if (kid >= en_hdr_->entry_count) continue;
+            const EnDictEntry& ent = en_entries_[kid];
+            if (tier1_only && ent.tier != kEnDictTier1Safe) continue;
+            if ((ent.flags & kEnFlagCaseSensitiveOnly) != 0u) {
+                bool has_upper = false;
+                for (size_t i = 0; i < mlen; ++i) {
+                    if (raw_ascii[i] >= 'A' && raw_ascii[i] <= 'Z') { has_upper = true; break; }
+                }
+                if (!has_upper) continue;
+            }
+            if (mlen >= best.match_len) {
+                best.found     = true;
+                best.tier      = ent.tier;
+                best.flags     = ent.flags;
+                best.base_cost = ent.base_cost;
+                best.match_len = mlen;
+                best.canonical = (ent.canonical_offset != kEnDictCanonicalSameAsKey &&
+                                  ent.canonical_offset < en_str_pool_sz_)
+                                     ? std::string_view(en_str_pool_ + ent.canonical_offset)
+                                     : std::string_view{};
+            }
+        }
+        return best;
+    }
+
     bool isInitialized() const noexcept {
         return dict_hdr_ != nullptr && lm_hdr_ != nullptr;
     }
@@ -315,11 +516,13 @@ public:
         std::vector<std::string>& out_candidates,
         std::vector<int32_t>* out_costs = nullptr,
         const std::vector<int>* forced_boundaries = nullptr,
-        std::vector<std::vector<WordSegment>>* out_segments = nullptr
+        std::vector<std::vector<WordSegment>>* out_segments = nullptr,
+        const EnAlignmentView* align = nullptr
     ) const {
         if (out_segments) out_segments->clear();
         if (out_costs) out_costs->clear();
         out_candidates.clear();
+        ws.cand_feature_count = 0;
         if (yomi.empty() || !isInitialized()) return;
 
         // 1. UTF-8文字境界の抽出
@@ -336,6 +539,13 @@ public:
         char_offsets[n_chars] = yomi.size();
         if (n_chars == 0) return;
 
+        const bool has_valid_align = (align != nullptr && align->isValid() &&
+                                      align->meta_count == static_cast<size_t>(n_chars));
+        const bool use_en_dict     = (en_hdr_ != nullptr && has_valid_align);
+        const bool can_use_bio     = (bio_tagger_.isInitialized() && has_valid_align);
+        const EnAlignmentView* active_align = (use_en_dict || can_use_bio) ? align : nullptr;
+        int        en_pos0_max_end = 0;
+
         // 2. Arena と各文字位置の仮説リングバッファ初期化（ヒープ確保済み ws を利用）
         ws.arena_size = 0;
         uint16_t active_start[kMaxChars + 1] = {0};
@@ -344,17 +554,37 @@ public:
 
         // BOS ノード配置
         ws.arena[ws.arena_size++] = BeamNode{
-            UINT32_MAX, -1, 0, {bos_hash_, bos_hash_, bos_hash_}, 0, 0, 0, 0, {0, 0, 0}
+            UINT32_MAX, -1, 0, {bos_hash_, bos_hash_, bos_hash_}, 0, 0, 0, 0, 0, 0, 0
         };
         active_start[0] = 0;
         active_count[0] = 1;
 
         marisa::Agent agent;
+        marisa::Agent en_agent;
+
+        auto push_to_bucket = [&](int end_char, const BeamNode& cand_node) noexcept {
+            uint16_t& sz = bucket_sz[end_char];
+            if (sz < kBucketCap) {
+                ws.buckets[end_char][sz++] = cand_node;
+            } else {
+                uint16_t worst_i = 0;
+                for (uint16_t k = 1; k < kBucketCap; ++k) {
+                    if (ws.buckets[end_char][k].cum_cost > ws.buckets[end_char][worst_i].cum_cost) {
+                        worst_i = k;
+                    }
+                }
+                if (cand_node.cum_cost < ws.buckets[end_char][worst_i].cum_cost) {
+                    ws.buckets[end_char][worst_i] = cand_node;
+                }
+            }
+        };
 
         // 3. Time-Synchronous Beam Search ループ
         for (int pos = 0; pos < n_chars; ++pos) {
             if (pos > 0 && bucket_sz[pos] > 0) {
-                finalizePositionBeam(ws, ws.buckets[pos], bucket_sz[pos], pos, active_start[pos], active_count[pos]);
+                finalizePositionBeam(ws, ws.buckets[pos], bucket_sz[pos], pos,
+                                     active_start[pos], active_count[pos],
+                                     active_align);
             }
 
             const uint16_t b_start = active_start[pos];
@@ -386,25 +616,310 @@ public:
                     int32_t best_p = -1;
                     for (uint16_t bi = 0; bi < b_cnt; ++bi) {
                         const int32_t p_idx = static_cast<int32_t>(b_start + bi);
+                        if ((ws.arena[p_idx].flags & kBeamFlagEnglish) != 0u) continue;
                         const int32_t c = ws.arena[p_idx].cum_cost +
                                           getPosCost(ws.arena[p_idx].right_pos_id, 2044) +
                                           (3500 + (end_char - pos) * 200);
                         if (c < best_c) { best_c = c; best_p = p_idx; }
                     }
                     if (best_p >= 0) {
-                        uint16_t& sz = bucket_sz[end_char];
-                        if (sz < kBucketCap) {
-                            ws.buckets[end_char][sz++] = BeamNode{
-                                UINT32_MAX, best_p, best_c, {0, 0, 0},
-                                2044, static_cast<uint8_t>(pos), static_cast<uint8_t>(end_char),
-                                static_cast<uint8_t>(ws.arena[best_p].depth < 254 ? ws.arena[best_p].depth + 1 : 254),
-                                {0, 0, 0}
-                            };
+                        push_to_bucket(end_char, BeamNode{
+                            UINT32_MAX, best_p, best_c, {0, 0, 0},
+                            2044, static_cast<uint8_t>(pos), static_cast<uint8_t>(end_char),
+                            static_cast<uint8_t>(ws.arena[best_p].depth < 254 ? ws.arena[best_p].depth + 1 : 254),
+                            0, 0, 0
+                        });
+                    }
+                }
+            }
+
+            // --- [B. 英語辞書 (en_dict.bin) 並列ノード注入（日本語パス非破壊）] ---
+            if (use_en_dict && align->isValidBoundary(static_cast<size_t>(pos))) {
+                const size_t raw_start = align->meta[pos].raw_start;
+                if (raw_start < align->raw_size) {
+                    char lower_buf[32];
+                    const size_t copy_len = std::min<size_t>(align->raw_size - raw_start, sizeof(lower_buf));
+                    for (size_t k = 0; k < copy_len; ++k) {
+                        const unsigned char ch = static_cast<unsigned char>(align->raw_ascii[raw_start + k]);
+                        lower_buf[k] = (ch >= 'A' && ch <= 'Z')
+                                           ? static_cast<char>(ch - 'A' + 'a')
+                                           : static_cast<char>(ch);
+                    }
+
+                    const bool explicit_en_boundary =
+                        (align->raw_ascii[raw_start] >= 'A' && align->raw_ascii[raw_start] <= 'Z') ||
+                        (raw_start > 0 && (align->raw_ascii[raw_start - 1] == '.' ||
+                                           align->raw_ascii[raw_start - 1] == '-' ||
+                                           align->raw_ascii[raw_start - 1] == '_' ||
+                                           align->raw_ascii[raw_start - 1] == '/' ||
+                                           align->raw_ascii[raw_start - 1] == '+'));
+
+                    en_agent.set_query(lower_buf, copy_len);
+                    while (en_trie_.common_prefix_search(en_agent)) {
+                        const size_t en_raw_len     = en_agent.key().length();
+                        const size_t target_raw_end = raw_start + en_raw_len;
+
+                        int end_char = pos + 1;
+                        while (end_char < n_chars &&
+                               static_cast<size_t>(align->meta[end_char - 1].raw_end) < target_raw_end) {
+                            ++end_char;
+                        }
+                        while (end_char < n_chars &&
+                               !align->isValidBoundary(static_cast<size_t>(end_char)) &&
+                               static_cast<size_t>(align->meta[end_char - 1].raw_end) == target_raw_end) {
+                            ++end_char;
+                        }
+                        // (2) 英語語末子音が後続助詞と1かな単位へ融合したケースの救済
+                        //     例: proxmoxno (x+n -> ん, o -> お), pythonno (n+n -> ん, o -> お), rustha (t+h+a -> てゃ)
+                        if (end_char > n_chars ||
+                            !align->isValidBoundary(static_cast<size_t>(end_char)) ||
+                            static_cast<size_t>(align->meta[end_char - 1].raw_end) != target_raw_end) {
+                            const uint32_t en_kid = static_cast<uint32_t>(en_agent.key().id());
+                            if (en_kid < en_hdr_->entry_count) {
+                                const EnDictEntry& en_ent = en_entries_[en_kid];
+                                // 融合したかな単位 (meta[split_c].raw_start < target_raw_end < meta[split_c].raw_end) を探す
+                                int split_c = pos;
+                                while (split_c < n_chars &&
+                                       static_cast<size_t>(align->meta[split_c].raw_end) <= target_raw_end) {
+                                    ++split_c;
+                                }
+                                if (split_c < n_chars &&
+                                    static_cast<size_t>(align->meta[split_c].raw_start) < target_raw_end &&
+                                    target_raw_end < static_cast<size_t>(align->meta[split_c].raw_end)) {
+                                    // target_raw_end 以降 1〜3 文字先の有効境界 bridge_end で後続助詞ローマ字と一致するか確認
+                                    for (int bridge_end = split_c + 1;
+                                         bridge_end <= n_chars && bridge_end <= split_c + 3;
+                                         ++bridge_end) {
+                                        if (!align->isValidBoundary(static_cast<size_t>(bridge_end))) continue;
+                                        const size_t bridge_raw_end = align->meta[bridge_end - 1].raw_end;
+                                        if (bridge_raw_end <= target_raw_end ||
+                                            bridge_raw_end - target_raw_end > 3 ||
+                                            bridge_raw_end > align->raw_size) {
+                                            continue;
+                                        }
+                                        const std::string_view part_kana = matchFusedParticleRomaji(
+                                            std::string_view(align->raw_ascii + target_raw_end,
+                                                             bridge_raw_end - target_raw_end));
+                                        if (part_kana.empty()) continue;
+
+                                        if (forced_boundaries) {
+                                            bool cross = false;
+                                            for (int fb : *forced_boundaries) {
+                                                if (pos < fb && bridge_end > fb) { cross = true; break; }
+                                            }
+                                            if (cross) break;
+                                        }
+                                        if ((en_ent.flags & kEnFlagCaseSensitiveOnly) != 0u) {
+                                            bool has_up = false;
+                                            for (size_t ri = raw_start; ri < target_raw_end; ++ri) {
+                                                if (align->raw_ascii[ri] >= 'A' && align->raw_ascii[ri] <= 'Z') {
+                                                    has_up = true;
+                                                    break;
+                                                }
+                                            }
+                                            if (!has_up) break;
+                                        }
+
+                                        // 助詞カナを日本語 Trie で完全一致検索
+                                        marisa::Agent part_agent;
+                                        part_agent.set_query(part_kana.data(), part_kana.size());
+                                        if (!trie_.lookup(part_agent)) break;
+
+                                        const size_t part_kid = part_agent.key().id();
+                                        const uint32_t pt_start = token_offsets_[part_kid];
+                                        const uint32_t pt_end   = token_offsets_[part_kid + 1];
+
+                                        // 親選択
+                                        int32_t best_c = kInfCost;
+                                        int32_t best_p = -1;
+                                        for (uint16_t bi = 0; bi < b_cnt; ++bi) {
+                                            const int32_t p_idx = static_cast<int32_t>(b_start + bi);
+                                            const BeamNode& prev = ws.arena[p_idx];
+                                            if ((prev.flags & kBeamFlagEnglish) != 0u && !explicit_en_boundary) {
+                                                continue;
+                                            }
+                                            const int32_t c = prev.cum_cost +
+                                                              getPosCost(prev.right_pos_id, kEnNounPosId) +
+                                                              static_cast<int32_t>(en_ent.base_cost);
+                                            if (c < best_c) { best_c = c; best_p = p_idx; }
+                                        }
+                                        if (best_p < 0 || ws.arena_size >= kMaxArenaNodes) break;
+
+                                        // 中間英語ノードを arena へ確定配置（[pos, en_mid_end) と [en_mid_end, bridge_end) に分割）
+                                        const int en_mid_end = (bridge_end > pos + 1) ? (bridge_end - 1) : bridge_end;
+                                        const BeamNode& parent = ws.arena[best_p];
+                                        const uint8_t en_depth = static_cast<uint8_t>(
+                                            parent.depth < 254 ? parent.depth + 1 : 254);
+
+                                        BeamNode en_node{
+                                            en_kid, best_p, best_c, {0, 0, 0},
+                                            kEnNounPosId, static_cast<uint8_t>(pos),
+                                            static_cast<uint8_t>(en_mid_end),
+                                            en_depth, kBeamFlagEnglish,
+                                            static_cast<uint8_t>(std::min<size_t>(en_raw_len, 255u)), 0
+                                        };
+                                        char surf_scratch[32];
+                                        const std::string_view en_sv = resolveEnglishSurface(
+                                            en_node, align, surf_scratch, sizeof(surf_scratch));
+                                        const uint32_t w4 = en_sv.empty() ? 1u : hashWord(en_sv);
+                                        en_node.w_hash[0] = parent.w_hash[1];
+                                        en_node.w_hash[1] = parent.w_hash[2];
+                                        en_node.w_hash[2] = w4;
+                                        const HybridLMScore lm = evaluateHybrid4Gram(
+                                            parent.w_hash[0], parent.w_hash[1], parent.w_hash[2], w4, en_depth);
+                                        en_node.cum_cost += lm.cost_adjustment;
+
+                                        const int32_t en_arena_idx = static_cast<int32_t>(ws.arena_size++);
+                                        ws.arena[en_arena_idx] = en_node;
+
+                                        const uint8_t part_depth = static_cast<uint8_t>(
+                                            en_depth < 254 ? en_depth + 1 : 254);
+                                        uint32_t pushed = 0;
+                                        for (uint32_t ti = pt_start; ti < pt_end && pushed < 4; ++ti) {
+                                            const WordToken& ptok = tokens_[ti];
+                                            if (!isAllowedAfterEnglishPos(ptok.left_pos_id)) continue;
+                                            const int32_t pc = en_node.cum_cost +
+                                                               getPosCost(kEnNounPosId, ptok.left_pos_id) +
+                                                               static_cast<int32_t>(ptok.cost);
+                                            push_to_bucket(bridge_end, BeamNode{
+                                                ti, en_arena_idx, pc, {0, 0, 0},
+                                                ptok.right_pos_id, static_cast<uint8_t>(en_mid_end),
+                                                static_cast<uint8_t>(bridge_end),
+                                                part_depth, 0, 0, 0
+                                            });
+                                            ++pushed;
+                                        }
+                                        if (pushed > 0 && pos == 0 && bridge_end > en_pos0_max_end) {
+                                            en_pos0_max_end = bridge_end;
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+
+                        if (forced_boundaries) {
+                            bool cross = false;
+                            for (int fb : *forced_boundaries) {
+                                if (pos < fb && end_char > fb) { cross = true; break; }
+                            }
+                            if (cross) continue;
+                        }
+
+                        const uint32_t en_kid = static_cast<uint32_t>(en_agent.key().id());
+                        if (en_kid >= en_hdr_->entry_count) continue;
+                        const EnDictEntry& en_ent = en_entries_[en_kid];
+
+                        if ((en_ent.flags & kEnFlagCaseSensitiveOnly) != 0u) {
+                            if (!align->hasUppercaseInRange(static_cast<size_t>(pos),
+                                                            static_cast<size_t>(end_char))) {
+                                continue;
+                            }
+                        }
+
+                        // スパン全体完全一致（piano / potato 等）の非分割ボーナス、
+                        // およびローマ字破綻の無い Tier 2 曖昧語（sudo / make / take / note 等）への日本語優先調整
+                        int32_t en_eff_cost = static_cast<int32_t>(en_ent.base_cost);
+                        if (pos == 0 && end_char == n_chars) {
+                            en_eff_cost -= 1500;
+                        } else if (en_ent.tier == kEnDictTier2Ambiguous &&
+                                   !align->hasRomajiBrokenInRange(static_cast<size_t>(pos),
+                                                                  static_cast<size_t>(end_char))) {
+                            en_eff_cost += 2500;
+                        }
+
+                        int32_t best_c = kInfCost;
+                        int32_t best_p = -1;
+                        for (uint16_t bi = 0; bi < b_cnt; ++bi) {
+                            const int32_t p_idx = static_cast<int32_t>(b_start + bi);
+                            const BeamNode& prev = ws.arena[p_idx];
+                            if ((prev.flags & kBeamFlagEnglish) != 0u && !explicit_en_boundary) {
+                                continue;
+                            }
+                            const int32_t c = prev.cum_cost +
+                                              getPosCost(prev.right_pos_id, kEnNounPosId) +
+                                              en_eff_cost;
+                            if (c < best_c) {
+                                best_c = c;
+                                best_p = p_idx;
+                            }
+                        }
+
+                        if (best_p >= 0) {
+                            const uint8_t next_depth = static_cast<uint8_t>(
+                                ws.arena[best_p].depth < 254 ? ws.arena[best_p].depth + 1 : 254);
+                            push_to_bucket(end_char, BeamNode{
+                                en_kid, best_p, best_c, {0, 0, 0},
+                                kEnNounPosId, static_cast<uint8_t>(pos), static_cast<uint8_t>(end_char),
+                                next_depth, kBeamFlagEnglish,
+                                static_cast<uint8_t>(std::min<size_t>(en_raw_len, 255u)), 0
+                            });
+                            if (pos == 0 && end_char > en_pos0_max_end) {
+                                en_pos0_max_end = end_char;
+                            }
                         }
                     }
                 }
             }
 
+            // --- [B2. OOV 限定 BIO Tagger 並列エッジ注入（ローマ字破綻/識別子あり かつ en_dict 未カバー時のみ発動）] ---
+            if (pos == 0 && can_use_bio && align->raw_size >= 4 && align->raw_size <= kBioTaggerMaxLen) {
+                int first_oov_char = -1;
+                for (int ci = 0; ci < n_chars; ++ci) {
+                    const auto& m = align->meta[ci];
+                    bool has_ident_sym = false;
+                    for (size_t ri = m.raw_start; ri < m.raw_end && ri < align->raw_size; ++ri) {
+                        if (align->raw_ascii[ri] == '_') { has_ident_sym = true; break; }
+                    }
+                    if ((m.flags & EnAlignmentView::kFlagRomajiBroken) != 0u || has_ident_sym) {
+                        first_oov_char = ci;
+                        break;
+                    }
+                }
+                // 純日本語 (first_oov_char < 0) および en_dict カバー済み語 (en_pos0_max_end > first_oov_char) は
+                // 推論関数自体を一切呼ばない（0回厳守）
+                if (first_oov_char >= 0 && en_pos0_max_end <= first_oov_char) {
+                    ++ws.bio_invoke_count;
+                    const BioPrediction pred = bio_tagger_.predictBoundary(
+                        ws.bio_ws, std::string_view(align->raw_ascii, align->raw_size), 0.75f);
+                    if (pred.valid && pred.split_raw_offset >= 2 && pred.split_raw_offset < align->raw_size) {
+                        const size_t k_raw = pred.split_raw_offset;
+                        int end_char = 1;
+                        while (end_char < n_chars &&
+                               static_cast<size_t>(align->meta[end_char - 1].raw_end) < k_raw) {
+                            ++end_char;
+                        }
+                        while (end_char < n_chars &&
+                               !align->isValidBoundary(static_cast<size_t>(end_char)) &&
+                               static_cast<size_t>(align->meta[end_char - 1].raw_end) == k_raw) {
+                            ++end_char;
+                        }
+                        if (end_char > 0 && end_char < n_chars &&
+                            align->isValidBoundary(static_cast<size_t>(end_char)) &&
+                            static_cast<size_t>(align->meta[end_char - 1].raw_end) == k_raw &&
+                            !align->hasRomajiBrokenInRange(static_cast<size_t>(end_char), static_cast<size_t>(n_chars))) {
+                            bool cross = false;
+                            if (forced_boundaries) {
+                                for (int fb : *forced_boundaries) {
+                                    if (0 < fb && end_char > fb) { cross = true; break; }
+                                }
+                            }
+                            if (!cross) {
+                                const int32_t bio_cost = getPosCost(0, kEnNounPosId) + 3200;
+                                push_to_bucket(end_char, BeamNode{
+                                    UINT32_MAX, 0, bio_cost, {0, 0, 0},
+                                    kEnNounPosId, 0, static_cast<uint8_t>(end_char),
+                                    1, static_cast<uint8_t>(kBeamFlagEnglish | kBeamFlagBioOov),
+                                    static_cast<uint8_t>(std::min<size_t>(k_raw, 255u)), 0
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            // --- [C. 日本語 MARISA-Trie 探索（英語ノード注入有無にかかわらず常に全展開）] ---
             agent.set_query(prefix_ptr, prefix_len);
             bool matched_any = (dig_end > pos);
             while (trie_.common_prefix_search(agent)) {
@@ -435,14 +950,24 @@ public:
                     const std::string_view surf(str_pool_ + tok.string_offset);
                     const int32_t tok_eff_cost = static_cast<int32_t>(tok.cost) +
                                                  shortTokenPenalty(surf, char_len, tok.cost);
+                    const bool allowed_after_en = isAllowedAfterEnglishPos(tok.left_pos_id);
 
-                    int32_t best_c1 = kInfCost, best_c2 = kInfCost;
-                    int32_t best_p1 = -1,       best_p2 = -1;
+                    int32_t best_c1 = kInfCost, best_c2 = kInfCost, best_en_c = kInfCost, best_ja_c = kInfCost;
+                    int32_t best_p1 = -1,       best_p2 = -1,       best_en_p = -1,       best_ja_p = -1;
 
                     for (uint16_t bi = 0; bi < b_cnt; ++bi) {
                         const int32_t p_idx = static_cast<int32_t>(b_start + bi);
                         const BeamNode& prev = ws.arena[p_idx];
+                        const bool prev_is_en = (prev.flags & kBeamFlagEnglish) != 0u;
+                        if (prev_is_en && !allowed_after_en) {
+                            continue;
+                        }
                         const int32_t c = prev.cum_cost + getPosCost(prev.right_pos_id, tok.left_pos_id) + tok_eff_cost;
+                        if (prev_is_en) {
+                            if (c < best_en_c) { best_en_c = c; best_en_p = p_idx; }
+                        } else {
+                            if (c < best_ja_c) { best_ja_c = c; best_ja_p = p_idx; }
+                        }
                         if (c < best_c1) {
                             best_c2 = best_c1; best_p2 = best_p1;
                             best_c1 = c;       best_p1 = p_idx;
@@ -451,59 +976,64 @@ public:
                         }
                     }
 
-                    auto push_candidate = [&](int32_t p_idx, int32_t base_cost) {
+                    auto push_ja_candidate = [&](int32_t p_idx, int32_t base_cost) {
                         if (p_idx < 0) return;
                         const uint8_t next_depth = static_cast<uint8_t>(
                             ws.arena[p_idx].depth < 254 ? ws.arena[p_idx].depth + 1 : 254);
-                        uint16_t& sz = bucket_sz[end_char];
-                        if (sz < kBucketCap) {
-                            ws.buckets[end_char][sz++] = BeamNode{
-                                tok_idx, p_idx, base_cost, {0, 0, 0},
-                                tok.right_pos_id, static_cast<uint8_t>(pos), static_cast<uint8_t>(end_char),
-                                next_depth, {0, 0, 0}
-                            };
-                        } else {
-                            uint16_t worst_i = 0;
-                            for (uint16_t k = 1; k < kBucketCap; ++k) {
-                                if (ws.buckets[end_char][k].cum_cost > ws.buckets[end_char][worst_i].cum_cost) {
-                                    worst_i = k;
-                                }
-                            }
-                            if (base_cost < ws.buckets[end_char][worst_i].cum_cost) {
-                                ws.buckets[end_char][worst_i] = BeamNode{
-                                    tok_idx, p_idx, base_cost, {0, 0, 0},
-                                    tok.right_pos_id, static_cast<uint8_t>(pos), static_cast<uint8_t>(end_char),
-                                    next_depth, {0, 0, 0}
-                                };
-                            }
-                        }
+                        push_to_bucket(end_char, BeamNode{
+                            tok_idx, p_idx, base_cost, {0, 0, 0},
+                            tok.right_pos_id, static_cast<uint8_t>(pos), static_cast<uint8_t>(end_char),
+                            next_depth, 0, 0, 0
+                        });
                     };
 
-                    push_candidate(best_p1, best_c1);
-                    if (ti < 3 && best_p2 >= 0 && best_c2 < best_c1 + 1200) {
-                        push_candidate(best_p2, best_c2);
+                    push_ja_candidate(best_p1, best_c1);
+                    const bool pushed_p2 = (ti < 3 && best_p2 >= 0 && best_c2 < best_c1 + 1200);
+                    if (pushed_p2) {
+                        push_ja_candidate(best_p2, best_c2);
+                    }
+                    // 英語親・日本語親の双方から助詞等へ伸びる並列競合パス（sudoで vs す度で）を対称に保存
+                    if (ti < 3 && best_en_p >= 0 && best_en_p != best_p1 &&
+                        !(pushed_p2 && best_en_p == best_p2) &&
+                        best_en_c < best_c1 + kMarginCutoff) {
+                        push_ja_candidate(best_en_p, best_en_c);
+                    }
+                    if (ti < 3 && best_ja_p >= 0 && best_ja_p != best_p1 &&
+                        !(pushed_p2 && best_ja_p == best_p2) &&
+                        best_ja_c < best_c1 + kMarginCutoff) {
+                        push_ja_candidate(best_ja_p, best_ja_c);
                     }
                 }
             }
 
             // OOV フォールバック (未知文字でも探索が途切れない保証)
             if (!matched_any && bucket_sz[pos + 1] == 0) {
-                const int32_t p_idx = static_cast<int32_t>(b_start);
-                const uint8_t next_depth = static_cast<uint8_t>(
-                    ws.arena[p_idx].depth < 254 ? ws.arena[p_idx].depth + 1 : 254);
-                bucket_sz[pos + 1] = 1;
-                ws.buckets[pos + 1][0] = BeamNode{
-                    UINT32_MAX, p_idx, ws.arena[p_idx].cum_cost + 18000, {0, 0, 0},
-                    0, static_cast<uint8_t>(pos), static_cast<uint8_t>(pos + 1),
-                    next_depth, {0, 0, 0}
-                };
+                int32_t p_idx = -1;
+                for (uint16_t bi = 0; bi < b_cnt; ++bi) {
+                    const int32_t cand_p = static_cast<int32_t>(b_start + bi);
+                    if ((ws.arena[cand_p].flags & kBeamFlagEnglish) == 0u) {
+                        p_idx = cand_p;
+                        break;
+                    }
+                }
+                if (p_idx >= 0) {
+                    const uint8_t next_depth = static_cast<uint8_t>(
+                        ws.arena[p_idx].depth < 254 ? ws.arena[p_idx].depth + 1 : 254);
+                    bucket_sz[pos + 1] = 1;
+                    ws.buckets[pos + 1][0] = BeamNode{
+                        UINT32_MAX, p_idx, ws.arena[p_idx].cum_cost + 18000, {0, 0, 0},
+                        0, static_cast<uint8_t>(pos), static_cast<uint8_t>(pos + 1),
+                        next_depth, 0, 0, 0
+                    };
+                }
             }
         }
 
         // 最終文字位置 (n_chars) のビーム確定
         if (bucket_sz[n_chars] > 0) {
             finalizePositionBeam(ws, ws.buckets[n_chars], bucket_sz[n_chars], n_chars,
-                                 active_start[n_chars], active_count[n_chars]);
+                                 active_start[n_chars], active_count[n_chars],
+                                 active_align);
         }
 
         // 4. EOS 連接評価 ＆ Top-N 文字列パス復元 (重複表記排除つき)
@@ -525,43 +1055,221 @@ public:
             return a.total_cost < b.total_cost;
         });
 
+        const bool input_has_broken =
+            (has_valid_align && align->hasRomajiBrokenInRange(0, static_cast<size_t>(n_chars)));
+
         std::unordered_set<std::string> seen_candidates;
         seen_candidates.reserve(top_n * 2);
-        std::string_view piece_buf[kMaxChars];
+        int32_t node_chain[kMaxChars];
+        char en_scratch[32];
         for (uint16_t i = 0; i < f_cnt && out_candidates.size() < top_n; ++i) {
             int p_len = 0;
             int32_t cur = finals[i].node_idx;
             while (cur > 0 && p_len < static_cast<int>(kMaxChars)) {
-                const BeamNode& n = ws.arena[cur];
-                if (n.token_idx == UINT32_MAX) {
-                    piece_buf[p_len++] = yomi.substr(
-                        char_offsets[n.start_char],
-                        char_offsets[n.end_char] - char_offsets[n.start_char]);
-                } else {
-                    piece_buf[p_len++] = std::string_view(str_pool_ + tokens_[n.token_idx].string_offset);
-                }
-                cur = n.prev_node_idx;
+                node_chain[p_len++] = cur;
+                cur = ws.arena[cur].prev_node_idx;
             }
             std::string candidate;
             candidate.reserve(yomi.size() * 2);
             for (int k = p_len - 1; k >= 0; --k) {
-                candidate.append(piece_buf[k]);
+                const BeamNode& n = ws.arena[node_chain[k]];
+                if ((n.flags & kBeamFlagEnglish) != 0u) {
+                    const std::string_view en_sv =
+                        resolveEnglishSurface(n, align, en_scratch, sizeof(en_scratch));
+                    candidate.append(en_sv);
+                } else if (n.token_idx == UINT32_MAX) {
+                    candidate.append(yomi.substr(
+                        char_offsets[n.start_char],
+                        char_offsets[n.end_char] - char_offsets[n.start_char]));
+                } else {
+                    candidate.append(str_pool_ + tokens_[n.token_idx].string_offset);
+                }
             }
             if (seen_candidates.insert(candidate).second) {
+                const size_t cand_idx = out_candidates.size();
+                if (cand_idx < kMaxRankCandidates) {
+                    Stage1CandidateFeatures& feat = ws.cand_features[cand_idx];
+                    feat.clear();
+
+                    float word_cost_sum = 0.0f;
+                    float word_cost_max = -1e9f;
+                    float pos_cost_sum  = 0.0f;
+                    float pos_cost_max  = -1e9f;
+                    float lm_cost_sum   = 0.0f;
+                    float lm_lp_sum     = 0.0f;
+                    float lm_lp_min     = 0.0f;
+                    int   oov_cnt       = 0;
+                    int   short_pen_cnt = 0;
+                    int   lm_cnt[5]     = {0, 0, 0, 0, 0};
+                    int   min_lm_ord    = 4;
+                    int   en_cnt        = 0;
+                    int   en_t1_cnt     = 0;
+                    int   en_t2_cnt     = 0;
+                    int   bio_cnt       = 0;
+                    int   en_char_cnt   = 0;
+                    bool  covers_broken = false;
+                    uint16_t prev_rid   = 0;
+
+                    for (int k = p_len - 1; k >= 0; --k) {
+                        const BeamNode& bn   = ws.arena[node_chain[k]];
+                        const BeamNode& prev = ws.arena[bn.prev_node_idx >= 0 ? bn.prev_node_idx : 0];
+                        const int char_len   = static_cast<int>(bn.end_char) - static_cast<int>(bn.start_char);
+                        const bool is_en     = (bn.flags & kBeamFlagEnglish) != 0u;
+                        const bool is_bio    = (bn.flags & kBeamFlagBioOov) != 0u;
+
+                        float wcost   = 0.0f;
+                        uint16_t lid  = 0;
+                        if (is_en) {
+                            ++en_cnt;
+                            en_char_cnt += char_len;
+                            lid = kEnNounPosId;
+                            if (is_bio) {
+                                ++bio_cnt;
+                                wcost = 3200.0f;
+                            } else if (en_hdr_ != nullptr && bn.token_idx < en_hdr_->entry_count) {
+                                const EnDictEntry& e = en_entries_[bn.token_idx];
+                                wcost = static_cast<float>(e.base_cost);
+                                if (e.tier == kEnDictTier1Safe) ++en_t1_cnt;
+                                else if (e.tier == kEnDictTier2Ambiguous) ++en_t2_cnt;
+                            } else {
+                                wcost = 3200.0f;
+                            }
+                            if (has_valid_align &&
+                                align->hasRomajiBrokenInRange(static_cast<size_t>(bn.start_char),
+                                                              static_cast<size_t>(bn.end_char))) {
+                                covers_broken = true;
+                            }
+                        } else if (bn.token_idx == UINT32_MAX) {
+                            lid = bn.right_pos_id;
+                            if (bn.right_pos_id == 2044) {
+                                wcost = static_cast<float>(3500 + char_len * 200);
+                            } else {
+                                ++oov_cnt;
+                                wcost = 18000.0f;
+                            }
+                        } else {
+                            const WordToken& tok = tokens_[bn.token_idx];
+                            lid = tok.left_pos_id;
+                            wcost = static_cast<float>(tok.cost);
+                            const std::string_view surf(str_pool_ + tok.string_offset);
+                            if (shortTokenPenalty(surf, char_len, tok.cost) > 0) {
+                                ++short_pen_cnt;
+                            }
+                        }
+
+                        const float pcost = static_cast<float>(getPosCost(prev_rid, lid));
+                        word_cost_sum += wcost;
+                        if (wcost > word_cost_max) word_cost_max = wcost;
+                        pos_cost_sum += pcost;
+                        if (pcost > pos_cost_max) pos_cost_max = pcost;
+                        prev_rid = bn.right_pos_id;
+
+                        const HybridLMScore lm = evaluateHybrid4Gram(
+                            prev.w_hash[0], prev.w_hash[1], prev.w_hash[2], bn.w_hash[2], bn.depth);
+                        const int ord = (lm.matched_order <= 4) ? static_cast<int>(lm.matched_order) : 4;
+                        ++lm_cnt[ord];
+                        if (ord < min_lm_ord) min_lm_ord = ord;
+                        lm_cost_sum += static_cast<float>(lm.cost_adjustment);
+                        lm_lp_sum   += lm.log_prob;
+                        if (k == p_len - 1 || lm.log_prob < lm_lp_min) lm_lp_min = lm.log_prob;
+                    }
+
+                    const float eos_pcost = static_cast<float>(getPosCost(prev_rid, 0));
+                    pos_cost_sum += eos_pcost;
+                    if (eos_pcost > pos_cost_max) pos_cost_max = eos_pcost;
+
+                    const float segs_f = static_cast<float>(p_len > 0 ? p_len : 1);
+                    const float pos_edges_f = static_cast<float>(p_len + 1);
+
+                    // 表面文字列の文字種分布・文字種遷移数
+                    int surf_chars = 0, kanji_c = 0, hira_c = 0, kata_c = 0, ascii_c = 0, sw_cnt = 0;
+                    uint8_t prev_sc = 0;
+                    for (size_t sp = 0; sp < candidate.size();) {
+                        const uint32_t cp = decodeUtf8Cp(candidate.data(), candidate.size(), sp);
+                        const uint8_t sc  = classifyUnicodeScript(cp);
+                        ++surf_chars;
+                        if (sc == 1) ++ascii_c;
+                        else if (sc == 2) ++kanji_c;
+                        else if (sc == 3) ++hira_c;
+                        else if (sc == 4) ++kata_c;
+                        if (prev_sc != 0 && sc != prev_sc) ++sw_cnt;
+                        prev_sc = sc;
+                    }
+                    const float surf_f = static_cast<float>(surf_chars > 0 ? surf_chars : 1);
+
+                    const bool full_en = (p_len == 1 && (ws.arena[node_chain[0]].flags & kBeamFlagEnglish) != 0u &&
+                                          ws.arena[node_chain[0]].start_char == 0 &&
+                                          ws.arena[node_chain[0]].end_char == static_cast<uint8_t>(n_chars));
+
+                    feat.v[S1F_STAGE1_TOTAL_COST]       = static_cast<float>(finals[i].total_cost);
+                    feat.v[S1F_STAGE1_RANK]             = static_cast<float>(cand_idx);
+                    feat.v[S1F_WORD_COST_SUM]           = word_cost_sum;
+                    feat.v[S1F_WORD_COST_MAX]           = (p_len > 0) ? word_cost_max : 0.0f;
+                    feat.v[S1F_WORD_COST_MEAN]          = word_cost_sum / segs_f;
+                    feat.v[S1F_POS_COST_SUM]            = pos_cost_sum;
+                    feat.v[S1F_POS_COST_MAX]            = pos_cost_max;
+                    feat.v[S1F_POS_COST_MEAN]           = pos_cost_sum / pos_edges_f;
+                    feat.v[S1F_EOS_POS_COST]            = eos_pcost;
+                    feat.v[S1F_LM_COST_SUM]             = lm_cost_sum;
+                    feat.v[S1F_LM_LOGPROB_MEAN]         = lm_lp_sum / segs_f;
+                    feat.v[S1F_LM_LOGPROB_MIN]          = (p_len > 0) ? lm_lp_min : 0.0f;
+                    feat.v[S1F_NUM_SEGMENTS]            = static_cast<float>(p_len);
+                    feat.v[S1F_NUM_CHARS]               = static_cast<float>(surf_chars);
+                    feat.v[S1F_YOMI_CHARS]              = static_cast<float>(n_chars);
+                    feat.v[S1F_AVG_SEG_LEN]             = static_cast<float>(n_chars) / segs_f;
+                    feat.v[S1F_OOV_COUNT]               = static_cast<float>(oov_cnt);
+                    feat.v[S1F_SHORT_PENALTY_COUNT]     = static_cast<float>(short_pen_cnt);
+                    feat.v[S1F_LM_4G_COUNT]             = static_cast<float>(lm_cnt[4]);
+                    feat.v[S1F_LM_3G_COUNT]             = static_cast<float>(lm_cnt[3]);
+                    feat.v[S1F_LM_2G_COUNT]             = static_cast<float>(lm_cnt[2]);
+                    feat.v[S1F_LM_1G_COUNT]             = static_cast<float>(lm_cnt[1]);
+                    feat.v[S1F_LM_UNK_COUNT]            = static_cast<float>(lm_cnt[0]);
+                    feat.v[S1F_LM_4G_RATE]              = static_cast<float>(lm_cnt[4]) / segs_f;
+                    feat.v[S1F_LM_3G_RATE]              = static_cast<float>(lm_cnt[3]) / segs_f;
+                    feat.v[S1F_LM_2G_RATE]              = static_cast<float>(lm_cnt[2]) / segs_f;
+                    feat.v[S1F_LM_1G_RATE]              = static_cast<float>(lm_cnt[1]) / segs_f;
+                    feat.v[S1F_LM_UNK_RATE]             = static_cast<float>(lm_cnt[0]) / segs_f;
+                    feat.v[S1F_MIN_LM_ORDER]            = static_cast<float>(p_len > 0 ? min_lm_ord : 0);
+                    feat.v[S1F_EN_NODE_COUNT]           = static_cast<float>(en_cnt);
+                    feat.v[S1F_EN_TIER1_COUNT]          = static_cast<float>(en_t1_cnt);
+                    feat.v[S1F_EN_TIER2_COUNT]          = static_cast<float>(en_t2_cnt);
+                    feat.v[S1F_BIO_OOV_COUNT]           = static_cast<float>(bio_cnt);
+                    feat.v[S1F_SCRIPT_SWITCH_COUNT]     = static_cast<float>(sw_cnt);
+                    feat.v[S1F_COVERS_ROMAJI_BROKEN]    = covers_broken ? 1.0f : 0.0f;
+                    feat.v[S1F_INPUT_HAS_ROMAJI_BROKEN] = input_has_broken ? 1.0f : 0.0f;
+                    feat.v[S1F_FULL_SPAN_EN_EXACT]      = full_en ? 1.0f : 0.0f;
+                    feat.v[S1F_EN_CHAR_RATIO]           = static_cast<float>(en_char_cnt) / static_cast<float>(n_chars);
+                    feat.v[S1F_KANJI_RATIO]             = static_cast<float>(kanji_c) / surf_f;
+                    feat.v[S1F_HIRA_RATIO]              = static_cast<float>(hira_c) / surf_f;
+                    feat.v[S1F_KATA_RATIO]              = static_cast<float>(kata_c) / surf_f;
+                    feat.v[S1F_ASCII_RATIO]             = static_cast<float>(ascii_c) / surf_f;
+                    ws.cand_feature_count = cand_idx + 1;
+                }
+
                 out_candidates.push_back(std::move(candidate));
                 if (out_costs) out_costs->push_back(finals[i].total_cost);
                 if (out_segments) {
                     std::vector<WordSegment> segs;
-                    int32_t c_node = finals[i].node_idx;
-                    while (c_node > 0) {
-                        const BeamNode& bn = ws.arena[c_node];
+                    segs.reserve(static_cast<size_t>(p_len));
+                    for (int k = p_len - 1; k >= 0; --k) {
+                        const BeamNode& bn = ws.arena[node_chain[k]];
                         WordSegment seg;
                         seg.start_char  = bn.start_char;
                         seg.char_length = bn.end_char - bn.start_char;
                         seg.yomi = std::string(yomi.substr(
                             char_offsets[bn.start_char],
                             char_offsets[bn.end_char] - char_offsets[bn.start_char]));
-                        if (bn.token_idx == UINT32_MAX) {
+                        if ((bn.flags & kBeamFlagEnglish) != 0u) {
+                            const std::string_view en_sv =
+                                resolveEnglishSurface(bn, align, en_scratch, sizeof(en_scratch));
+                            seg.surface      = std::string(en_sv);
+                            seg.left_pos_id  = kEnNounPosId;
+                            seg.right_pos_id = kEnNounPosId;
+                            seg.cost         = ((bn.flags & kBeamFlagBioOov) == 0u &&
+                                                en_hdr_ != nullptr && bn.token_idx < en_hdr_->entry_count)
+                                                   ? en_entries_[bn.token_idx].base_cost
+                                                   : 3200;
+                        } else if (bn.token_idx == UINT32_MAX) {
                             seg.surface      = seg.yomi;
                             seg.left_pos_id  = bn.right_pos_id;
                             seg.right_pos_id = bn.right_pos_id;
@@ -574,11 +1282,32 @@ public:
                             seg.cost         = tok.cost;
                         }
                         segs.push_back(std::move(seg));
-                        c_node = bn.prev_node_idx;
                     }
-                    std::reverse(segs.begin(), segs.end());
                     out_segments->push_back(std::move(segs));
                 }
+            }
+        }
+
+        // グループ内コスト相対特徴量（cost_diff_from_best / cost_zscore）を確定
+        if (ws.cand_feature_count > 0) {
+            float best_cost = ws.cand_features[0].v[S1F_STAGE1_TOTAL_COST];
+            float sum_cost  = 0.0f;
+            for (size_t ci = 0; ci < ws.cand_feature_count; ++ci) {
+                const float c = ws.cand_features[ci].v[S1F_STAGE1_TOTAL_COST];
+                if (c < best_cost) best_cost = c;
+                sum_cost += c;
+            }
+            const float mean_cost = sum_cost / static_cast<float>(ws.cand_feature_count);
+            float var_sum = 0.0f;
+            for (size_t ci = 0; ci < ws.cand_feature_count; ++ci) {
+                const float d = ws.cand_features[ci].v[S1F_STAGE1_TOTAL_COST] - mean_cost;
+                var_sum += d * d;
+            }
+            const float std_cost = std::sqrt(var_sum / static_cast<float>(ws.cand_feature_count));
+            for (size_t ci = 0; ci < ws.cand_feature_count; ++ci) {
+                const float c = ws.cand_features[ci].v[S1F_STAGE1_TOTAL_COST];
+                ws.cand_features[ci].v[S1F_COST_DIFF_FROM_BEST] = c - best_cost;
+                ws.cand_features[ci].v[S1F_COST_ZSCORE]         = (c - mean_cost) / (std_cost + 1.0f);
             }
         }
     }
@@ -590,10 +1319,11 @@ public:
         std::vector<std::string>& out_candidates,
         std::vector<int32_t>* out_costs = nullptr,
         const std::vector<int>* forced_boundaries = nullptr,
-        std::vector<std::vector<WordSegment>>* out_segments = nullptr
+        std::vector<std::vector<WordSegment>>* out_segments = nullptr,
+        const EnAlignmentView* align = nullptr
     ) const {
         auto ws = std::make_unique<Stage1Workspace>();
-        decodeTopN(*ws, yomi, top_n, out_candidates, out_costs, forced_boundaries, out_segments);
+        decodeTopN(*ws, yomi, top_n, out_candidates, out_costs, forced_boundaries, out_segments, align);
     }
 
     inline void decodeTopNSegments(
@@ -730,13 +1460,88 @@ public:
     }
 
 private:
+    static inline std::string_view matchFusedParticleRomaji(std::string_view raw) noexcept {
+        if (raw.size() != 2) return {};
+        char lo[2];
+        for (size_t i = 0; i < 2; ++i) {
+            const unsigned char c = static_cast<unsigned char>(raw[i]);
+            lo[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
+        }
+        const std::string_view s(lo, 2);
+        if (s == "no") return "の";
+        if (s == "ni") return "に";
+        if (s == "na") return "な";
+        if (s == "ne") return "ね";
+        if (s == "ha") return "は";
+        if (s == "he") return "へ";
+        if (s == "wa") return "わ";
+        if (s == "wo") return "を";
+        if (s == "ga") return "が";
+        if (s == "de") return "で";
+        if (s == "to") return "と";
+        if (s == "mo") return "も";
+        if (s == "ka") return "か";
+        if (s == "ya") return "や";
+        if (s == "yo") return "よ";
+        return {};
+    }
+
+    inline std::string_view resolveEnglishSurface(
+        const BeamNode& node,
+        const EnAlignmentView* align,
+        char* scratch,
+        size_t scratch_cap
+    ) const noexcept {
+        // BIO Tagger OOV 注入ノード: 生 ASCII 原表記をそのままゼロコピー返却（大文字・_ 保持）
+        if ((node.flags & kBeamFlagBioOov) != 0u) {
+            if (align == nullptr || !align->isValid() ||
+                node.start_char >= align->meta_count || node.end_char == 0 ||
+                node.end_char > align->meta_count) {
+                return {};
+            }
+            const size_t rs = align->meta[node.start_char].raw_start;
+            const size_t re = (node.en_raw_len > 0)
+                                  ? std::min<size_t>(rs + node.en_raw_len, align->raw_size)
+                                  : static_cast<size_t>(align->meta[node.end_char - 1].raw_end);
+            if (rs > re || re > align->raw_size) return {};
+            return std::string_view(align->raw_ascii + rs, re - rs);
+        }
+        if (en_hdr_ == nullptr || node.token_idx >= en_hdr_->entry_count) {
+            return {};
+        }
+        const EnDictEntry& ent = en_entries_[node.token_idx];
+        if (ent.canonical_offset != kEnDictCanonicalSameAsKey &&
+            ent.canonical_offset < en_str_pool_sz_) {
+            return std::string_view(en_str_pool_ + ent.canonical_offset);
+        }
+        if (align == nullptr || !align->isValid() ||
+            node.start_char >= align->meta_count || node.end_char == 0 ||
+            node.end_char > align->meta_count) {
+            return {};
+        }
+        const size_t rs = align->meta[node.start_char].raw_start;
+        const size_t re = (node.en_raw_len > 0)
+                              ? std::min<size_t>(rs + node.en_raw_len, align->raw_size)
+                              : static_cast<size_t>(align->meta[node.end_char - 1].raw_end);
+        if (rs > re || re > align->raw_size) return {};
+        const size_t len = std::min<size_t>(re - rs, scratch_cap);
+        for (size_t i = 0; i < len; ++i) {
+            const unsigned char ch = static_cast<unsigned char>(align->raw_ascii[rs + i]);
+            scratch[i] = (ch >= 'A' && ch <= 'Z')
+                             ? static_cast<char>(ch - 'A' + 'a')
+                             : static_cast<char>(ch);
+        }
+        return std::string_view(scratch, len);
+    }
+
     inline void finalizePositionBeam(
         Stage1Workspace& ws,
         BeamNode* buf,
         uint16_t sz,
         int /*pos*/,
         uint16_t& out_start,
-        uint16_t& out_cnt
+        uint16_t& out_cnt,
+        const EnAlignmentView* align = nullptr
     ) const noexcept {
         const uint16_t pre_k = std::min<uint16_t>(sz, static_cast<uint16_t>(kPrePruneWidth));
         if (sz > pre_k) {
@@ -745,12 +1550,21 @@ private:
         }
 
         int32_t best_step_cost = kInfCost;
+        int32_t best_ja_cost   = kInfCost;
         for (uint16_t i = 0; i < pre_k; ++i) {
             BeamNode& node = buf[i];
             const BeamNode& prev = ws.arena[node.prev_node_idx];
+            const bool is_en = (node.flags & kBeamFlagEnglish) != 0u;
 
             uint32_t w4 = 1;
-            if (node.token_idx != UINT32_MAX) {
+            if (is_en) {
+                char surf_scratch[32];
+                const std::string_view sv =
+                    resolveEnglishSurface(node, align, surf_scratch, sizeof(surf_scratch));
+                if (!sv.empty()) {
+                    w4 = hashWord(sv);
+                }
+            } else if (node.token_idx != UINT32_MAX) {
                 const std::string_view sv(str_pool_ + tokens_[node.token_idx].string_offset);
                 w4 = hashWord(sv);
             }
@@ -763,7 +1577,7 @@ private:
                 prev.w_hash[0], prev.w_hash[1], prev.w_hash[2], w4, node.depth);
             node.cum_cost += lm.cost_adjustment;
 
-            if (node.token_idx != UINT32_MAX && lm.matched_order == 0) {
+            if (!is_en && node.token_idx != UINT32_MAX && lm.matched_order == 0) {
                 const int char_len = static_cast<int>(node.end_char) - static_cast<int>(node.start_char);
                 if (char_len >= 2 && char_len <= 4) {
                     const WordToken& tok = tokens_[node.token_idx];
@@ -777,6 +1591,9 @@ private:
             if (node.cum_cost < best_step_cost) {
                 best_step_cost = node.cum_cost;
             }
+            if (!is_en && node.cum_cost < best_ja_cost) {
+                best_ja_cost = node.cum_cost;
+            }
         }
 
         std::sort(buf, buf + pre_k, [](const BeamNode& a, const BeamNode& b) {
@@ -785,15 +1602,39 @@ private:
 
         out_start = static_cast<uint16_t>(ws.arena_size);
         out_cnt   = 0;
+        uint16_t ja_kept = 0;
+        const bool best_is_en = (pre_k > 0 && (buf[0].flags & kBeamFlagEnglish) != 0u);
         for (uint16_t i = 0; i < pre_k && out_cnt < kBeamWidth; ++i) {
-            if (i > 0 && (buf[i].cum_cost - best_step_cost) > kMarginCutoff) {
-                break;
+            const bool is_en = (buf[i].flags & kBeamFlagEnglish) != 0u;
+            const bool within_global = (i == 0 || (buf[i].cum_cost - best_step_cost) <= kMarginCutoff);
+            // 英語ノードが最良の場合でも日本語パスを kMarginCutoff で全滅させない（並列競合保証）
+            const bool preserve_ja = best_is_en && !is_en && ja_kept < 4 &&
+                                     best_ja_cost < kInfCost &&
+                                     (buf[i].cum_cost - best_ja_cost) <= kMarginCutoff;
+            if (!within_global && !preserve_ja) {
+                if (!best_is_en) break;
+                continue;
             }
             if (ws.arena_size < kMaxArenaNodes) {
                 ws.arena[ws.arena_size++] = buf[i];
                 ++out_cnt;
+                if (!is_en) ++ja_kept;
             }
         }
+    }
+
+    void resetEnDictPointers() noexcept {
+        en_trie_.clear();
+        en_hdr_         = nullptr;
+        en_entries_     = nullptr;
+        en_str_pool_    = nullptr;
+        en_str_pool_sz_ = 0;
+        en_dict_bytes_  = 0;
+    }
+
+    void resetEnDict() noexcept {
+        resetEnDictPointers();
+        en_dict_file_.close();
     }
 
     void resetPointers() noexcept {
@@ -815,12 +1656,16 @@ private:
 
     void resetState() noexcept {
         resetPointers();
+        resetEnDict();
+        bio_tagger_.reset();
         dict_file_.close();
         lm_file_.close();
     }
 
     MappedFile dict_file_;
     MappedFile lm_file_;
+    MappedFile en_dict_file_;
+    BioTagger  bio_tagger_;
 
     const DictHeader*     dict_hdr_      = nullptr;
     marisa::Trie          trie_;
@@ -829,6 +1674,13 @@ private:
     const char*           str_pool_      = nullptr;
     const int16_t*        pos_matrix_    = nullptr;
     uint32_t              pos_dim_       = 0;
+
+    const EnDictHeader*   en_hdr_         = nullptr;
+    marisa::Trie          en_trie_;
+    const EnDictEntry*    en_entries_     = nullptr;
+    const char*           en_str_pool_    = nullptr;
+    uint32_t              en_str_pool_sz_ = 0;
+    size_t                en_dict_bytes_  = 0;
 
     const KenLM4Header*   lm_hdr_        = nullptr;
     const QuantCodebook*  codebook_      = nullptr;

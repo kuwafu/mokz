@@ -12,6 +12,10 @@ done
 
 rm -f /usr/share/fcitx5/addon/mokz.conf
 rm -f /usr/share/fcitx5/inputmethod/mokz.conf
+rm -f /usr/libexec/ibus-engine-mokz
+rm -f /usr/local/libexec/ibus-engine-mokz
+rm -f /usr/share/ibus/component/mokz.xml
+rm -f /usr/local/share/ibus/component/mokz.xml
 rm -rf /usr/share/fcitx5/mokz
 
 echo "アンインストール完了（ユーザー学習データは ~/.local/share/fcitx5/mokz に残っています）。"

@@ -1,10 +1,13 @@
 #pragma once
 
 #include "mokz/engine_runtime.hpp"
+#include "mokz/input/dual_input_buffer.hpp"
 #include "mokz/input/key_event.hpp"
 #include "mokz/input/romaji_converter.hpp"
 #include "mokz/nlp/engine_workspace.hpp"
 #include "mokz/nlp/viterbi.hpp"
+#include "mokz/session/input_intent.hpp"
+#include "mokz/session/left_context.hpp"
 #include "mokz/session/session_types.hpp"
 #include <memory>
 #include <set>
@@ -49,13 +52,30 @@ public:
     int charPos() const noexcept { return charPos_; }
     int activeSegmentIndex() const noexcept { return focusedSegmentIndex_; }
     bool tempAsciiMode() const noexcept { return tempAsciiMode_; }
+    bool lastCommitWasAsciiSpace() const noexcept { return lastCommitWasAsciiSpace_; }
+    InputIntent currentInputIntent() const;
     bool singleKanjiExpanded() const noexcept { return singleKanjiExpanded_; }
     bool isGridColumnNavigationActive() const noexcept;
+    const std::string& currentPreedit() const noexcept { return currentPreedit_; }
+    const DualInputBuffer& dualBuffer() const noexcept { return dualBuffer_; }
+    DualBufferView dualBufferView() const noexcept {
+        return dualBuffer_.view(romajiConverter_.pending(), romajiConverter_.pendingRaw());
+    }
+    const LeftContextBuffer& leftContext() const noexcept { return leftContext_; }
+    hp_ime::LeftContextView leftContextView() const noexcept {
+        return leftContext_.makeView(&runtime_.stage1());
+    }
+    void clearLeftContext() noexcept { leftContext_.clear(); }
+    void appendLeftContextForTest(std::string_view utf8) noexcept {
+        leftContext_.appendCommitted(utf8, &runtime_.stage1());
+    }
     SessionOutput snapshot(bool consumed = false, std::string committedText = {}) const;
 
 private:
     std::string makeDisplayedTextForCommit() const;
+    std::string makeRawInputtingDisplayText() const;
     std::string makeInputtingDisplayText() const;
+    IntentEvaluation evaluateCurrentIntent() const;
     bool isCurrentSelectionWhole() const noexcept;
     bool isSingleKanjiTriggerIndex(int idx) const noexcept;
     bool expandSingleKanjiCandidates();
@@ -63,6 +83,9 @@ private:
     std::vector<ViterbiSegment> segmentCurrentPreedit();
     void flushPendingAtCursor();
     void insertConfirmedAtCursor(std::string_view s);
+    void insertUnitsAtCursor(const std::vector<RomajiConverter::EmittedUnit>& units,
+                             uint8_t extraFlags = FLAG_NONE);
+    void insertExplicitAsciiAtCursor(char c);
     void reabsorbTrailingRomajiPrefix();
     void updateInputtingSuggestions();
     void syncForcedBoundaries();
@@ -79,12 +102,15 @@ private:
     EngineRuntime&                   runtime_;
     std::unique_ptr<EngineWorkspace> ownedWorkspace_; // workspace_ より先に宣言（初期化順序依存）
     EngineWorkspace&                 workspace_;
-    RomajiConverter romajiConverter_;
+    RomajiConverter   romajiConverter_;
+    DualInputBuffer   dualBuffer_;
+    LeftContextBuffer leftContext_;
 
     bool segmentEdited_       = false;
     bool showCandidatePopup_  = false;
-    bool tempAsciiMode_       = false;
-    bool stage1FromPending_   = false;
+    bool tempAsciiMode_           = false;
+    bool lastCommitWasAsciiSpace_ = false;
+    bool stage1FromPending_       = false;
     bool singleKanjiExpanded_ = false;
     int  charPos_             = 0;
     int  selectedIndex_       = 0;

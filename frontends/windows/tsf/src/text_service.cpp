@@ -301,6 +301,7 @@ STDMETHODIMP CTextService::Deactivate() {
         }
         sessionId_ = 0;
         mirror_.clearComposition();
+        editQueue_.clear();
         hasLastTestedKey_ = false;
 
         composition_.reset();
@@ -823,15 +824,16 @@ STDMETHODIMP CTextService::OnCompositionTerminated(TfEditCookie, ITfComposition*
             }
             return S_OK;
         }
-        if (pComposition != nullptr && composition_ && pComposition != composition_.get()) {
-            return S_OK;
-        }
-        if (pComposition != nullptr && !composition_ && !mirror_.hasComposition) {
+        if (pComposition != nullptr && (!composition_ || pComposition != composition_.get())) {
+            // 既に閉じた旧 Composition の遅延通知で新規未確定を誤破棄しない
             return S_OK;
         }
 
         if (composition_ && (pComposition == nullptr || composition_.get() == pComposition)) {
             composition_.reset();
+        }
+        if (focusedContext_) {
+            editQueue_.cancelPendingSnapshotsForContext(focusedContext_);
         }
         candidateWindow_.hide();
         mirror_.clearComposition();
@@ -957,6 +959,9 @@ RawKeyInput CTextService::buildRawKeyInput(WPARAM wParam, LPARAM lParam) const n
     } else if (rc <= 0 && !raw.shiftDown && !raw.ctrlDown && !raw.altDown && !raw.winDown &&
                raw.vk >= '0' && raw.vk <= '9') {
         raw.unicodeChar = static_cast<std::uint32_t>(raw.vk);
+    } else if (rc <= 0 && !raw.shiftDown && !raw.ctrlDown && !raw.altDown && !raw.winDown &&
+               (raw.vk == kVkOemMinus || raw.vk == kVkSubtract)) {
+        raw.unicodeChar = static_cast<std::uint32_t>('-');
     }
 
     // Issue #8: Shift 押下中の英字キー (A..Z) は常に大文字として確実に伝達する
@@ -1056,6 +1061,14 @@ void CTextService::commitOnFocusLoss(ITfContext* prevContext) {
     candidateWindow_.hide();
 
     if (!mirror_.hasComposition && !composition_) {
+        // Stage 6: 未確定文字列が無い場合でも、別テキストボックス・ウィンドウへのフォーカス移動時に
+        // サーバー側の確定済み左文脈バッファ (LeftContextBuffer) が他コンテキストへ漏洩しないようクリアする。
+        if (pipeClient_ && sessionId_ != 0 && pipeClient_->isConnected()) {
+            const auto res = pipeClient_->commitAction(sessionId_, ipc::CommitActionKind::Commit);
+            if (res.ok() && res.value.status == ipc::Status::UnknownSession) {
+                sessionId_ = 0;
+            }
+        }
         return;
     }
 
@@ -1223,6 +1236,10 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
         *pfEaten = res.value.snapshot.consumed ? TRUE : FALSE;
 
         if (res.value.snapshot.consumed) {
+            if (!res.value.snapshot.candidates.visible || res.value.snapshot.candidates.items.empty()) {
+                // Space 即確定 ("GitHub ") や Enter / Esc 時に非同期 EditSession 完了を待たず即時非表示化し残像を防ぐ
+                candidateWindow_.hide();
+            }
             scheduleApplySnapshot(pic, res.value.snapshot);
         }
         return S_OK;
@@ -1325,6 +1342,9 @@ void CTextService::onCandidateClicked(std::uint32_t globalIndex) {
             updateLangBar();
         }
         if (res.value.snapshot.consumed) {
+            if (!res.value.snapshot.candidates.visible || res.value.snapshot.candidates.items.empty()) {
+                candidateWindow_.hide();
+            }
             scheduleApplySnapshot(focusedContext_.get(), res.value.snapshot);
         }
     } catch (...) {
@@ -1339,46 +1359,93 @@ void CTextService::onCandidateClicked(std::uint32_t globalIndex) {
 void CTextService::scheduleApplySnapshot(ITfContext* pic, const ipc::SessionSnapshot& snap) {
     if (pic == nullptr || clientId_ == TF_CLIENTID_NULL) return;
 
-    ComPtr<CTextService> selfRef(this, true);
-    ComPtr<ITfContext>   ctxRef(pic, true);
-    ipc::SessionSnapshot snapCopy = snap;
-
-    auto* session = new (std::nothrow) CEditSession(
-        [selfRef, ctxRef, snapCopy = std::move(snapCopy)](TfEditCookie ec) -> HRESULT {
-            return selfRef->applySnapshotInEditSession(ctxRef.get(), ec, snapCopy);
-        });
-    if (session == nullptr) return;
-
-    HRESULT hrSession = S_OK;
-    (void)pic->RequestEditSession(
-        clientId_,
-        session,
-        TF_ES_ASYNCDONTCARE | TF_ES_READWRITE,
-        &hrSession);
-    session->Release();
+    ComPtr<ITfContext> ctxRef(pic, true);
+    if (editQueue_.enqueueSnapshot(ctxRef, snap)) {
+        dispatchEditSession(std::move(ctxRef));
+    }
 }
 
 void CTextService::scheduleFailSafeEndComposition(ITfContext* pic) noexcept {
     if (pic == nullptr || clientId_ == TF_CLIENTID_NULL) return;
 
     try {
-        ComPtr<CTextService> selfRef(this, true);
-        ComPtr<ITfContext>   ctxRef(pic, true);
-
-        auto* session = new (std::nothrow) CEditSession(
-            [selfRef, ctxRef](TfEditCookie ec) -> HRESULT {
-                return selfRef->failSafeEndCompositionInEditSession(ctxRef.get(), ec);
-            });
-        if (session == nullptr) return;
-
-        HRESULT hrSession = S_OK;
-        (void)pic->RequestEditSession(
-            clientId_,
-            session,
-            TF_ES_ASYNCDONTCARE | TF_ES_READWRITE,
-            &hrSession);
-        session->Release();
+        ComPtr<ITfContext> ctxRef(pic, true);
+        if (editQueue_.enqueueFailSafeEnd(ctxRef)) {
+            dispatchEditSession(std::move(ctxRef));
+        }
     } catch (...) {}
+}
+
+void CTextService::dispatchEditSession(ComPtr<ITfContext> ctx) noexcept {
+    while (ctx && active_ && clientId_ != TF_CLIENTID_NULL) {
+        try {
+            ComPtr<CTextService> selfRef(this, true);
+            ComPtr<ITfContext>   ctxRef = ctx;
+
+            auto* session = new (std::nothrow) CEditSession(
+                [selfRef, ctxRef](TfEditCookie ec) -> HRESULT {
+                    return selfRef->drainEditSessionQueueInEditSession(ctxRef.get(), ec);
+                });
+            if (session == nullptr) {
+                auto next = editQueue_.onRequestFailed(ctx);
+                if (!mirror_.candidateVisible) candidateWindow_.hide();
+                ctx       = next ? std::move(*next) : ComPtr<ITfContext>{};
+                continue;
+            }
+
+            HRESULT       hrSession = S_OK;
+            const HRESULT hr        = ctx->RequestEditSession(
+                clientId_,
+                session,
+                TF_ES_ASYNCDONTCARE | TF_ES_READWRITE,
+                &hrSession);
+            session->Release();
+
+            if (FAILED(hr) || FAILED(hrSession)) {
+                auto next = editQueue_.onRequestFailed(ctx);
+                if (!mirror_.candidateVisible) candidateWindow_.hide();
+                ctx       = next ? std::move(*next) : ComPtr<ITfContext>{};
+                continue;
+            }
+            return;
+        } catch (...) {
+            auto next = editQueue_.onRequestFailed(ctx);
+            if (!mirror_.candidateVisible) candidateWindow_.hide();
+            ctx       = next ? std::move(*next) : ComPtr<ITfContext>{};
+        }
+    }
+}
+
+HRESULT CTextService::drainEditSessionQueueInEditSession(ITfContext* pic, TfEditCookie ec) {
+    if (!active_ || pic == nullptr) {
+        editQueue_.clear();
+        return S_OK;
+    }
+
+    const ComPtr<ITfContext> ctxKey(pic, true);
+    for (;;) {
+        auto batch = editQueue_.drainForContext(ctxKey);
+        if (batch.empty()) {
+            break;
+        }
+        for (std::size_t i = 0; i < batch.size(); ++i) {
+            const auto& op = batch[i];
+            if (op.kind == EditSessionOpKind::ApplySnapshot) {
+                // 同一バッチ内の中間スナップショットでは候補窓を一瞬描画（チラつき）させず、
+                // テキスト／確定／Composition の FIFO 適用完了後の最終スナップショットのみで UI 更新する。
+                const bool isLastInBatch = (i + 1 == batch.size());
+                (void)applySnapshotInEditSession(pic, ec, op.snapshot, isLastInBatch);
+            } else {
+                (void)failSafeEndCompositionInEditSession(pic, ec);
+            }
+        }
+    }
+
+    auto nextCtx = editQueue_.finishEditSession();
+    if (nextCtx && *nextCtx) {
+        dispatchEditSession(std::move(*nextCtx));
+    }
+    return S_OK;
 }
 
 void CTextService::clearDisplayAttribute(ITfContext* pic, TfEditCookie ec, ITfRange* range) const noexcept {
@@ -1474,7 +1541,8 @@ bool CTextService::queryTargetScreenRect(ITfContext* pic,
 
 HRESULT CTextService::applySnapshotInEditSession(ITfContext* pic,
                                                  TfEditCookie ec,
-                                                 const ipc::SessionSnapshot& snap) {
+                                                 const ipc::SessionSnapshot& snap,
+                                                 bool updateCandidateUi) {
     if (!active_ || pic == nullptr) return S_OK;
 
     // ステップ A: 確定文字列がある場合は先に確定して既存 Composition を閉じる
@@ -1576,18 +1644,20 @@ HRESULT CTextService::applySnapshotInEditSession(ITfContext* pic,
     }
 
     // ステップ D: 候補ウィンドウの更新・非表示
-    if (snap.candidates.visible && !snap.candidates.items.empty()) {
-        RECT targetRect{};
-        if (queryTargetScreenRect(pic, ec, candidateAnchorRange.get(), targetRect)) {
-            candidateWindow_.show(snap.candidates, targetRect, nullptr, mirror_.singleKanjiExpanded);
+    if (updateCandidateUi) {
+        if (snap.candidates.visible && !snap.candidates.items.empty()) {
+            RECT targetRect{};
+            if (queryTargetScreenRect(pic, ec, candidateAnchorRange.get(), targetRect)) {
+                candidateWindow_.show(snap.candidates, targetRect, nullptr, mirror_.singleKanjiExpanded);
+            } else {
+                POINT pt{};
+                ::GetCursorPos(&pt);
+                targetRect = RECT{pt.x, pt.y, pt.x + 1, pt.y + 20};
+                candidateWindow_.show(snap.candidates, targetRect, nullptr, mirror_.singleKanjiExpanded);
+            }
         } else {
-            POINT pt{};
-            ::GetCursorPos(&pt);
-            targetRect = RECT{pt.x, pt.y, pt.x + 1, pt.y + 20};
-            candidateWindow_.show(snap.candidates, targetRect, nullptr, mirror_.singleKanjiExpanded);
+            candidateWindow_.hide();
         }
-    } else {
-        candidateWindow_.hide();
     }
 
     return S_OK;

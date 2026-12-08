@@ -420,16 +420,26 @@ MOKZ_TEST(SessionWithRealDictionaryIfAvailable) {
     EXPECT_TRUE(hasNoDuplicates(out.candidates.items));
     out = session.reset();
 
-    // 実辞書での単漢字・単語の辞書大放出 (150〜200件) テスト
+    // 実辞書での単漢字枠分離・展開テスト (Issue #15 準拠)
     for (char c : std::string("kou")) {
         out = session.handleKeyEvent(asciiKey(c));
     }
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
     EXPECT_TRUE(out.consumed);
     EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
-    EXPECT_TRUE(out.candidates.items.size() >= 150);
-    EXPECT_TRUE(out.candidates.items.size() <= 200);
+    EXPECT_FALSE(out.candidates.items.empty());
     EXPECT_TRUE(hasNoDuplicates(out.candidates.items));
+    if (out.candidates.items.back() == std::string(mokz::CandidateBuilder::kSingleKanjiTriggerLabel)) {
+        const int triggerIdx = static_cast<int>(out.candidates.items.size()) - 1;
+        for (int i = 0; i < triggerIdx; ++i) {
+            out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+        }
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Enter));
+        EXPECT_TRUE(out.consumed);
+        EXPECT_TRUE(out.committedText.empty());
+        EXPECT_TRUE(out.candidates.items.size() >= 100);
+        EXPECT_TRUE(hasNoDuplicates(out.candidates.items));
+    }
     (void)session.reset();
 
     std::filesystem::remove_all(tmpDir, ec);
@@ -1752,6 +1762,141 @@ MOKZ_TEST(Issue9ShiftUppercaseAutoEnglishJapaneseBoundary) {
     }
 
     std::filesystem::remove_all(synthDir, ec);
+}
+
+MOKZ_TEST(Stage1PureJapaneseHyphenAndRapidCommitRegression) {
+    const auto dataDir = mokz::platform::defaultSystemDataDir();
+    std::error_code ec;
+    if (!std::filesystem::exists(dataDir / "dict.bin", ec) ||
+        !std::filesystem::exists(dataDir / "kenlm.binary", ec) ||
+        !std::filesystem::exists(dataDir / "reranker.bin", ec)) {
+        return; // モデル未配置環境ではスキップ
+    }
+
+    const auto tmpDir = std::filesystem::temp_directory_path() / "mokz_test_stage1_regression";
+    std::filesystem::remove_all(tmpDir, ec);
+
+    mokz::EngineRuntime rt;
+    EXPECT_TRUE(rt.init(dataDir, tmpDir));
+    mokz::MokzSession session(rt);
+
+    auto typeAndConvert = [&](std::string_view keys, std::string& outPreedit, std::string& outConv1) {
+        session.reset();
+        mokz::SessionOutput out;
+        for (char c : keys) {
+            out = session.handleKeyEvent(asciiKey(c));
+            EXPECT_TRUE(out.consumed);
+            EXPECT_FALSE(out.tempAsciiMode);
+        }
+        outPreedit = joinPreedit(out);
+        out        = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+        EXPECT_TRUE(out.consumed);
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        outConv1 = joinPreedit(out);
+        out      = session.handleKeyEvent(specialKey(mokz::KeyCode::Enter));
+        EXPECT_TRUE(out.consumed);
+        EXPECT_FALSE(out.hasComposition);
+    };
+
+    // 1. ハイフン '-' -> 長音 'ー' 変換回帰
+    {
+        std::string pre, conv1;
+        typeAndConvert("de-ta", pre, conv1);
+        EXPECT_EQ(pre, std::string("でーた"));
+        EXPECT_EQ(conv1, std::string("データ"));
+
+        typeAndConvert("gakushuude-taga", pre, conv1);
+        EXPECT_EQ(pre, std::string("がくしゅうでーたが"));
+        EXPECT_EQ(conv1, std::string("学習データが"));
+    }
+
+    // 2. 一時英字モード (tempAsciiMode == true) では '-' を ASCII のまま維持する
+    {
+        session.reset();
+        auto out = session.handleKeyEvent(asciiKey('G', mokz::KeyMod_Shift));
+        EXPECT_TRUE(out.consumed);
+        EXPECT_TRUE(out.tempAsciiMode);
+        for (char c : std::string("it-v1")) {
+            out = session.handleKeyEvent(asciiKey(c));
+            EXPECT_TRUE(out.consumed);
+            EXPECT_TRUE(out.tempAsciiMode);
+        }
+        EXPECT_EQ(joinPreedit(out), std::string("Git-v1"));
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Enter));
+        EXPECT_EQ(out.committedText, std::string("Git-v1"));
+        EXPECT_FALSE(out.tempAsciiMode);
+    }
+
+    // 3. v1 ベースライン 4 ケース変換品質回帰
+    {
+        std::string pre, conv1;
+        typeAndConvert("gakushuu", pre, conv1);
+        EXPECT_EQ(pre, std::string("がくしゅう"));
+        EXPECT_EQ(conv1, std::string("学習"));
+
+        typeAndConvert("natteinai", pre, conv1);
+        EXPECT_EQ(pre, std::string("なっていない"));
+        EXPECT_EQ(conv1, std::string("なっていない"));
+
+        typeAndConvert("nihongo", pre, conv1);
+        EXPECT_EQ(pre, std::string("にほんご"));
+        EXPECT_EQ(conv1, std::string("日本語"));
+
+        typeAndConvert("ikkatuhenkandekonomamadouiuzyoukyouka", pre, conv1);
+        EXPECT_EQ(pre, std::string("いっかつへんかんでこのままどういうじょうきょうか"));
+        EXPECT_TRUE(conv1.find("一括変換") != std::string::npos);
+        EXPECT_TRUE(conv1.find("状況") != std::string::npos);
+    }
+
+    // 4. 連続確定遷移テスト (Enter 確定直後 / 変換中次文字自動確定直後の kyodou -> きょどう -> 挙動)
+    {
+        // (a) Enter 確定直後
+        session.reset();
+        mokz::SessionOutput out;
+        for (char c : std::string("osorakuda")) {
+            out = session.handleKeyEvent(asciiKey(c));
+            EXPECT_TRUE(out.consumed);
+        }
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Enter));
+        EXPECT_TRUE(out.consumed);
+        EXPECT_EQ(out.committedText, std::string("おそらくだ"));
+        EXPECT_FALSE(out.hasComposition);
+
+        for (char c : std::string("kyodou")) {
+            out = session.handleKeyEvent(asciiKey(c));
+            EXPECT_TRUE(out.consumed);
+        }
+        EXPECT_EQ(joinPreedit(out), std::string("きょどう"));
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_EQ(joinPreedit(out), std::string("挙動"));
+
+        // (b) 変換中 (CONVERT_STAGE2) のまま次文字 'k' で自動確定し続けて yodou を打鍵
+        session.reset();
+        for (char c : std::string("osorakuda")) {
+            out = session.handleKeyEvent(asciiKey(c));
+            EXPECT_TRUE(out.consumed);
+        }
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+
+        out = session.handleKeyEvent(asciiKey('k'));
+        EXPECT_TRUE(out.consumed);
+        EXPECT_FALSE(out.committedText.empty());
+        EXPECT_TRUE(out.hasComposition);
+        EXPECT_EQ(joinPreedit(out), std::string("k"));
+
+        for (char c : std::string("yodou")) {
+            out = session.handleKeyEvent(asciiKey(c));
+            EXPECT_TRUE(out.consumed);
+        }
+        EXPECT_EQ(joinPreedit(out), std::string("きょどう"));
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_EQ(joinPreedit(out), std::string("挙動"));
+    }
+
+    std::filesystem::remove_all(tmpDir, ec);
 }
 
 MOKZ_TEST_MAIN()

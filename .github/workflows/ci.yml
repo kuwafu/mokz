@@ -2,9 +2,9 @@ name: Multi-Distro CI
 
 on:
   push:
-    branches: [main, feat/windows-tsf-port]
+    branches: [main, feat/windows-tsf-port, rebuild/v2-stage1-clean]
   pull_request:
-    branches: [main]
+    branches: [main, feat/windows-tsf-port, rebuild/v2-stage1-clean]
   workflow_dispatch:
 
 defaults:
@@ -39,7 +39,7 @@ jobs:
             addon_dir: /usr/lib/fcitx5
 
     env:
-      PKG_VERSION: "1.1.2"
+      PKG_VERSION: "2.0.0-exp.1"
       MODEL_ARCHIVE_URL: "https://github.com/kuwafu/mokz/releases/download/v1.0.1/fcitx5-mokz-v1.0.1-x86_64.tar.gz"
       MODEL_ARCHIVE_SHA256: "b29fc0959126e2d9a16c435a9a8e5798058eaaf6086925ad3948cbd04d43dc3c"
 
@@ -57,6 +57,8 @@ jobs:
                 pkg-config \
                 libfcitx5core-dev \
                 fcitx5 \
+                libibus-1.0-dev \
+                libglib2.0-dev \
                 curl \
                 ca-certificates \
                 tar \
@@ -72,6 +74,8 @@ jobs:
                 pkgconf-pkg-config \
                 fcitx5 \
                 fcitx5-devel \
+                ibus-devel \
+                glib2-devel \
                 tar \
                 gzip \
                 git \
@@ -86,6 +90,7 @@ jobs:
                 cmake \
                 pkgconf \
                 fcitx5 \
+                ibus \
                 curl \
                 ca-certificates \
                 tar \
@@ -101,26 +106,40 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Source build verification
+      - name: Source build verification (Fcitx5 + IBus + CTest)
         run: |
           set -euo pipefail
-          cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DMOKZ_BUILD_IBUS=ON
           cmake --build build -j"$(nproc)"
           test -f build/libmokz.so
+          test -x build/ibus-engine-mokz
+          test -f build/frontends/ibus/mokz.xml
 
           echo "=== ldd (built libmokz.so) ==="
           ldd build/libmokz.so
-
-          if ldd build/libmokz.so | grep -q "not found"; then
+          if ldd build/libmokz.so | grep -F "not found" >/dev/null; then
             echo "Error: unresolved shared library dependencies in built libmokz.so" >&2
             exit 1
           fi
-          if ldd build/libmokz.so | grep -q "libmarisa"; then
+          if ldd build/libmokz.so | grep -F "libmarisa" >/dev/null; then
             echo "Error: libmarisa should be statically linked" >&2
             exit 1
           fi
 
-          echo "=== ctest (mokz_core & hp-ime) ==="
+          echo "=== ldd & --xml (built ibus-engine-mokz) ==="
+          ldd build/ibus-engine-mokz
+          if ldd build/ibus-engine-mokz | grep -F "not found" >/dev/null; then
+            echo "Error: unresolved shared library dependencies in ibus-engine-mokz" >&2
+            exit 1
+          fi
+          if ldd build/ibus-engine-mokz | grep -F "libmarisa" >/dev/null; then
+            echo "Error: libmarisa should be statically linked in ibus-engine-mokz" >&2
+            exit 1
+          fi
+          ./build/ibus-engine-mokz --xml | grep -F "<layout>default</layout>" >/dev/null
+          ./build/ibus-engine-mokz --xml | grep -F "<language>ja</language>" >/dev/null
+
+          echo "=== ctest (all suites) ==="
           ctest --test-dir build --output-on-failure
 
       - name: Local archive install.sh & ldd dependency check
@@ -136,12 +155,15 @@ jobs:
           DATA_SRC="$(find "$WORK_DIR" -maxdepth 3 -type d -name data | head -n1)"
 
           STAGE_DIR="${WORK_DIR}/fcitx5-mokz-v${PKG_VERSION}-x86_64"
-          mkdir -p "${STAGE_DIR}/conf" "${STAGE_DIR}/data"
+          mkdir -p "${STAGE_DIR}/conf" "${STAGE_DIR}/data" "${STAGE_DIR}/ibus"
           cp build/libmokz.so "${STAGE_DIR}/"
+          cp build/ibus-engine-mokz "${STAGE_DIR}/ibus/"
+          cp build/frontends/ibus/mokz.xml "${STAGE_DIR}/ibus/"
           cp -r packaging/conf/* "${STAGE_DIR}/conf/"
           cp packaging/install.sh "${STAGE_DIR}/"
           chmod +x "${STAGE_DIR}/install.sh"
           cp -f "${DATA_SRC}/"* "${STAGE_DIR}/data/"
+          cp -f dict_tools/en_dict.bin dict_tools/bio_tagger.bin dict_tools/reranker_v2.bin "${STAGE_DIR}/data/"
 
           (
             cd "$STAGE_DIR"
@@ -152,19 +174,22 @@ jobs:
           test -f "$INSTALLED_SO"
           test -f /usr/share/fcitx5/addon/mokz.conf
           test -f /usr/share/fcitx5/inputmethod/mokz.conf
-          for f in dict.bin kenlm.binary reranker.bin connection.bin; do
+          test -x /usr/libexec/ibus-engine-mokz
+          test -f /usr/share/ibus/component/mokz.xml
+          for f in dict.bin kenlm.binary reranker.bin en_dict.bin bio_tagger.bin reranker_v2.bin; do
             test -f "/usr/share/fcitx5/mokz/${f}"
           done
 
-          echo "=== ldd (installed libmokz.so) ==="
+          echo "=== ldd (installed libmokz.so & ibus-engine-mokz) ==="
           ldd "$INSTALLED_SO"
+          ldd /usr/libexec/ibus-engine-mokz
 
-          if ldd "$INSTALLED_SO" | grep -q "not found"; then
+          if ldd "$INSTALLED_SO" | grep -F "not found" >/dev/null; then
             echo "Error: unresolved shared library dependencies in installed libmokz.so" >&2
             exit 1
           fi
-          if ldd "$INSTALLED_SO" | grep -q "libmarisa"; then
-            echo "Error: libmarisa should be statically linked in installed libmokz.so" >&2
+          if ldd /usr/libexec/ibus-engine-mokz | grep -F "not found" >/dev/null; then
+            echo "Error: unresolved shared library dependencies in installed ibus-engine-mokz" >&2
             exit 1
           fi
 
@@ -175,12 +200,23 @@ jobs:
           WORK_DIR="$(mktemp -d)"
           trap 'rm -rf "$WORK_DIR"' EXIT
 
-          ./packaging/deb/build-deb.sh --from-build --build-dir ./build --data-dir /usr/share/fcitx5/mokz --output "${WORK_DIR}/fcitx5-mokz_${PKG_VERSION}_amd64.deb"
+          ./packaging/deb/build-deb.sh \
+            --version "${PKG_VERSION}" \
+            --from-build \
+            --build-dir ./build \
+            --data-dir /usr/share/fcitx5/mokz \
+            --output "${WORK_DIR}/fcitx5-mokz_${PKG_VERSION}_amd64.deb"
           dpkg-deb --info "${WORK_DIR}/fcitx5-mokz_${PKG_VERSION}_amd64.deb"
-          dpkg-deb --contents "${WORK_DIR}/fcitx5-mokz_${PKG_VERSION}_amd64.deb" | grep -F "./usr/lib/x86_64-linux-gnu/fcitx5/libmokz.so" >/dev/null
+          DEB_LIST="$(dpkg-deb --contents "${WORK_DIR}/fcitx5-mokz_${PKG_VERSION}_amd64.deb")"
+          echo "$DEB_LIST" | grep -F "./usr/lib/x86_64-linux-gnu/fcitx5/libmokz.so" >/dev/null
+          echo "$DEB_LIST" | grep -F "./usr/libexec/ibus-engine-mokz" >/dev/null
+          echo "$DEB_LIST" | grep -F "./usr/share/ibus/component/mokz.xml" >/dev/null
+          echo "$DEB_LIST" | grep -F "./usr/share/fcitx5/mokz/en_dict.bin" >/dev/null
+          echo "$DEB_LIST" | grep -F "./usr/share/fcitx5/mokz/bio_tagger.bin" >/dev/null
+          echo "$DEB_LIST" | grep -F "./usr/share/fcitx5/mokz/reranker_v2.bin" >/dev/null
 
   verify-windows-msvc:
-    name: Verify Phase 1 & 2 (x64 Core/Server/IPC/CLI/TSF + x86 IPC/CLI/TSF) on Windows MSVC
+    name: Verify Windows MSVC (x64 Core/Server/IPC/CLI/TSF + x86 IPC/CLI/TSF)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -189,7 +225,7 @@ jobs:
       - name: Configure and build (MSVC x64 Release)
         shell: pwsh
         run: |
-          cmake -B build-win64 -A x64 -DMOKZ_BUILD_CORE=ON -DMOKZ_BUILD_FCITX5=OFF -DMOKZ_BUILD_IPC=ON -DMOKZ_BUILD_WIN_SERVER=ON -DMOKZ_BUILD_WIN_CLI=ON -DMOKZ_BUILD_WIN_TSF=ON -DMOKZ_BUILD_TESTS=ON
+          cmake -B build-win64 -A x64 -DMOKZ_BUILD_CORE=ON -DMOKZ_BUILD_FCITX5=OFF -DMOKZ_BUILD_IBUS=OFF -DMOKZ_BUILD_IPC=ON -DMOKZ_BUILD_WIN_SERVER=ON -DMOKZ_BUILD_WIN_CLI=ON -DMOKZ_BUILD_WIN_TSF=ON -DMOKZ_BUILD_TESTS=ON
           cmake --build build-win64 --config Release --parallel
           if (!(Test-Path build-win64\frontends\windows\server\Release\mokz_server.exe)) { throw "mokz_server.exe missing" }
           if (!(Test-Path build-win64\frontends\windows\cli\Release\mokz_ipc_cli.exe)) { throw "x64 mokz_ipc_cli.exe missing" }
@@ -203,7 +239,7 @@ jobs:
       - name: Configure and build (MSVC x86 Release - IPC + CLI + TSF x86)
         shell: pwsh
         run: |
-          cmake -B build-win32 -A Win32 -DMOKZ_BUILD_CORE=OFF -DMOKZ_BUILD_FCITX5=OFF -DMOKZ_BUILD_IPC=ON -DMOKZ_BUILD_WIN_SERVER=OFF -DMOKZ_BUILD_WIN_CLI=ON -DMOKZ_BUILD_WIN_TSF=ON -DMOKZ_BUILD_TESTS=ON
+          cmake -B build-win32 -A Win32 -DMOKZ_BUILD_CORE=OFF -DMOKZ_BUILD_FCITX5=OFF -DMOKZ_BUILD_IBUS=OFF -DMOKZ_BUILD_IPC=ON -DMOKZ_BUILD_WIN_SERVER=OFF -DMOKZ_BUILD_WIN_CLI=ON -DMOKZ_BUILD_WIN_TSF=ON -DMOKZ_BUILD_TESTS=ON
           cmake --build build-win32 --config Release --parallel
           if (!(Test-Path build-win32\frontends\windows\cli\Release\mokz_ipc_cli.exe)) { throw "x86 mokz_ipc_cli.exe missing" }
           if (!(Test-Path build-win32\frontends\windows\tsf\Release\mokz_tsf_x86.dll)) { throw "mokz_tsf_x86.dll missing" }

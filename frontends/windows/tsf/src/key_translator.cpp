@@ -183,6 +183,18 @@ bool translateRawKeyToIpc(const LocalMirrorState& mirror,
         return true;
     }
 
+    // 非 Shift のハイフンキー (VK_OEM_MINUS / VK_SUBTRACT) は ToUnicodeEx の失敗や
+    // キーボードレイアウト差異に関わらず確実に ASCII '-' として IPC へ伝達する。
+    // （日本語入力モードでは RomajiConverter が 'ー' へ変換し、一時英字モードでは '-' を維持する）
+    if (!raw.shiftDown && (raw.vk == kVkOemMinus || raw.vk == kVkSubtract)) {
+        outKey = ipc::KeyEvent{
+            ipc::KeyCode::PrintableAscii,
+            mods,
+            static_cast<std::uint8_t>('-'),
+        };
+        return true;
+    }
+
     // 印字可能 ASCII (0x21..0x7E; 0x20 は kVkSpace で処理済み)
     if (raw.unicodeChar >= 0x21u && raw.unicodeChar <= 0x7Eu) {
         std::uint8_t ch = static_cast<std::uint8_t>(raw.unicodeChar);
@@ -194,6 +206,17 @@ bool translateRawKeyToIpc(const LocalMirrorState& mirror,
             ipc::KeyCode::PrintableAscii,
             mods,
             ch,
+        };
+        return true;
+    }
+
+    // 長音符・全角ハイフン系 (U+30FC / U+FF0D / U+2010 / U+2212) が直接届いた場合も '-' へ正規化する
+    if (raw.unicodeChar == 0x30FCu || raw.unicodeChar == 0xFF0Du ||
+        raw.unicodeChar == 0x2010u || raw.unicodeChar == 0x2212u) {
+        outKey = ipc::KeyEvent{
+            ipc::KeyCode::PrintableAscii,
+            mods,
+            static_cast<std::uint8_t>('-'),
         };
         return true;
     }
