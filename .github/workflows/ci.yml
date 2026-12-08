@@ -154,7 +154,7 @@ jobs:
           tar -xzf "$MODEL_TAR" -C "$WORK_DIR"
           DATA_SRC="$(find "$WORK_DIR" -maxdepth 3 -type d -name data | head -n1)"
 
-          STAGE_DIR="${WORK_DIR}/fcitx5-mokz-v${PKG_VERSION}-x86_64"
+          STAGE_DIR="${WORK_DIR}/mokz-v${PKG_VERSION}-x86_64"
           mkdir -p "${STAGE_DIR}/conf" "${STAGE_DIR}/data" "${STAGE_DIR}/ibus"
           cp build/libmokz.so "${STAGE_DIR}/"
           cp build/ibus-engine-mokz "${STAGE_DIR}/ibus/"
@@ -205,9 +205,9 @@ jobs:
             --from-build \
             --build-dir ./build \
             --data-dir /usr/share/fcitx5/mokz \
-            --output "${WORK_DIR}/fcitx5-mokz_${PKG_VERSION}_amd64.deb"
-          dpkg-deb --info "${WORK_DIR}/fcitx5-mokz_${PKG_VERSION}_amd64.deb"
-          DEB_LIST="$(dpkg-deb --contents "${WORK_DIR}/fcitx5-mokz_${PKG_VERSION}_amd64.deb")"
+            --output "${WORK_DIR}/mokz_${PKG_VERSION}_amd64.deb"
+          dpkg-deb --info "${WORK_DIR}/mokz_${PKG_VERSION}_amd64.deb"
+          DEB_LIST="$(dpkg-deb --contents "${WORK_DIR}/mokz_${PKG_VERSION}_amd64.deb")"
           echo "$DEB_LIST" | grep -F "./usr/lib/x86_64-linux-gnu/fcitx5/libmokz.so" >/dev/null
           echo "$DEB_LIST" | grep -F "./usr/libexec/ibus-engine-mokz" >/dev/null
           echo "$DEB_LIST" | grep -F "./usr/share/ibus/component/mokz.xml" >/dev/null

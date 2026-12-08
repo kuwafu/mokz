@@ -64,7 +64,7 @@ Write-Host "  x64 Build : $x64Dir"
 Write-Host "  x86 Build : $x86Dir"
 Write-Host "  Data Dir  : $resolvedDataDir"
 
-$zipName  = "fcitx5-mokz-v$Version-windows-x64.zip"
+$zipName  = "mokz-v$Version-windows-x64.zip"
 $zipPath  = Join-Path $outDir $zipName
 $stageDir = Join-Path ([System.IO.Path]::GetTempPath()) ("mokz-win-pkg-" + [System.Guid]::NewGuid().ToString("N"))
 

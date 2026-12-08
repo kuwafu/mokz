@@ -3,8 +3,8 @@ set -euo pipefail
 
 VERSION="${VERSION:-2.0.0-exp.1}"
 DATA_DIR="${DATA_DIR:-/usr/share/fcitx5/mokz}"
-BIN_NAME="fcitx5-mokz-v${VERSION}-x86_64"
-SRC_NAME="fcitx5-mokz-v${VERSION}-source"
+BIN_NAME="mokz-v${VERSION}-x86_64"
+SRC_NAME="mokz-v${VERSION}-source"
 BIN_DIR="dist/${BIN_NAME}"
 SRC_DIR="dist/${SRC_NAME}"
 

@@ -92,35 +92,39 @@ jobs:
 
           VERSION="${VERSION}" DATA_DIR="/tmp/mokz-data" ./package.sh
 
-          BIN_TAR="dist/fcitx5-mokz-v${VERSION}-x86_64.tar.gz"
-          SRC_TAR="dist/fcitx5-mokz-v${VERSION}-source.tar.gz"
-          DEB_PKG="dist/fcitx5-mokz_${VERSION}_amd64.deb"
+          BIN_TAR="dist/mokz-v${VERSION}-x86_64.tar.gz"
+          SRC_TAR="dist/mokz-v${VERSION}-source.tar.gz"
+          DEB_PKG="dist/mokz_${VERSION}_amd64.deb"
 
           test -f "$BIN_TAR"
           test -f "$SRC_TAR"
 
           # バイナリアーカイブ内容検証（Fcitx5 + IBus + 全 6 アセット）
           BIN_LIST="$(tar -tzf "$BIN_TAR")"
-          echo "$BIN_LIST" | grep -F "fcitx5-mokz-v${VERSION}-x86_64/libmokz.so" >/dev/null
-          echo "$BIN_LIST" | grep -F "fcitx5-mokz-v${VERSION}-x86_64/ibus/ibus-engine-mokz" >/dev/null
-          echo "$BIN_LIST" | grep -F "fcitx5-mokz-v${VERSION}-x86_64/ibus/mokz.xml" >/dev/null
+          echo "$BIN_LIST" | grep -F "mokz-v${VERSION}-x86_64/libmokz.so" >/dev/null
+          echo "$BIN_LIST" | grep -F "mokz-v${VERSION}-x86_64/ibus/ibus-engine-mokz" >/dev/null
+          echo "$BIN_LIST" | grep -F "mokz-v${VERSION}-x86_64/ibus/mokz.xml" >/dev/null
           for f in dict.bin kenlm.binary reranker.bin en_dict.bin bio_tagger.bin reranker_v2.bin; do
-            echo "$BIN_LIST" | grep -F "fcitx5-mokz-v${VERSION}-x86_64/data/${f}" >/dev/null
+            echo "$BIN_LIST" | grep -F "mokz-v${VERSION}-x86_64/data/${f}" >/dev/null
           done
 
           # ソースアーカイブ内容検証
           SRC_LIST="$(tar -tzf "$SRC_TAR")"
-          echo "$SRC_LIST" | grep -F "fcitx5-mokz-v${VERSION}-source/CMakeLists.txt" >/dev/null
-          echo "$SRC_LIST" | grep -F "fcitx5-mokz-v${VERSION}-source/frontends/fcitx5/CMakeLists.txt" >/dev/null
-          echo "$SRC_LIST" | grep -F "fcitx5-mokz-v${VERSION}-source/frontends/ibus/CMakeLists.txt" >/dev/null
-          echo "$SRC_LIST" | grep -F "fcitx5-mokz-v${VERSION}-source/frontends/windows/ipc/CMakeLists.txt" >/dev/null
+          echo "$SRC_LIST" | grep -F "mokz-v${VERSION}-source/CMakeLists.txt" >/dev/null
+          echo "$SRC_LIST" | grep -F "mokz-v${VERSION}-source/frontends/fcitx5/CMakeLists.txt" >/dev/null
+          echo "$SRC_LIST" | grep -F "mokz-v${VERSION}-source/frontends/ibus/CMakeLists.txt" >/dev/null
+          echo "$SRC_LIST" | grep -F "mokz-v${VERSION}-source/frontends/windows/ipc/CMakeLists.txt" >/dev/null
           for f in dict.bin kenlm.binary reranker.bin en_dict.bin bio_tagger.bin reranker_v2.bin; do
-            echo "$SRC_LIST" | grep -F "fcitx5-mokz-v${VERSION}-source/data/${f}" >/dev/null
+            echo "$SRC_LIST" | grep -F "mokz-v${VERSION}-source/data/${f}" >/dev/null
           done
 
           # .deb パッケージ生成 & 検証
           ./packaging/deb/build-deb.sh --version "${VERSION}" --archive "$BIN_TAR" --output "$DEB_PKG"
-          dpkg-deb --info "$DEB_PKG"
+          DEB_INFO="$(dpkg-deb --info "$DEB_PKG")"
+          echo "$DEB_INFO"
+          echo "$DEB_INFO" | grep -F "Package: mokz" >/dev/null
+          echo "$DEB_INFO" | grep -F "Replaces: fcitx5-mokz" >/dev/null
+          echo "$DEB_INFO" | grep -F "Breaks: fcitx5-mokz" >/dev/null
           DEB_LIST="$(dpkg-deb --contents "$DEB_PKG")"
           echo "$DEB_LIST" | grep -F "./usr/lib/x86_64-linux-gnu/fcitx5/libmokz.so" >/dev/null
           echo "$DEB_LIST" | grep -F "./usr/libexec/ibus-engine-mokz" >/dev/null
@@ -136,9 +140,9 @@ jobs:
         with:
           name: linux-release-assets
           path: |
-            dist/fcitx5-mokz-v*-source.tar.gz
-            dist/fcitx5-mokz-v*-x86_64.tar.gz
-            dist/fcitx5-mokz_*_amd64.deb
+            dist/mokz-v*-source.tar.gz
+            dist/mokz-v*-x86_64.tar.gz
+            dist/mokz_*_amd64.deb
           if-no-files-found: error
 
   build-windows:
@@ -222,7 +226,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: windows-release-assets
-          path: dist/fcitx5-mokz-v*-windows-x64.zip
+          path: dist/mokz-v*-windows-x64.zip
           if-no-files-found: error
 
   publish-release:
@@ -269,17 +273,17 @@ jobs:
           set -euo pipefail
           VERSION="${{ steps.meta.outputs.version }}"
           ls -lh release-assets/
-          test -f "release-assets/fcitx5-mokz-v${VERSION}-windows-x64.zip"
-          test -f "release-assets/fcitx5-mokz-v${VERSION}-source.tar.gz"
-          test -f "release-assets/fcitx5-mokz-v${VERSION}-x86_64.tar.gz"
-          test -f "release-assets/fcitx5-mokz_${VERSION}_amd64.deb"
+          test -f "release-assets/mokz-v${VERSION}-windows-x64.zip"
+          test -f "release-assets/mokz-v${VERSION}-source.tar.gz"
+          test -f "release-assets/mokz-v${VERSION}-x86_64.tar.gz"
+          test -f "release-assets/mokz_${VERSION}_amd64.deb"
           (
             cd release-assets
             sha256sum \
-              "fcitx5-mokz-v${VERSION}-windows-x64.zip" \
-              "fcitx5-mokz-v${VERSION}-x86_64.tar.gz" \
-              "fcitx5-mokz_${VERSION}_amd64.deb" \
-              "fcitx5-mokz-v${VERSION}-source.tar.gz" \
+              "mokz-v${VERSION}-windows-x64.zip" \
+              "mokz-v${VERSION}-x86_64.tar.gz" \
+              "mokz_${VERSION}_amd64.deb" \
+              "mokz-v${VERSION}-source.tar.gz" \
               > SHA256SUMS.txt
           )
           cat release-assets/SHA256SUMS.txt
@@ -299,10 +303,10 @@ jobs:
 
           | 対象環境 | ダウンロードファイル | 内容 |
           | --- | --- | --- |
-          | **Windows 10 / 11 (x64)** | `fcitx5-mokz-v__VERSION__-windows-x64.zip` | x64/x86 TSF DLL + `mokz_server.exe` + 全辞書・v2 モデル同梱（展開後 `install.bat`） |
-          | **Linux 汎用 (Fedora / Ubuntu / Arch / x86_64)** | `fcitx5-mokz-v__VERSION__-x86_64.tar.gz` | Fcitx5 (`libmokz.so`) + IBus (`ibus-engine-mokz`, `mokz.xml`) + 全辞書・v2 モデル同梱（`sudo ./install.sh`） |
-          | **Ubuntu / Debian 系 (amd64)** | `fcitx5-mokz___VERSION___amd64.deb` | Fcitx5 + IBus + 全辞書・v2 モデル同梱（`sudo apt install ./fcitx5-mokz___VERSION___amd64.deb`） |
-          | **Linux ソースコード版** | `fcitx5-mokz-v__VERSION__-source.tar.gz` | ソース一式 + `marisa-trie` + 全辞書・v2 モデル同梱（`sudo ./build_and_install.sh`） |
+          | **Windows 10 / 11 (x64)** | `mokz-v__VERSION__-windows-x64.zip` | x64/x86 TSF DLL + `mokz_server.exe` + 全辞書・v2 モデル同梱（展開後 `install.bat`） |
+          | **Linux 汎用 (Fedora / Ubuntu / Arch / x86_64)** | `mokz-v__VERSION__-x86_64.tar.gz` | Fcitx5 (`libmokz.so`) + IBus (`ibus-engine-mokz`, `mokz.xml`) + 全辞書・v2 モデル同梱（`sudo ./install.sh`） |
+          | **Ubuntu / Debian 系 (amd64)** | `mokz___VERSION___amd64.deb` | Fcitx5 + IBus + 全辞書・v2 モデル同梱（`sudo apt install ./mokz___VERSION___amd64.deb`） |
+          | **Linux ソースコード版** | `mokz-v__VERSION__-source.tar.gz` | ソース一式 + `marisa-trie` + 全辞書・v2 モデル同梱（`sudo ./build_and_install.sh`） |
           | **チェックサム** | `SHA256SUMS.txt` | 全配布パッケージの SHA-256 チェックサム |
 
           ---
@@ -349,13 +353,13 @@ jobs:
           ### インストール・動作確認手順
 
           #### Windows 10 / 11 (x64)
-          1. `fcitx5-mokz-v__VERSION__-windows-x64.zip` を展開し、`install.bat` を実行。
+          1. `mokz-v__VERSION__-windows-x64.zip` を展開し、`install.bat` を実行。
           2. `Win + Space` で **Mokz Japanese IME** を選択し、`de-ta` → `データ` / `githubni` → `GitHubに` / `github` + `Space` → `GitHub ` を確認。
 
           #### Linux（Fcitx5 / IBus 共通アーカイブ）
           ```bash
-          tar -xzf fcitx5-mokz-v__VERSION__-x86_64.tar.gz
-          cd fcitx5-mokz-v__VERSION__-x86_64
+          tar -xzf mokz-v__VERSION__-x86_64.tar.gz
+          cd mokz-v__VERSION__-x86_64
           sudo ./install.sh
           ```
           - **Fcitx5**: X11 は `fcitx5 -r -d`（Wayland は再ログイン）後、Fcitx5 設定から **Mokz** を追加。
@@ -363,16 +367,16 @@ jobs:
 
           #### Ubuntu / Debian 系（`.deb`）
           ```bash
-          sudo apt install ./fcitx5-mokz___VERSION___amd64.deb
+          sudo apt install ./mokz___VERSION___amd64.deb
           ```
           EOF
           sed -i "s/__VERSION__/${VERSION}/g; s/__TAG__/${TAG}/g" release-notes.md
 
           ASSETS=(
-            "release-assets/fcitx5-mokz-v${VERSION}-windows-x64.zip"
-            "release-assets/fcitx5-mokz-v${VERSION}-source.tar.gz"
-            "release-assets/fcitx5-mokz-v${VERSION}-x86_64.tar.gz"
-            "release-assets/fcitx5-mokz_${VERSION}_amd64.deb"
+            "release-assets/mokz-v${VERSION}-windows-x64.zip"
+            "release-assets/mokz-v${VERSION}-source.tar.gz"
+            "release-assets/mokz-v${VERSION}-x86_64.tar.gz"
+            "release-assets/mokz_${VERSION}_amd64.deb"
             "release-assets/SHA256SUMS.txt"
           )
 

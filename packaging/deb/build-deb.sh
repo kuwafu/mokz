@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-PKG_NAME="fcitx5-mokz"
+PKG_NAME="mokz"
 VERSION="${VERSION:-1.1.2}"
 ARCH="amd64"
 RELEASE_SHA256=""
@@ -23,7 +23,7 @@ Build a Debian/Ubuntu .deb package for ${PKG_NAME} (${VERSION}, ${ARCH}).
 Installs libmokz.so into /usr/lib/x86_64-linux-gnu/fcitx5/ and assets into /usr/share/fcitx5/.
 
 Options:
-  -a, --archive <path>     Use an existing release tarball (fcitx5-mokz-v${VERSION}-x86_64.tar.gz)
+  -a, --archive <path>     Use an existing release tarball (mokz-v${VERSION}-x86_64.tar.gz)
       --from-build         Build package from local build artifacts instead of release archive
       --build-dir <dir>    Build directory containing libmokz.so (default: ${BUILD_DIR})
       --data-dir <dir>     Directory containing dict.bin/kenlm.binary/reranker.bin/connection.bin
@@ -145,8 +145,8 @@ if [ "$FROM_BUILD" = true ]; then
 else
   if [ -z "$ARCHIVE_PATH" ]; then
     for candidate in \
-      "./fcitx5-mokz-v${VERSION}-x86_64.tar.gz" \
-      "${REPO_ROOT}/dist/fcitx5-mokz-v${VERSION}-x86_64.tar.gz"; do
+      "./mokz-v${VERSION}-x86_64.tar.gz" \
+      "${REPO_ROOT}/dist/mokz-v${VERSION}-x86_64.tar.gz"; do
       if [ -f "$candidate" ]; then
         ARCHIVE_PATH="$candidate"
         break
@@ -159,8 +159,8 @@ else
       echo "エラー: curl が見つかりません。--archive でローカルのアーカイブを指定するか curl をインストールしてください。" >&2
       exit 1
     fi
-    ARCHIVE_PATH="${WORK_DIR}/fcitx5-mokz-v${VERSION}-x86_64.tar.gz"
-    RELEASE_URL="https://github.com/kuwafu/mokz/releases/download/v${VERSION}/fcitx5-mokz-v${VERSION}-x86_64.tar.gz"
+    ARCHIVE_PATH="${WORK_DIR}/mokz-v${VERSION}-x86_64.tar.gz"
+    RELEASE_URL="https://github.com/kuwafu/mokz/releases/download/v${VERSION}/mokz-v${VERSION}-x86_64.tar.gz"
     echo "リリースアーカイブを取得しています: ${RELEASE_URL}"
     curl -fsSL -o "$ARCHIVE_PATH" "$RELEASE_URL"
     if [ -n "$RELEASE_SHA256" ] && command -v sha256sum >/dev/null 2>&1; then
@@ -177,7 +177,7 @@ else
   mkdir -p "$EXTRACT_DIR"
   tar -xzf "$ARCHIVE_PATH" -C "$EXTRACT_DIR"
 
-  SRC_DIR="${EXTRACT_DIR}/fcitx5-mokz-v${VERSION}-x86_64"
+  SRC_DIR="${EXTRACT_DIR}/mokz-v${VERSION}-x86_64"
   if [ ! -d "$SRC_DIR" ]; then
     SRC_DIR="$(find "$EXTRACT_DIR" -mindepth 1 -maxdepth 1 -type d | head -n1)"
   fi
@@ -220,6 +220,8 @@ Maintainer: Kuwafu <https://github.com/kuwafu/mokz>
 Homepage: https://github.com/kuwafu/mokz
 Depends: fcitx5, libc6 (>= 2.33)
 Suggests: ibus, libibus-1.0-5
+Replaces: fcitx5-mokz
+Breaks: fcitx5-mokz
 Installed-Size: ${INSTALLED_SIZE}
 Description: Japanese IME engine for Fcitx5 and IBus
  Mokz is a Japanese input method engine for Fcitx5 and IBus featuring fast
