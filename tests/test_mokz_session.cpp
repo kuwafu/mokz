@@ -479,9 +479,22 @@ MOKZ_TEST(RegressionSakiKaAruNaJaNaAndPunctuationSplit) {
     EXPECT_EQ(out.preeditSegments.size(), size_t{2});
     EXPECT_EQ(out.preeditSegments[0].text, std::string("先か"));
     EXPECT_EQ(out.preeditSegments[1].text, std::string("？"));
-    // 2回目 Space で候補リスト展開し、全文候補混在や重複がないことを検証
+    // 2回目 Space でフェーズ 3 突入（最終文節 "？" へ同期）し、Left で文節 0 ("先か") へ移動して
+    // 全文候補混在や重複がないことを検証
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
     EXPECT_TRUE(out.candidates.visible);
+    EXPECT_EQ(out.activeSegmentIndex, 1);
+    EXPECT_EQ(out.charPos, 3);
+    EXPECT_TRUE(hasNoDuplicates(out.candidates.items));
+    EXPECT_TRUE(std::find(out.candidates.items.begin(), out.candidates.items.end(), "先か？") ==
+                out.candidates.items.end());
+    // Left 2回 (charPos: 3 -> 2 -> 1) で文節 0 ("先か") へ自動追従
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));
+    EXPECT_EQ(out.charPos, 2);
+    EXPECT_EQ(out.activeSegmentIndex, 1);
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));
+    EXPECT_EQ(out.charPos, 1);
+    EXPECT_EQ(out.activeSegmentIndex, 0);
     EXPECT_TRUE(hasNoDuplicates(out.candidates.items));
     EXPECT_EQ(out.candidates.items[0], std::string("先か"));
     // 全文候補と単一文節候補の混在が廃止されていること（アクティブ文節候補に「先か？」が混ざらない）
