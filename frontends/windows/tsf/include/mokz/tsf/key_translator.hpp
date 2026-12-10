@@ -217,6 +217,11 @@ struct CompartmentSyncValues {
 
 CompartmentSyncValues computeCompartmentSyncValues(bool imeOpen, bool hasComposition) noexcept;
 
+// Issue #19 精緻化 (MS-IME 準拠 3 段階遷移):
+// フェーズ 2（一括変換・候補窓非表示）では縦棒キャレットを非表示とし、
+// フェーズ 1（入力中）およびフェーズ 3（個別変換・候補窓表示）でのみ縦棒キャレットを描画する。
+bool shouldShowPreeditCaret(const ipc::SessionSnapshot& snap) noexcept;
+
 // SessionSnapshot の preeditCursorByte から UTF-16 キャレット位置（コードユニット単位）を算出する
 std::uint32_t computePreeditCaretUtf16Offset(const ipc::SessionSnapshot& snap) noexcept;
 

@@ -91,6 +91,7 @@ struct PreeditLayout {
     std::string              text;
     std::uint32_t            totalChars = 0;
     std::uint32_t            cursorChar = 0;
+    bool                     showCaret  = true;
     std::vector<PreeditSpan> spans;
 };
 

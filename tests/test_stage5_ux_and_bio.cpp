@@ -355,8 +355,11 @@ MOKZ_TEST(Stage5UxPreeditSpaceCommitAndSymbolProtection) {
         EXPECT_TRUE(conv.committedText.empty());
         EXPECT_EQ(conv.mode, mokz::ImeMode::CONVERT_STAGE2);
         EXPECT_TRUE(conv.hasComposition);
+        EXPECT_FALSE(conv.candidates.visible);
 
-        // 候補リストにかな/漢字と生 ASCII の両方が存在すること
+        // 2回目 Space で候補リスト展開し、かな/漢字と生 ASCII の両方が存在すること
+        conv = sendChecked(session, specialKey(mokz::KeyCode::Space));
+        EXPECT_TRUE(conv.candidates.visible);
         bool hasAscii = false, hasNonAscii = false;
         for (const auto& item : conv.candidates.items) {
             if (item == amb) hasAscii = true;

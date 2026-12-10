@@ -72,11 +72,16 @@ public:
             text.append(seg.text, flag);
         }
         const std::string fullPreedit = text.toString();
-        // Issue #19: 入力中・変換中とも MokzSession が返す preeditCursorByte (cursor_char_pos_ 同期済み)
-        // をそのまま縦棒キャレット位置として設定する。
-        const int safeCursorByte =
-            std::clamp(out.preeditCursorByte, 0, static_cast<int>(fullPreedit.size()));
-        text.setCursor(safeCursorByte);
+        // Issue #19 精緻化 (MS-IME 準拠 3 段階遷移):
+        // - フェーズ 2 (CONVERT_STAGE2 かつ候補窓非表示): 縦棒キャレットを出さず (-1)、選択文節の強調のみ描画する。
+        // - フェーズ 1 (INPUTTING) / フェーズ 3 (CONVERT_STAGE2 かつ候補窓表示): preeditCursorByte に同期した縦棒キャレットを描画する。
+        if (out.mode == ImeMode::CONVERT_STAGE2 && !out.candidates.visible) {
+            text.setCursor(-1);
+        } else {
+            const int safeCursorByte =
+                std::clamp(out.preeditCursorByte, 0, static_cast<int>(fullPreedit.size()));
+            text.setCursor(safeCursorByte);
+        }
         setClientOrServerPreedit(ic, text);
 
         if (!out.candidates.visible || out.candidates.items.empty()) {

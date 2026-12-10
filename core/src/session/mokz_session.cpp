@@ -75,6 +75,7 @@ bool MokzSession::expandSingleKanjiCandidates() {
     singleKanjiExpanded_      = true;
     selectedIndex_            = 0;
     showCandidatePopup_       = true;
+    charCaretMode_            = true;
     if (focusedSegmentIndex_ >= 0 &&
         focusedSegmentIndex_ < static_cast<int>(currentSegments_.size())) {
         preSingleKanjiWord_ = currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].word;
@@ -264,13 +265,17 @@ bool MokzSession::reconvertFocusedSegmentAsJapanese() {
     syncForcedBoundaries();
 
     selectedIndex_ = 0;
-    buildSegmentCandidateList();
+    buildSegmentCandidateList(charCaretMode_);
     if (!currentSegmentCandidates_.empty() &&
         !isActionTriggerIndex(0)) {
         currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].word           = currentSegmentCandidates_[0];
         currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].candidateIndex = 0;
     }
-    clampCursorToFocusedSegment();
+    if (charCaretMode_) {
+        clampCursorToFocusedSegment();
+    } else {
+        cursor_char_pos_ = totalConvertedChars();
+    }
     return true;
 }
 
@@ -637,9 +642,9 @@ SessionOutput MokzSession::snapshot(bool consumed, std::string committedText) co
             }
         }
     } else {
-        // Issue #19 (CONVERT_STAGE2):
-        // 文字単位の縦棒キャレット位置 (cursor_char_pos_) をそのままプリエディットカーソルとして出力し、
-        // cursor_char_pos_ が属する選択文節 (focusedSegmentIndex_) のみを Highlight 装飾する。
+        // Issue #19 精緻化 (CONVERT_STAGE2):
+        // - フェーズ 2 (!charCaretMode_): 一括変換フェーズ（候補窓非表示・縦棒キャレット非表示・選択文節のみ Highlight）
+        // - フェーズ 3 (charCaretMode_):  個別変換フェーズ（候補窓表示・文字単位縦棒キャレット位置 cursor_char_pos_ 同期）
         std::string chosen;
         if (!currentSegmentCandidates_.empty() &&
             selectedIndex_ >= 0 &&
@@ -675,7 +680,9 @@ SessionOutput MokzSession::snapshot(bool consumed, std::string committedText) co
         }
 
         const int totalConvChars = static_cast<int>(KanaUtils::countUtf8Chars(fullConverted));
-        const int clampedCursor  = std::clamp(cursor_char_pos_, 0, totalConvChars);
+        const int clampedCursor  = charCaretMode_
+                                       ? std::clamp(cursor_char_pos_, 0, totalConvChars)
+                                       : totalConvChars;
         out.charPos              = clampedCursor;
         out.preeditCursorByte    = static_cast<int>(
             KanaUtils::charIndexToByteOffset(fullConverted, clampedCursor));
@@ -804,7 +811,7 @@ void MokzSession::syncFocusedSegmentFromCursor(bool rebuildCandidates) {
             auto& targetSeg = currentSegments_[static_cast<size_t>(focusedSegmentIndex_)];
             const std::string savedWord = targetSeg.word;
             selectedIndex_ = 0;
-            buildSegmentCandidateList();
+            buildSegmentCandidateList(charCaretMode_);
             auto it = std::find(currentSegmentCandidates_.begin(), currentSegmentCandidates_.end(), savedWord);
             if (it != currentSegmentCandidates_.end()) {
                 selectedIndex_ = static_cast<int>(it - currentSegmentCandidates_.begin());
@@ -858,8 +865,12 @@ void MokzSession::reconvertInStage2() {
     focusedSegmentIndex_ = std::clamp(
         focusedSegmentIndex_, 0, static_cast<int>(currentSegments_.size()) - 1);
     selectedIndex_ = 0;
-    buildSegmentCandidateList();
-    clampCursorToFocusedSegment();
+    buildSegmentCandidateList(charCaretMode_);
+    if (charCaretMode_) {
+        clampCursorToFocusedSegment();
+    } else {
+        cursor_char_pos_ = totalConvertedChars();
+    }
 }
 
 void MokzSession::resegmentFromFocused(int chosenCharLen, const std::string& chosenWord) {
@@ -936,7 +947,7 @@ void MokzSession::resegmentFromFocused(int chosenCharLen, const std::string& cho
     syncForcedBoundaries();
 }
 
-void MokzSession::buildSegmentCandidateList() {
+void MokzSession::buildSegmentCandidateList(bool showPopup) {
     if (currentSegments_.empty()) return;
     const DualBufferView dualView = dualBufferView();
     const hp_ime::LeftContextView leftCtx = leftContextView();
@@ -944,7 +955,7 @@ void MokzSession::buildSegmentCandidateList() {
         runtime_, workspace_, currentPreedit_, rawInput_, currentSegments_,
         focusedSegmentIndex_, segmentEdited_,
         currentSegmentCandidates_, candidateCharLengths_, currentCandidateIsWhole_, &dualView, &leftCtx);
-    showCandidatePopup_ = !currentSegmentCandidates_.empty();
+    showCandidatePopup_ = showPopup && !currentSegmentCandidates_.empty();
 }
 
 void MokzSession::cancelConversionToInputting() {
@@ -959,6 +970,7 @@ void MokzSession::cancelConversionToInputting() {
     segmentEdited_       = false;
     stage1FromPending_   = false;
     singleKanjiExpanded_ = false;
+    charCaretMode_       = false;
     preSingleKanjiWord_.clear();
     currentMode_         = ImeMode::INPUTTING;
     const int totalChars = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
@@ -982,6 +994,7 @@ void MokzSession::resetInternal() {
     charPos_             = 0;
     segmentEdited_           = false;
     showCandidatePopup_      = false;
+    charCaretMode_           = false;
     tempAsciiMode_           = false;
     lastCommitWasAsciiSpace_ = false;
     stage1FromPending_       = false;
@@ -1007,6 +1020,7 @@ void MokzSession::enterTempAsciiWithUppercase(char c) {
         segmentEdited_       = false;
         stage1FromPending_   = false;
         singleKanjiExpanded_ = false;
+        charCaretMode_       = false;
         preSingleKanjiWord_.clear();
         showCandidatePopup_  = false;
         romajiConverter_.clear();
@@ -1041,6 +1055,8 @@ void MokzSession::startViterbiConversion() {
     segmentEdited_       = false;
     stage1FromPending_   = false;
     singleKanjiExpanded_ = false;
+    charCaretMode_       = false;
+    showCandidatePopup_  = false;
     preSingleKanjiWord_.clear();
 
     currentSegments_ = segmentCurrentPreedit();
@@ -1049,21 +1065,24 @@ void MokzSession::startViterbiConversion() {
         for (auto& seg : currentSegments_) {
             seg.candidateIndex = 0;
         }
-        // Issue #19: 変換開始時は先頭位置 (0) に縦棒キャレットを置き、先頭文節 (0番目) を自動選択する
+        // Issue #19 精緻化 (MS-IME 準拠フェーズ 2: 一括変換フェーズ):
+        // 初回 Space 押下直後は候補ウィンドウを開かず (showCandidatePopup_ = false)、
+        // 縦棒キャレット非表示の文節選択モード (charCaretMode_ = false) で先頭文節 (index = 0) のみ強調表示する。
         charPos_             = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
-        cursor_char_pos_     = 0;
         focusedSegmentIndex_ = 0;
         selectedIndex_       = 0;
         segmentEdited_       = false;
         stage1FromPending_   = false;
         currentMode_         = ImeMode::CONVERT_STAGE2;
-        buildSegmentCandidateList();
+        buildSegmentCandidateList(/*showPopup=*/false);
         selectedIndex_ = 0;
-        if (!currentSegmentCandidates_.empty()) {
+        if (!currentSegmentCandidates_.empty() && !isActionTriggerIndex(0)) {
             currentSegments_[0].word           = currentSegmentCandidates_[0];
             currentSegments_[0].candidateIndex = 0;
         }
-        clampCursorToFocusedSegment();
+        cursor_char_pos_     = totalConvertedChars();
+        showCandidatePopup_  = false;
+        charCaretMode_       = false;
     }
 }
 
@@ -1263,7 +1282,7 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
             currentSegments_.clear();
             currentSegments_.push_back({0, totalChars, converted, segYomi, segYomi, "", 0, false});
             focusedSegmentIndex_ = 0;
-            cursor_char_pos_     = 0;
+            cursor_char_pos_     = static_cast<int>(KanaUtils::countUtf8Chars(converted));
             charPos_             = totalChars;
 
             currentSegmentCandidates_.clear();
@@ -1276,6 +1295,7 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
             segmentEdited_      = true;
             stage1FromPending_  = false;
             showCandidatePopup_ = false;
+            charCaretMode_      = false;
             currentMode_        = ImeMode::CONVERT_STAGE2;
         } else if (!currentSegments_.empty()) {
             focusedSegmentIndex_ = std::clamp(
@@ -1327,8 +1347,12 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                 currentCandidateIsWhole_.push_back(isWhole);
             }
             selectedIndex_      = 0;
-            showCandidatePopup_ = !currentSegmentCandidates_.empty();
-            clampCursorToFocusedSegment();
+            showCandidatePopup_ = charCaretMode_ && !currentSegmentCandidates_.empty();
+            if (charCaretMode_) {
+                clampCursorToFocusedSegment();
+            } else {
+                cursor_char_pos_ = totalConvertedChars();
+            }
         }
         return snapshot(true);
     }
@@ -1754,6 +1778,7 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
             if (currentSegmentCandidates_.empty()) {
                 selectedIndex_      = 0;
                 showCandidatePopup_ = false;
+                charCaretMode_      = false;
             } else {
                 selectedIndex_ = std::clamp(delIdx, 0, static_cast<int>(currentSegmentCandidates_.size()) - 1);
                 if (selectedIndex_ < static_cast<int>(candidateCharLengths_.size())) {
@@ -1762,7 +1787,11 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                         candidateCharLengths_[static_cast<size_t>(selectedIndex_)],
                         currentSegmentCandidates_[static_cast<size_t>(selectedIndex_)]);
                 }
-                clampCursorToFocusedSegment();
+                if (charCaretMode_) {
+                    clampCursorToFocusedSegment();
+                } else {
+                    cursor_char_pos_ = totalConvertedChars();
+                }
             }
             return snapshot(true);
         }
@@ -1788,6 +1817,7 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
 
         if ((isPageDown || isPageUp) && !currentSegmentCandidates_.empty()) {
             tempAsciiMode_ = false;
+            const bool enteringPhase3 = !charCaretMode_;
             const int delta = isPageDown ? CANDIDATE_PAGE_SIZE : -CANDIDATE_PAGE_SIZE;
             selectedIndex_  = std::clamp(
                 selectedIndex_ + delta, 0, static_cast<int>(currentSegmentCandidates_.size()) - 1);
@@ -1796,6 +1826,12 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                 auto& seg          = currentSegments_[static_cast<size_t>(focusedSegmentIndex_)];
                 seg.word           = currentSegmentCandidates_[static_cast<size_t>(selectedIndex_)];
                 seg.candidateIndex = selectedIndex_;
+            }
+            showCandidatePopup_ = true;
+            charCaretMode_      = true;
+            if (enteringPhase3) {
+                cursor_char_pos_ = totalConvertedChars();
+            } else if (!currentSegments_.empty() && !isActionTriggerIndex(selectedIndex_)) {
                 clampCursorToFocusedSegment();
             }
             return snapshot(true);
@@ -1866,7 +1902,7 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
 
                 syncForcedBoundaries();
                 selectedIndex_ = 0;
-                buildSegmentCandidateList();
+                buildSegmentCandidateList(charCaretMode_);
 
                 if (!currentSegmentCandidates_.empty()) {
                     currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].word           = currentSegmentCandidates_[0];
@@ -1877,22 +1913,61 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                     currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].candidateIndex = 0;
                 }
                 charPos_ = totalChars;
-                clampCursorToFocusedSegment();
+                if (charCaretMode_) {
+                    clampCursorToFocusedSegment();
+                } else {
+                    cursor_char_pos_ = totalConvertedChars();
+                }
             }
             return snapshot(true);
         }
 
         // 左右:
-        // - 複数列グリッド表示中（総候補数 > 9 で 2 列目以降、または「単漢字...」展開中）は
-        //   次の列 / 前の列の同じ行 (selectedIndex ± 9、先頭/末尾クランプ) へ移動する。
-        // - Issue #19: 通常変換時は変換後文字列上を 1 文字ずつ縦棒キャレット (cursor_char_pos_) で移動し、
-        //   キャレットが属する文節 (focusedSegmentIndex_) と候補リストを自動追従させる。
+        // - フェーズ 2 (!charCaretMode_: 一括変換・候補窓非表示): 文節単位のフォーカス移動 (focusedSegmentIndex_ ± 1)。
+        // - フェーズ 3 (charCaretMode_: 個別変換・候補窓表示):
+        //   - 複数列グリッド表示中は次の列 / 前の列の同じ行 (selectedIndex ± 9、先頭/末尾クランプ) へ移動。
+        //   - 通常時は変換後文字列上を 1 文字ずつ縦棒キャレット (cursor_char_pos_) で移動し、
+        //     キャレットが属する文節 (focusedSegmentIndex_) と候補リストを自動追従させる。
         if ((isLeft || isRight) && !hasShift && !hasCtrl && !hasAlt && !currentSegments_.empty()) {
             tempAsciiMode_ = false;
             if (!romajiConverter_.pending().empty()) {
                 charPos_ = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
                 flushPendingAtCursor();
                 reconvertInStage2();
+                return snapshot(true);
+            }
+
+            if (!charCaretMode_) {
+                if (selectedIndex_ >= 0 && selectedIndex_ < static_cast<int>(currentSegmentCandidates_.size()) &&
+                    !isActionTriggerIndex(selectedIndex_)) {
+                    auto& curSeg          = currentSegments_[static_cast<size_t>(focusedSegmentIndex_)];
+                    curSeg.word           = currentSegmentCandidates_[static_cast<size_t>(selectedIndex_)];
+                    curSeg.candidateIndex = selectedIndex_;
+                }
+                const int newFocused = std::clamp(
+                    focusedSegmentIndex_ + (isRight ? 1 : -1),
+                    0,
+                    static_cast<int>(currentSegments_.size()) - 1);
+                if (newFocused != focusedSegmentIndex_) {
+                    focusedSegmentIndex_ = newFocused;
+                    singleKanjiExpanded_ = false;
+                    preSingleKanjiWord_.clear();
+                    auto& targetSeg = currentSegments_[static_cast<size_t>(focusedSegmentIndex_)];
+                    const std::string savedWord = targetSeg.word;
+                    selectedIndex_ = 0;
+                    buildSegmentCandidateList(/*showPopup=*/false);
+                    auto it = std::find(currentSegmentCandidates_.begin(), currentSegmentCandidates_.end(), savedWord);
+                    if (it != currentSegmentCandidates_.end()) {
+                        selectedIndex_ = static_cast<int>(it - currentSegmentCandidates_.begin());
+                    } else if (!currentSegmentCandidates_.empty()) {
+                        selectedIndex_ = std::clamp(
+                            targetSeg.candidateIndex, 0,
+                            static_cast<int>(currentSegmentCandidates_.size()) - 1);
+                    }
+                    targetSeg.candidateIndex = selectedIndex_;
+                }
+                cursor_char_pos_ = totalConvertedChars();
+                charPos_         = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
                 return snapshot(true);
             }
 
@@ -1933,6 +2008,7 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                 return snapshot(true);
             }
             if (!currentSegmentCandidates_.empty()) {
+                const bool enteringPhase3 = !charCaretMode_;
                 selectedIndex_ = (selectedIndex_ + 1) % static_cast<int>(currentSegmentCandidates_.size());
                 if (!isActionTriggerIndex(selectedIndex_)) {
                     if (selectedIndex_ < static_cast<int>(candidateCharLengths_.size())) {
@@ -1945,9 +2021,16 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                         focusedSegmentIndex_ < static_cast<int>(currentSegments_.size())) {
                         currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].candidateIndex = selectedIndex_;
                     }
-                    clampCursorToFocusedSegment();
                 }
                 showCandidatePopup_ = true;
+                charCaretMode_      = true;
+                if (enteringPhase3) {
+                    // Issue #19 精緻化 (フェーズ 2 -> フェーズ 3):
+                    // 候補リスト展開と同時に文字単位キャレットモードへ切替え、末尾 (total_chars) からスタートする
+                    cursor_char_pos_ = totalConvertedChars();
+                } else if (!isActionTriggerIndex(selectedIndex_)) {
+                    clampCursorToFocusedSegment();
+                }
             }
             return snapshot(true);
         }
@@ -1961,6 +2044,7 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                 return snapshot(true);
             }
             if (!currentSegmentCandidates_.empty()) {
+                const bool enteringPhase3 = !charCaretMode_;
                 const int n    = static_cast<int>(currentSegmentCandidates_.size());
                 selectedIndex_ = (selectedIndex_ - 1 + n) % n;
                 if (!isActionTriggerIndex(selectedIndex_)) {
@@ -1974,9 +2058,14 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                         focusedSegmentIndex_ < static_cast<int>(currentSegments_.size())) {
                         currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].candidateIndex = selectedIndex_;
                     }
-                    clampCursorToFocusedSegment();
                 }
                 showCandidatePopup_ = true;
+                charCaretMode_      = true;
+                if (enteringPhase3) {
+                    cursor_char_pos_ = totalConvertedChars();
+                } else if (!isActionTriggerIndex(selectedIndex_)) {
+                    clampCursorToFocusedSegment();
+                }
             }
             return snapshot(true);
         }
@@ -2008,7 +2097,7 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                     currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].word = preSingleKanjiWord_;
                 }
                 preSingleKanjiWord_.clear();
-                buildSegmentCandidateList();
+                buildSegmentCandidateList(/*showPopup=*/true);
                 if (!currentSegmentCandidates_.empty() &&
                     focusedSegmentIndex_ >= 0 &&
                     focusedSegmentIndex_ < static_cast<int>(currentSegments_.size())) {
@@ -2024,8 +2113,12 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                     focusedSegmentIndex_ < static_cast<int>(currentSegments_.size())) {
                     currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].candidateIndex = 0;
                 }
-                buildSegmentCandidateList();
-                clampCursorToFocusedSegment();
+                buildSegmentCandidateList(charCaretMode_);
+                if (charCaretMode_) {
+                    clampCursorToFocusedSegment();
+                } else {
+                    cursor_char_pos_ = totalConvertedChars();
+                }
             } else {
                 cancelConversionToInputting();
             }

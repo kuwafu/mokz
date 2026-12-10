@@ -425,7 +425,11 @@ MOKZ_TEST(SessionEndToEndIssues10And11) {
         typeRomaji(session, romaji);
         auto out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
         EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_FALSE(out.candidates.visible);
         EXPECT_EQ(out.preeditSegments.size(), expectedSegments);
+        // 2回目 Space で候補リスト展開 (フェーズ 3)
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+        EXPECT_TRUE(out.candidates.visible);
         EXPECT_TRUE(hasNoDuplicates(out.candidates.items));
         for (const auto& exp : expectedTop9) {
             const int idx = findIndex(out.candidates.items, exp);
@@ -446,8 +450,11 @@ MOKZ_TEST(SessionEndToEndIssues10And11) {
         typeRomaji(session, "ichimangosennnanahyaku");
         auto out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
         EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_FALSE(out.candidates.visible);
         EXPECT_EQ(out.preeditSegments.size(), size_t(1));
         EXPECT_EQ(joinPreedit(out), std::string("一万五千七百"));
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+        EXPECT_TRUE(out.candidates.visible);
         EXPECT_FALSE(out.candidates.items.empty());
         EXPECT_EQ(out.candidates.items[0], std::string("一万五千七百"));
         EXPECT_TRUE(findIndex(out.candidates.items, "15700") >= 0);
@@ -517,7 +524,10 @@ MOKZ_TEST(RealDictionaryIssues10And11IfInstalled) {
         typeRomaji(session, romaji);
         auto out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
         EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_FALSE(out.candidates.visible);
         EXPECT_EQ(out.preeditSegments.size(), size_t(1));
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+        EXPECT_TRUE(out.candidates.visible);
         EXPECT_TRUE(hasNoDuplicates(out.candidates.items));
         for (const auto& exp : expectedTop9) {
             const int idx = findIndex(out.candidates.items, exp);

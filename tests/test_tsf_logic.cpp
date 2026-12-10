@@ -286,23 +286,36 @@ MOKZ_TEST(PreeditCaretUtf16OffsetSync) {
     multi.preeditCursorByte = 999;
     EXPECT_EQ(computePreeditCaretUtf16Offset(multi), 7u);
 
-    // Issue #19: 変換状態（CONVERT_STAGE2）でも末尾固定せず preeditCursorByte に同期した
-    // UTF-16 縦棒キャレット位置を返すこと
-    SessionSnapshot conv;
-    conv.mode               = ImeMode::ConvertStage2;
-    conv.hasComposition     = true;
-    conv.activeSegmentIndex = 0;
-    conv.preedit = {
+    // Issue #19 精緻化: MS-IME 準拠 3 段階遷移における縦棒キャレット表示有無と UTF-16 位置同期
+    // フェーズ 1 (INPUTTING): キャレット表示あり
+    EXPECT_TRUE(shouldShowPreeditCaret(snap));
+
+    // フェーズ 2 (CONVERT_STAGE2・候補窓非表示): 縦棒キャレット非表示（先頭に長さ0キャレットを出さない）
+    SessionSnapshot convPhase2;
+    convPhase2.mode               = ImeMode::ConvertStage2;
+    convPhase2.hasComposition     = true;
+    convPhase2.activeSegmentIndex = 0;
+    convPhase2.candidates.visible = false;
+    convPhase2.preedit = {
         {"今日は", PreeditStyle::Highlight},
         {"良い", PreeditStyle::Underline},
         {"天気", PreeditStyle::Underline},
     };
-    conv.preeditCursorByte = 21; // "今日は良い天気" = 7文字 × 3バイト (末尾)
-    EXPECT_EQ(computePreeditCaretUtf16Offset(conv), 7u);
-    conv.preeditCursorByte = 9; // "今日は" 末尾 / "良い" 先頭 = 3文字
-    EXPECT_EQ(computePreeditCaretUtf16Offset(conv), 3u);
-    conv.preeditCursorByte = 0; // 先頭
-    EXPECT_EQ(computePreeditCaretUtf16Offset(conv), 0u);
+    convPhase2.preeditCursorByte = 21; // 末尾バイト (0 に戻さない)
+    EXPECT_FALSE(shouldShowPreeditCaret(convPhase2));
+    EXPECT_EQ(computePreeditCaretUtf16Offset(convPhase2), 7u);
+
+    // フェーズ 3 (CONVERT_STAGE2・候補窓表示): 末尾スタートの縦棒キャレット表示＆文字単位同期
+    SessionSnapshot convPhase3 = convPhase2;
+    convPhase3.candidates.visible = true;
+    convPhase3.candidates.items   = {"今日は", "きょうは"};
+    EXPECT_TRUE(shouldShowPreeditCaret(convPhase3));
+    convPhase3.preeditCursorByte = 21; // "今日は良い天気" = 7文字 × 3バイト (末尾スタート)
+    EXPECT_EQ(computePreeditCaretUtf16Offset(convPhase3), 7u);
+    convPhase3.preeditCursorByte = 9; // "今日は" 末尾 / "良い" 先頭 = 3文字
+    EXPECT_EQ(computePreeditCaretUtf16Offset(convPhase3), 3u);
+    convPhase3.preeditCursorByte = 0; // 先頭
+    EXPECT_EQ(computePreeditCaretUtf16Offset(convPhase3), 0u);
 }
 
 MOKZ_TEST(CandidatePagination200Items) {

@@ -52,6 +52,7 @@ public:
     ImeMode mode() const noexcept { return currentMode_; }
     int charPos() const noexcept { return charPos_; }
     int cursorCharPos() const noexcept { return cursor_char_pos_; }
+    bool isCharCaretMode() const noexcept { return charCaretMode_; }
     int activeSegmentIndex() const noexcept { return focusedSegmentIndex_; }
     bool tempAsciiMode() const noexcept { return tempAsciiMode_; }
     bool lastCommitWasAsciiSpace() const noexcept { return lastCommitWasAsciiSpace_; }
@@ -102,7 +103,7 @@ private:
     void syncFocusedSegmentFromCursor(bool rebuildCandidates);
     void reconvertInStage2();
     void resegmentFromFocused(int chosenCharLen, const std::string& chosenWord);
-    void buildSegmentCandidateList();
+    void buildSegmentCandidateList(bool showPopup);
     void cancelConversionToInputting();
     void resetInternal();
     void enterTempAsciiWithUppercase(char c);
@@ -119,6 +120,7 @@ private:
 
     bool segmentEdited_       = false;
     bool showCandidatePopup_  = false;
+    bool charCaretMode_       = false;
     bool tempAsciiMode_           = false;
     bool lastCommitWasAsciiSpace_ = false;
     bool stage1FromPending_       = false;

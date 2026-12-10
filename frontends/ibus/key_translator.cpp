@@ -222,11 +222,22 @@ PreeditLayout buildPreeditLayout(const mokz::SessionOutput& out) {
 
     if (layout.text.empty()) {
         layout.cursorChar = 0;
+        layout.showCaret  = false;
         return layout;
     }
 
-    // Issue #19: 入力中・変換中とも MokzSession が返す preeditCursorByte (cursor_char_pos_ 同期済み)
-    // をそのまま縦棒キャレット文字位置として IBus へ渡す。
+    // Issue #19 精緻化 (MS-IME 準拠 3 段階遷移):
+    // - フェーズ 2 (CONVERT_STAGE2 かつ候補窓非表示): 縦棒キャレット非表示 (showCaret = false) とし、
+    //   先頭位置 (0) へキャレットが出ないよう末尾位置へ寄せる。
+    // - フェーズ 1 (INPUTTING) / フェーズ 3 (CONVERT_STAGE2 かつ候補窓表示):
+    //   MokzSession が返す preeditCursorByte (cursor_char_pos_ 同期済み) を縦棒キャレット文字位置として渡す。
+    if (out.mode == mokz::ImeMode::CONVERT_STAGE2 && !out.candidates.visible) {
+        layout.showCaret  = false;
+        layout.cursorChar = layout.totalChars;
+        return layout;
+    }
+
+    layout.showCaret = true;
     std::size_t targetByte = static_cast<std::size_t>(
         std::clamp(out.preeditCursorByte, 0, static_cast<int>(layout.text.size())));
     while (targetByte > 0 &&

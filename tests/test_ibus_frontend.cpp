@@ -463,20 +463,22 @@ MOKZ_TEST(IBusPreeditLayout_Utf8CharIndicesAndHighlight) {
         EXPECT_EQ(layout.text, std::string("あいう"));
         EXPECT_EQ(layout.totalChars, 3u);
         EXPECT_EQ(layout.cursorChar, 2u);
+        EXPECT_TRUE(layout.showCaret);
         EXPECT_EQ(layout.spans.size(), 1u);
         EXPECT_EQ(layout.spans[0].startChar, 0u);
         EXPECT_EQ(layout.spans[0].endChar, 3u);
         EXPECT_EQ(layout.spans[0].style, mokz::PreeditStyle::Underline);
     }
 
-    // Issue #19: 変換中 (CONVERT_STAGE2) でも preeditCursorByte に同期した縦棒キャレット文字位置と
-    // フォーカス文節の Highlight スパンを返すこと
+    // Issue #19 精緻化 (フェーズ 2: 一括変換・候補窓非表示):
+    // 縦棒キャレット非表示 (showCaret == false)、末尾位置維持、フォーカス文節のみ Highlight
     {
         mokz::SessionOutput out;
-        out.mode              = mokz::ImeMode::CONVERT_STAGE2;
-        out.hasComposition    = true;
-        out.preeditCursorByte = 3; // "Git" の後ろ (3 ASCII chars)
-        out.preeditSegments   = {
+        out.mode               = mokz::ImeMode::CONVERT_STAGE2;
+        out.hasComposition     = true;
+        out.candidates.visible = false;
+        out.preeditCursorByte  = 15;
+        out.preeditSegments    = {
             {"GitHub", mokz::PreeditStyle::Highlight},
             {"に", mokz::PreeditStyle::Underline},
             {"登録", mokz::PreeditStyle::Underline},
@@ -485,6 +487,33 @@ MOKZ_TEST(IBusPreeditLayout_Utf8CharIndicesAndHighlight) {
         const PreeditLayout layout = buildPreeditLayout(out);
         EXPECT_EQ(layout.text, std::string("GitHubに登録"));
         EXPECT_EQ(layout.totalChars, 9u);
+        EXPECT_FALSE(layout.showCaret);
+        EXPECT_EQ(layout.cursorChar, 9u);
+        EXPECT_EQ(layout.spans.size(), 3u);
+        EXPECT_EQ(layout.spans[0].style, mokz::PreeditStyle::Highlight);
+        EXPECT_EQ(layout.spans[1].style, mokz::PreeditStyle::Underline);
+        EXPECT_EQ(layout.spans[2].style, mokz::PreeditStyle::Underline);
+    }
+
+    // Issue #19 精緻化 (フェーズ 3: 個別変換・候補窓表示):
+    // preeditCursorByte に同期した縦棒キャレット文字位置とフォーカス文節の Highlight スパンを返すこと
+    {
+        mokz::SessionOutput out;
+        out.mode               = mokz::ImeMode::CONVERT_STAGE2;
+        out.hasComposition     = true;
+        out.candidates.visible = true;
+        out.candidates.items   = {"GitHub", "ぎてゅb"};
+        out.preeditCursorByte  = 3; // "Git" の後ろ (3 ASCII chars)
+        out.preeditSegments    = {
+            {"GitHub", mokz::PreeditStyle::Highlight},
+            {"に", mokz::PreeditStyle::Underline},
+            {"登録", mokz::PreeditStyle::Underline},
+        };
+
+        const PreeditLayout layout = buildPreeditLayout(out);
+        EXPECT_EQ(layout.text, std::string("GitHubに登録"));
+        EXPECT_EQ(layout.totalChars, 9u);
+        EXPECT_TRUE(layout.showCaret);
         EXPECT_EQ(layout.cursorChar, 3u);
         EXPECT_EQ(layout.spans.size(), 3u);
         EXPECT_EQ(layout.spans[0].startChar, 0u);
@@ -801,19 +830,34 @@ MOKZ_TEST(IBusE2E_CandidateNavigationAndDataDirResolution) {
     EXPECT_EQ(spFull.output.committedText, std::string("\xE3\x80\x80"));
     EXPECT_FALSE(spFull.output.hasComposition);
 
-    // Issue #19: IBus 経路での変換中文字単位キャレット移動＆選択文節自動追従
+    // Issue #19 精緻化: IBus 経路での MS-IME 3 段階遷移
+    // 1回目 Space (フェーズ 2: 候補窓なし・縦棒キャレットなし・文節単位選択)
+    // -> 2回目 Space (フェーズ 3: 候補窓あり・末尾スタート縦棒キャレット＆ 1 文字移動・文節自動追従)
     (void)typeIBusAscii(session, "nihongogakushuu");
     const auto conv2 = sendIBusKey(session, kKeySpace);
     EXPECT_TRUE(conv2.consumed);
     EXPECT_EQ(conv2.output.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_FALSE(conv2.output.candidates.visible);
+    EXPECT_TRUE(conv2.output.candidates.items.empty());
     const PreeditLayout l0 = buildPreeditLayout(conv2.output);
-    EXPECT_EQ(l0.cursorChar, 0u);
+    EXPECT_FALSE(l0.showCaret);
+    EXPECT_EQ(l0.cursorChar, l0.totalChars);
     EXPECT_EQ(conv2.output.activeSegmentIndex, 0);
 
-    const auto mv1 = sendIBusKey(session, kKeyRight);
+    // 2回目 Space -> フェーズ 3: 候補窓表示・末尾スタートキャレット
+    const auto conv3 = sendIBusKey(session, kKeySpace);
+    EXPECT_TRUE(conv3.consumed);
+    EXPECT_TRUE(conv3.output.candidates.visible);
+    const PreeditLayout l1 = buildPreeditLayout(conv3.output);
+    EXPECT_TRUE(l1.showCaret);
+    EXPECT_EQ(l1.cursorChar, l1.totalChars);
+
+    // Left 1回で末尾から 1 文字左へ移動
+    const auto mv1 = sendIBusKey(session, kKeyLeft);
     EXPECT_TRUE(mv1.consumed);
-    const PreeditLayout l1 = buildPreeditLayout(mv1.output);
-    EXPECT_EQ(l1.cursorChar, 1u);
+    const PreeditLayout l2 = buildPreeditLayout(mv1.output);
+    EXPECT_TRUE(l2.showCaret);
+    EXPECT_EQ(l2.cursorChar, l1.totalChars - 1u);
 
     // Issue #20: IBus 経路での英語文節フォールバック候補注入＆F6..F8 貫通
     session.reset();
@@ -833,10 +877,14 @@ MOKZ_TEST(IBusE2E_CandidateNavigationAndDataDirResolution) {
     const auto convEn = sendIBusKey(session, kKeySpace);
     EXPECT_TRUE(convEn.consumed);
     EXPECT_EQ(convEn.output.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_FALSE(convEn.output.candidates.visible);
     EXPECT_TRUE(joinPreedit(convEn.output).find("mokz") != std::string::npos);
-    EXPECT_TRUE(std::find(convEn.output.candidates.items.begin(),
-                          convEn.output.candidates.items.end(), "日本語で再変換...") !=
-                convEn.output.candidates.items.end());
+    const auto convEnCand = sendIBusKey(session, kKeyDown);
+    EXPECT_TRUE(convEnCand.consumed);
+    EXPECT_TRUE(convEnCand.output.candidates.visible);
+    EXPECT_TRUE(std::find(convEnCand.output.candidates.items.begin(),
+                          convEnCand.output.candidates.items.end(), "日本語で再変換...") !=
+                convEnCand.output.candidates.items.end());
     const auto ibBioF6 = sendIBusKey(session, kKeyF6);
     EXPECT_TRUE(ibBioF6.consumed);
     EXPECT_TRUE(joinPreedit(ibBioF6.output).find("もkz") != std::string::npos);

@@ -150,6 +150,23 @@ void setCaretAtUtf16Offset(ITfContext* pic,
     (void)pic->SetSelection(ec, 1, &sel);
 }
 
+void setSelectionRangeWithoutCaret(ITfContext* pic,
+                                   TfEditCookie ec,
+                                   ITfRange* range) noexcept {
+    // Issue #19 精緻化 (フェーズ 2: 一括変換フェーズ):
+    // 長さ 0 の縦棒キャレットを先頭等に描画させないよう、フォーカス文節範囲を
+    // TF_AE_NONE / fInterimChar = FALSE の非空選択範囲として設定し、太下線強調のみを表示する。
+    if (pic == nullptr || range == nullptr) return;
+    ComPtr<ITfRange> target;
+    if (FAILED(range->Clone(target.put())) || !target) return;
+
+    TF_SELECTION sel{};
+    sel.range              = target.get();
+    sel.style.ase          = TF_AE_NONE;
+    sel.style.fInterimChar = FALSE;
+    (void)pic->SetSelection(ec, 1, &sel);
+}
+
 } // namespace
 
 CTextService::CTextService() noexcept {
@@ -1618,9 +1635,13 @@ HRESULT CTextService::applySnapshotInEditSession(ITfContext* pic,
                 if (!candidateAnchorRange) {
                     candidateAnchorRange = compRange;
                 }
-                setCaretAtUtf16Offset(
-                    pic, ec, compRange.get(), computePreeditCaretUtf16Offset(snap),
-                    static_cast<std::uint32_t>(fullPreeditW.size()));
+                if (shouldShowPreeditCaret(snap)) {
+                    setCaretAtUtf16Offset(
+                        pic, ec, compRange.get(), computePreeditCaretUtf16Offset(snap),
+                        static_cast<std::uint32_t>(fullPreeditW.size()));
+                } else {
+                    setSelectionRangeWithoutCaret(pic, ec, candidateAnchorRange.get());
+                }
             }
         }
     } else if (composition_) {

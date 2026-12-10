@@ -203,7 +203,7 @@ void renderSessionOutput(IBusMokzEngine* self, const mokz::SessionOutput& out) {
         ibus_engine_update_preedit_text_with_mode(
             engine,
             preeditText,
-            layout.cursorChar,
+            layout.showCaret ? layout.cursorChar : layout.totalChars,
             TRUE,
             IBUS_ENGINE_PREEDIT_COMMIT);
         self->preedit_visible = TRUE;

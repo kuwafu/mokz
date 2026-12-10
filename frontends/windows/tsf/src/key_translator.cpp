@@ -310,6 +310,16 @@ CompartmentSyncValues computeCompartmentSyncValues(bool imeOpen, bool hasComposi
     return out;
 }
 
+bool shouldShowPreeditCaret(const ipc::SessionSnapshot& snap) noexcept {
+    if (!snap.hasComposition || snap.preedit.empty()) {
+        return false;
+    }
+    if (snap.mode == ipc::ImeMode::ConvertStage2 && !snap.candidates.visible) {
+        return false;
+    }
+    return true;
+}
+
 std::uint32_t computePreeditCaretUtf16Offset(const ipc::SessionSnapshot& snap) noexcept {
     std::string fullPreedit;
     for (const auto& seg : snap.preedit) {

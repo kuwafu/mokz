@@ -502,7 +502,11 @@ MOKZ_TEST(Issue20_WindowsServerEnglishFallbackAndFnKeyPenetration) {
     }
     EXPECT_EQ(sm.handleKeyEvent(3, sid, specialEv(mokz::KeyCode::Space), out, &imeOpen), mokz::ipc::Status::Ok);
     EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_FALSE(out.candidates.visible);
     EXPECT_TRUE(joinPreedit(out).find("mokz") != std::string::npos);
+    // 2回目 Space / Down で候補窓展開（フェーズ 3）し、かな/カナ/再変換候補が注入されていること
+    EXPECT_EQ(sm.handleKeyEvent(3, sid, specialEv(mokz::KeyCode::Down), out, &imeOpen), mokz::ipc::Status::Ok);
+    EXPECT_TRUE(out.candidates.visible);
     const bool hasHiraFallback =
         std::find(out.candidates.items.begin(), out.candidates.items.end(), "もkz") != out.candidates.items.end() ||
         std::find(out.candidates.items.begin(), out.candidates.items.end(), "もkzに") != out.candidates.items.end();
