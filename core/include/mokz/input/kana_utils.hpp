@@ -367,6 +367,119 @@ public:
         return out;
     }
 
+    static bool hasAsciiAlpha(std::string_view s) noexcept {
+        for (unsigned char c : s) {
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool hasJapaneseKana(std::string_view s) noexcept {
+        size_t pos = 0;
+        while (pos < s.size()) {
+            const uint32_t cp = decodeUtf8(s, pos);
+            if ((cp >= 0x3041u && cp <= 0x3096u) || (cp >= 0x30A1u && cp <= 0x30FAu)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // ゼロヒープ・固定長バッファで全角カタカナへ変換する
+    static size_t toFullWidthKatakanaFixed(std::string_view hira, char* outBuf, size_t outCap) noexcept {
+        if (hira.empty() || outBuf == nullptr || outCap == 0) return 0;
+        size_t outLen = 0;
+        for (size_t i = 0; i < hira.size();) {
+            const unsigned char c0 = static_cast<unsigned char>(hira[i]);
+            if (c0 == 0xE3 && i + 2 < hira.size()) {
+                const unsigned char c1 = static_cast<unsigned char>(hira[i + 1]);
+                const unsigned char c2 = static_cast<unsigned char>(hira[i + 2]);
+                uint32_t cp = ((static_cast<uint32_t>(c0) & 0x0F) << 12) |
+                              ((static_cast<uint32_t>(c1) & 0x3F) << 6) |
+                              (static_cast<uint32_t>(c2) & 0x3F);
+                if (cp >= 0x3041u && cp <= 0x3096u) cp += 0x60u;
+                if (outLen + 3 > outCap) break;
+                outBuf[outLen++] = static_cast<char>(0xE0u | ((cp >> 12) & 0x0Fu));
+                outBuf[outLen++] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+                outBuf[outLen++] = static_cast<char>(0x80u | (cp & 0x3Fu));
+                i += 3;
+            } else {
+                if (outLen + 1 > outCap) break;
+                outBuf[outLen++] = hira[i++];
+            }
+        }
+        return outLen;
+    }
+
+    // ゼロヒープ・固定長バッファで半角カタカナへ変換する
+    static size_t toHalfWidthKanaFixed(std::string_view s, char* outBuf, size_t outCap) noexcept {
+        if (s.empty() || outBuf == nullptr || outCap == 0) return 0;
+        size_t outLen = 0;
+        auto appendCp = [&](uint32_t cp) noexcept {
+            if (cp < 0x80u) {
+                if (outLen + 1 <= outCap) outBuf[outLen++] = static_cast<char>(cp);
+            } else if (cp < 0x800u) {
+                if (outLen + 2 <= outCap) {
+                    outBuf[outLen++] = static_cast<char>(0xC0u | (cp >> 6));
+                    outBuf[outLen++] = static_cast<char>(0x80u | (cp & 0x3Fu));
+                }
+            } else if (cp < 0x10000u) {
+                if (outLen + 3 <= outCap) {
+                    outBuf[outLen++] = static_cast<char>(0xE0u | (cp >> 12));
+                    outBuf[outLen++] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+                    outBuf[outLen++] = static_cast<char>(0x80u | (cp & 0x3Fu));
+                }
+            } else {
+                if (outLen + 4 <= outCap) {
+                    outBuf[outLen++] = static_cast<char>(0xF0u | (cp >> 18));
+                    outBuf[outLen++] = static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu));
+                    outBuf[outLen++] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+                    outBuf[outLen++] = static_cast<char>(0x80u | (cp & 0x3Fu));
+                }
+            }
+        };
+
+        size_t pos = 0;
+        while (pos < s.size()) {
+            uint32_t cp = decodeUtf8(s, pos);
+            if (cp >= 0x3041u && cp <= 0x3096u) cp += 0x60u;
+
+            if (uint32_t half = findHalfwidthSmall(cp)) {
+                appendCp(half);
+                continue;
+            }
+            if (uint32_t half = findHalfwidthBase(cp)) {
+                appendCp(half);
+                continue;
+            }
+            if (cp == 0x30F4u) {
+                appendCp(0xFF73u);
+                appendCp(0xFF9Eu);
+                continue;
+            }
+            if (cp >= 0x30ACu && cp <= 0x30DDu) {
+                if (uint32_t base = findHalfwidthBase(cp - 1u)) {
+                    appendCp(base);
+                    appendCp(0xFF9Eu);
+                    continue;
+                }
+                if (uint32_t base = findHalfwidthBase(cp - 2u)) {
+                    appendCp(base);
+                    appendCp(0xFF9Fu);
+                    continue;
+                }
+            }
+            if (uint32_t punct = findHalfwidthPunct(cp)) {
+                appendCp(punct);
+                continue;
+            }
+            appendCp(cp);
+        }
+        return outLen;
+    }
+
     static std::string toFullWidthKatakana(std::string_view hira) {
         std::string out;
         out.reserve(hira.size());

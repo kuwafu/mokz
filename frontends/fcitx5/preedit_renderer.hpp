@@ -72,11 +72,10 @@ public:
             text.append(seg.text, flag);
         }
         const std::string fullPreedit = text.toString();
-        // 変換中（CONVERT_STAGE1/2）は縦棒キャレットを常にプリエディット末尾へ固定する
+        // Issue #19: 入力中・変換中とも MokzSession が返す preeditCursorByte (cursor_char_pos_ 同期済み)
+        // をそのまま縦棒キャレット位置として設定する。
         const int safeCursorByte =
-            (out.mode != ImeMode::INPUTTING)
-                ? static_cast<int>(fullPreedit.size())
-                : std::clamp(out.preeditCursorByte, 0, static_cast<int>(fullPreedit.size()));
+            std::clamp(out.preeditCursorByte, 0, static_cast<int>(fullPreedit.size()));
         text.setCursor(safeCursorByte);
         setClientOrServerPreedit(ic, text);
 

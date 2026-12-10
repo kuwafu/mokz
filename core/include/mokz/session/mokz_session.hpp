@@ -37,6 +37,7 @@ public:
 
     SessionOutput handleKeyEvent(const KeyEvent& ev);
     SessionOutput selectCandidate(int index);
+    SessionOutput reconvertFocusedAsJapanese();
     SessionOutput commitOnDeactivate();
     SessionOutput reset();
     void flushPending();
@@ -50,6 +51,7 @@ public:
     bool hasComposition() const noexcept;
     ImeMode mode() const noexcept { return currentMode_; }
     int charPos() const noexcept { return charPos_; }
+    int cursorCharPos() const noexcept { return cursor_char_pos_; }
     int activeSegmentIndex() const noexcept { return focusedSegmentIndex_; }
     bool tempAsciiMode() const noexcept { return tempAsciiMode_; }
     bool lastCommitWasAsciiSpace() const noexcept { return lastCommitWasAsciiSpace_; }
@@ -78,7 +80,11 @@ private:
     IntentEvaluation evaluateCurrentIntent() const;
     bool isCurrentSelectionWhole() const noexcept;
     bool isSingleKanjiTriggerIndex(int idx) const noexcept;
+    bool isReconvertJapaneseTriggerIndex(int idx) const noexcept;
+    bool isActionTriggerIndex(int idx) const noexcept;
     bool expandSingleKanjiCandidates();
+    bool reconvertFocusedSegmentAsJapanese();
+    std::string_view buildForcedKanaForRangeFixed(int startChar, int endChar) const noexcept;
     bool tryAutoSplitTempAsciiToJapanese();
     std::vector<ViterbiSegment> segmentCurrentPreedit();
     void flushPendingAtCursor();
@@ -86,9 +92,14 @@ private:
     void insertUnitsAtCursor(const std::vector<RomajiConverter::EmittedUnit>& units,
                              uint8_t extraFlags = FLAG_NONE);
     void insertExplicitAsciiAtCursor(char c);
+    bool tryPromotePrecedingAsciiPunctuation(char nextAscii);
     void reabsorbTrailingRomajiPrefix();
     void updateInputtingSuggestions();
     void syncForcedBoundaries();
+    int totalConvertedChars() const noexcept;
+    int segmentIndexForCursorPos(int cursorPos) const noexcept;
+    void clampCursorToFocusedSegment() noexcept;
+    void syncFocusedSegmentFromCursor(bool rebuildCandidates);
     void reconvertInStage2();
     void resegmentFromFocused(int chosenCharLen, const std::string& chosenWord);
     void buildSegmentCandidateList();
@@ -113,6 +124,7 @@ private:
     bool stage1FromPending_       = false;
     bool singleKanjiExpanded_ = false;
     int  charPos_             = 0;
+    int  cursor_char_pos_     = 0;
     int  selectedIndex_       = 0;
     int  focusedSegmentIndex_ = 0;
 

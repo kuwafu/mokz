@@ -34,6 +34,26 @@ public:
         return true;
     }
 
+    static bool isAsciiAlphaNum(char c) noexcept {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+    }
+
+    // Issue #17: '.' または ',' が「直前と直後の両方が英数字で挟まれる」条件を満たさない位置に
+    // 1 つでも出現するか判定する（文末の "github." / "githubni." / "Python," や日本語混在長文を検出）。
+    static bool hasUnenclosedAsciiPunct(std::string_view raw) noexcept {
+        for (size_t i = 0; i < raw.size(); ++i) {
+            if (raw[i] == '.' || raw[i] == ',') {
+                const bool enclosed =
+                    (i > 0 && i + 1 < raw.size() &&
+                     isAsciiAlphaNum(raw[i - 1]) && isAsciiAlphaNum(raw[i + 1]));
+                if (!enclosed) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     static bool isIdentifierLike(std::string_view raw) noexcept {
         if (raw.size() < 2) return false;
         bool hasAlpha = false;
@@ -87,6 +107,7 @@ public:
         static constexpr std::string_view kPrefixes[] = {
             "に", "の", "で", "を", "は", "が", "と", "へ", "も", "か", "や", "よ", "ね", "な",
             "だ", "です", "から", "まで", "より", "だけ", "など", "する", "し", "さ", "せ",
+            "。", "、",
         };
         for (const auto p : kPrefixes) {
             if (kana.size() >= p.size() && kana.compare(0, p.size(), p) == 0) {
@@ -153,7 +174,8 @@ public:
         for (char c : fullRaw) {
             if (c >= 'A' && c <= 'Z') { hasUpper = true; break; }
         }
-        const bool isIdent = isIdentifierLike(fullRaw);
+        const bool unenclosedPunct = hasUnenclosedAsciiPunct(fullRaw);
+        const bool isIdent = !unenclosedPunct && isIdentifierLike(fullRaw);
 
         // en_dict 未ロードかつ英文連続入力でも識別子でもない場合は v1 完全互換（LikelyJapanese）
         if (!hasEnDict && !lastCommitWasAsciiSpace && !isIdent) {
@@ -235,7 +257,7 @@ public:
         }
 
         // 3. 連続英文入力中（直前確定が半角英字＋スペース: "I use mokz " 等）
-        if (lastCommitWasAsciiSpace) {
+        if (lastCommitWasAsciiSpace && !unenclosedPunct) {
             res.intent             = InputIntent::LikelyEnglish;
             res.displayText        = fullRaw;
             res.commitSurface      = fullRaw;
@@ -254,7 +276,7 @@ public:
         }
 
         // 5. ローマ字破綻あり（en_dict ロード時のみ有効）または大文字混入
-        if ((hasEnDict && hasBroken) || hasUpper) {
+        if (!unenclosedPunct && ((hasEnDict && hasBroken) || hasUpper)) {
             res.intent             = InputIntent::LikelyEnglish;
             res.displayText        = fullRaw;
             res.commitSurface      = fullRaw;

@@ -32,6 +32,7 @@ struct ViterbiSegment {
     std::string stemYomi;
     std::string suffixWord;
     int         candidateIndex = 0;
+    bool        isEnglishNode  = false;
 };
 
 class ViterbiEngine {
@@ -44,7 +45,8 @@ public:
         const std::string& preedit,
         const std::set<int>& forcedBoundaries = emptyIntSet(),
         const DualBufferView* dualView = nullptr,
-        const hp_ime::LeftContextView* leftCtx = nullptr)
+        const hp_ime::LeftContextView* leftCtx = nullptr,
+        bool suppressEnglish = false)
     {
         if (preedit.empty() || !runtime.enginesReady()) {
             return {};
@@ -84,6 +86,7 @@ public:
         // SpanKind::Ascii として途中分断せず、明示的 FLAG_EXPLICIT_ASCII（Shift 一時英字等）のみ
         // SpanKind::Ascii として扱う。
         auto isHardAsciiChar = [&](int idx) noexcept {
+            if (suppressEnglish) return false;
             const uint32_t cp = codepoints[static_cast<size_t>(idx)];
             if (!isAsciiTokenChar(cp)) return false;
             if (hasValidDual) {
@@ -153,7 +156,8 @@ public:
                     const int engEnd   = span.startChar + engChars;
                     result.push_back(ViterbiSegment{
                         span.startChar, engEnd,
-                        splitRes.englishPart, splitRes.englishPart, splitRes.englishPart, ""
+                        splitRes.englishPart, splitRes.englishPart, splitRes.englishPart, "",
+                        0, KanaUtils::hasAsciiAlpha(splitRes.englishPart)
                     });
 
                     auto kanaSegs = convertKanaSpan(runtime, ws, splitRes.kanaPart, engEnd, {}, nullptr, leftCtx);
@@ -185,7 +189,8 @@ public:
 
                 result.push_back(ViterbiSegment{
                     span.startChar, span.endChar,
-                    spanText, spanText, spanText, ""
+                    spanText, spanText, spanText, "",
+                    0, KanaUtils::hasAsciiAlpha(spanText)
                 });
                 continue;
             }
@@ -207,7 +212,7 @@ public:
 
             auto kanaSegs = convertKanaSpan(
                 runtime, ws, spanText, span.startChar, localFb,
-                hasValidDual ? dualView : nullptr, leftCtx);
+                (hasValidDual && !suppressEnglish) ? dualView : nullptr, leftCtx, suppressEnglish);
             for (auto& seg : kanaSegs) {
                 result.push_back(std::move(seg));
             }
@@ -223,7 +228,8 @@ public:
         size_t topN,
         std::vector<std::string>& outCandidates,
         const DualBufferView* dualView = nullptr,
-        const hp_ime::LeftContextView* leftCtx = nullptr)
+        const hp_ime::LeftContextView* leftCtx = nullptr,
+        bool suppressEnglish = false)
     {
         outCandidates.clear();
         if (yomi.empty() || !runtime.enginesReady() || topN == 0) return;
@@ -231,13 +237,13 @@ public:
         const size_t requestN = std::max<size_t>(topN, 16);
         std::vector<std::string> cands;
         std::vector<int32_t> costs;
-        hp_ime::EnAlignmentMeta alignMetaBuf[hp_ime::Stage1Engine::kMaxChars];
         hp_ime::EnAlignmentView alignView{};
         const hp_ime::EnAlignmentView* alignPtr = nullptr;
-        if (dualView != nullptr && dualView->kanaCharCount() > 0 &&
+        if (!suppressEnglish && dualView != nullptr && dualView->kanaCharCount() > 0 &&
             dualView->kanaCharCount() <= hp_ime::Stage1Engine::kMaxChars &&
             dualView->kanaText() == yomi) {
             const size_t n = dualView->kanaCharCount();
+            auto* alignMetaBuf = ws.fallback().alignMetaBuf;
             for (size_t i = 0; i < n; ++i) {
                 const auto& m = dualView->metaAt(i);
                 alignMetaBuf[i] = {m.raw_start, m.raw_end, m.flags};
@@ -246,7 +252,8 @@ public:
             alignPtr  = &alignView;
         }
         try {
-            runtime.stage1().decodeTopN(ws.stage1(), yomi, requestN, cands, &costs, nullptr, nullptr, alignPtr);
+            runtime.stage1().decodeTopN(ws.stage1(), yomi, requestN, cands, &costs, nullptr, nullptr,
+                                        alignPtr, suppressEnglish);
         } catch (...) {
             return;
         }
@@ -319,7 +326,8 @@ private:
         int baseCharOffset,
         const std::vector<int>& fbVec,
         const DualBufferView* dualView = nullptr,
-        const hp_ime::LeftContextView* leftCtx = nullptr)
+        const hp_ime::LeftContextView* leftCtx = nullptr,
+        bool suppressEnglish = false)
     {
         std::vector<size_t> charOffsets;
         for (size_t i = 0; i <= preedit.size(); ++i) {
@@ -353,12 +361,12 @@ private:
         };
 
         // DualBufferView の該当スパン区間をゼロヒープで hp_ime::EnAlignmentView へ射影
-        hp_ime::EnAlignmentMeta alignMetaBuf[hp_ime::Stage1Engine::kMaxChars];
         hp_ime::EnAlignmentView alignView{};
         const hp_ime::EnAlignmentView* alignPtr = nullptr;
-        if (dualView != nullptr && baseCharOffset >= 0 &&
+        if (!suppressEnglish && dualView != nullptr && baseCharOffset >= 0 &&
             numChars <= hp_ime::Stage1Engine::kMaxChars &&
             static_cast<size_t>(baseCharOffset) + numChars <= dualView->kanaCharCount()) {
+            auto* alignMetaBuf = ws.fallback().alignMetaBuf;
             for (size_t i = 0; i < numChars; ++i) {
                 const auto& m = dualView->metaAt(static_cast<size_t>(baseCharOffset) + i);
                 uint8_t fl = m.flags;
@@ -372,7 +380,8 @@ private:
         std::vector<std::string> cands;
         std::vector<int32_t> costs;
         std::vector<std::vector<hp_ime::WordSegment>> segLists;
-        runtime.stage1().decodeTopN(ws.stage1(), preedit, 16, cands, &costs, &fbVec, &segLists, alignPtr);
+        runtime.stage1().decodeTopN(ws.stage1(), preedit, 16, cands, &costs, &fbVec, &segLists,
+                                    alignPtr, suppressEnglish);
         if (cands.empty()) return makeFallback();
 
         attachHistoryFeatures(runtime, ws.stage1(), preedit, cands);
@@ -415,6 +424,7 @@ private:
             std::string stemYomi;
             std::string suffixWord;
             POS         pos;
+            bool        isEnglishNode = false;
         };
 
         std::vector<RawSegment> rawSegments;
@@ -432,8 +442,9 @@ private:
                 }
                 std::string surface = seg.surface.empty() ? yomi : seg.surface;
                 const POS pos = classifyWord(surface, yomi);
+                const bool isEn = ((seg.flags & hp_ime::kBeamFlagEnglish) != 0u);
                 rawSegments.push_back(RawSegment{
-                    startChar, endChar, std::move(surface), yomi, yomi, "", pos
+                    startChar, endChar, std::move(surface), yomi, yomi, "", pos, isEn
                 });
             }
         }
@@ -485,6 +496,7 @@ private:
                     if (back.pos == POS_PREFIX) {
                         back.pos = seg.pos;
                     }
+                    back.isEnglishNode = back.isEnglishNode || seg.isEnglishNode;
                     merged = true;
                 }
             }
@@ -592,7 +604,8 @@ private:
                 baseCharOffset + chunk.startChar,
                 baseCharOffset + chunk.endChar,
                 std::move(chunk.word), std::move(chunk.yomi),
-                std::move(chunk.stemYomi), std::move(chunk.suffixWord)
+                std::move(chunk.stemYomi), std::move(chunk.suffixWord),
+                0, chunk.isEnglishNode
             });
         }
 

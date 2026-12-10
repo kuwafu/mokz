@@ -43,6 +43,7 @@ struct WordSegment {
     uint16_t left_pos_id;
     uint16_t right_pos_id;
     int32_t cost;
+    uint8_t flags = 0; // kBeamFlagEnglish / kBeamFlagBioOov
 };
 
 static constexpr uint8_t kBeamFlagEnglish = 0x01u;
@@ -68,14 +69,28 @@ static_assert(sizeof(BeamNode) == 32, "BeamNode must be 32 bytes for cache effic
 // メンバ変数の arena_[8192] (256 KiB) をここへ分離することで、
 // スタックオーバーフロー防止と Stage1Engine の完全な const / スレッド安全化を実現する。
 struct Stage1Workspace {
-    static constexpr size_t kMaxChars      = 120;
-    static constexpr size_t kMaxArenaNodes = 8192;
-    static constexpr size_t kBucketCap     = 96;
+    static constexpr size_t kMaxChars        = 120;
+    static constexpr size_t kMaxArenaNodes   = 8192;
+    static constexpr size_t kBucketCap       = 96;
+    static constexpr size_t kMaxExactRefs    = 256;
+    static constexpr size_t kFallbackTextCap = 1024;
+
+    struct ExactTokRef {
+        uint32_t tok_idx;
+        int16_t  cost;
+    };
 
     alignas(64) BeamNode arena[kMaxArenaNodes];
     alignas(64) BeamNode buckets[kMaxChars + 1][kBucketCap];
     BioTaggerWorkspace      bio_ws;
     Stage1CandidateFeatures cand_features[kMaxRankCandidates];
+    ExactTokRef             exact_tok_buf[kMaxExactRefs];
+    char                    fallback_text_buf[kFallbackTextCap];
+    size_t                  fallback_char_offsets[kMaxChars + 1];
+    uint16_t                fallback_active_start[kMaxChars + 1];
+    uint16_t                fallback_active_count[kMaxChars + 1];
+    uint16_t                fallback_bucket_sz[kMaxChars + 1];
+    int32_t                 fallback_node_chain[kMaxChars];
     size_t                  cand_feature_count = 0;
     size_t                  arena_size         = 0;
     uint64_t                bio_invoke_count   = 0; // BIO Tagger 発動回数カウンタ（テスト検証用）
@@ -517,7 +532,8 @@ public:
         std::vector<int32_t>* out_costs = nullptr,
         const std::vector<int>* forced_boundaries = nullptr,
         std::vector<std::vector<WordSegment>>* out_segments = nullptr,
-        const EnAlignmentView* align = nullptr
+        const EnAlignmentView* align = nullptr,
+        bool suppress_english = false
     ) const {
         if (out_segments) out_segments->clear();
         if (out_costs) out_costs->clear();
@@ -539,7 +555,7 @@ public:
         char_offsets[n_chars] = yomi.size();
         if (n_chars == 0) return;
 
-        const bool has_valid_align = (align != nullptr && align->isValid() &&
+        const bool has_valid_align = (!suppress_english && align != nullptr && align->isValid() &&
                                       align->meta_count == static_cast<size_t>(n_chars));
         const bool use_en_dict     = (en_hdr_ != nullptr && has_valid_align);
         const bool can_use_bio     = (bio_tagger_.isInitialized() && has_valid_align);
@@ -646,10 +662,18 @@ public:
                                            : static_cast<char>(ch);
                     }
 
+                    auto isRawAlphaNum = [](char ch) noexcept {
+                        return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                               (ch >= '0' && ch <= '9');
+                    };
+                    const bool enclosedDotBoundary =
+                        (raw_start >= 2 && align->raw_ascii[raw_start - 1] == '.' &&
+                         isRawAlphaNum(align->raw_ascii[raw_start - 2]) &&
+                         isRawAlphaNum(align->raw_ascii[raw_start]));
                     const bool explicit_en_boundary =
                         (align->raw_ascii[raw_start] >= 'A' && align->raw_ascii[raw_start] <= 'Z') ||
-                        (raw_start > 0 && (align->raw_ascii[raw_start - 1] == '.' ||
-                                           align->raw_ascii[raw_start - 1] == '-' ||
+                        enclosedDotBoundary ||
+                        (raw_start > 0 && (align->raw_ascii[raw_start - 1] == '-' ||
                                            align->raw_ascii[raw_start - 1] == '_' ||
                                            align->raw_ascii[raw_start - 1] == '/' ||
                                            align->raw_ascii[raw_start - 1] == '+'));
@@ -1016,6 +1040,14 @@ public:
                         break;
                     }
                 }
+                if (p_idx < 0 && b_cnt > 0) {
+                    const std::string_view ch_sv(
+                        yomi.data() + char_offsets[pos],
+                        char_offsets[pos + 1] - char_offsets[pos]);
+                    if (ch_sv == "。" || ch_sv == "、" || ch_sv == "." || ch_sv == ",") {
+                        p_idx = static_cast<int32_t>(b_start);
+                    }
+                }
                 if (p_idx >= 0) {
                     const uint8_t next_depth = static_cast<uint8_t>(
                         ws.arena[p_idx].depth < 254 ? ws.arena[p_idx].depth + 1 : 254);
@@ -1256,6 +1288,7 @@ public:
                         WordSegment seg;
                         seg.start_char  = bn.start_char;
                         seg.char_length = bn.end_char - bn.start_char;
+                        seg.flags       = bn.flags;
                         seg.yomi = std::string(yomi.substr(
                             char_offsets[bn.start_char],
                             char_offsets[bn.end_char] - char_offsets[bn.start_char]));
@@ -1345,6 +1378,279 @@ public:
         std::vector<int32_t>& out_costs
     ) const {
         decodeTopN(ws, yomi, top_n, out_candidates, &out_costs);
+    }
+
+    // Issue #20: ゼロヒープ・固定長ワークスペースで MARISA-Trie 完全一致の上位表記を返す
+    size_t exactLookupTokensFixed(
+        Stage1Workspace& ws,
+        std::string_view yomi,
+        std::string_view* out_surfaces,
+        size_t max_out
+    ) const noexcept {
+        if (yomi.empty() || !isInitialized() || out_surfaces == nullptr || max_out == 0) {
+            return 0;
+        }
+        try {
+            marisa::Agent agent;
+            agent.set_query(yomi.data(), yomi.size());
+            if (!trie_.lookup(agent)) return 0;
+
+            const size_t kid = agent.key().id();
+            const uint32_t t_start = token_offsets_[kid];
+            const uint32_t t_end   = token_offsets_[kid + 1];
+            if (t_end <= t_start) return 0;
+
+            size_t ref_cnt = 0;
+            for (uint32_t ti = t_start; ti < t_end && ref_cnt < Stage1Workspace::kMaxExactRefs; ++ti) {
+                const WordToken& tok = tokens_[ti];
+                const char* surf = str_pool_ + tok.string_offset;
+                if (!surf || !*surf) continue;
+                ws.exact_tok_buf[ref_cnt++] = {ti, tok.cost};
+            }
+            if (ref_cnt == 0) return 0;
+
+            // コスト昇順（安定化のため同コストは tok_idx 昇順）
+            std::sort(ws.exact_tok_buf, ws.exact_tok_buf + ref_cnt,
+                      [](const Stage1Workspace::ExactTokRef& a, const Stage1Workspace::ExactTokRef& b) noexcept {
+                          if (a.cost != b.cost) return a.cost < b.cost;
+                          return a.tok_idx < b.tok_idx;
+                      });
+
+            size_t out_cnt = 0;
+            for (size_t i = 0; i < ref_cnt && out_cnt < max_out; ++i) {
+                const WordToken& tok = tokens_[ws.exact_tok_buf[i].tok_idx];
+                const std::string_view sv(str_pool_ + tok.string_offset);
+                if (sv.empty()) continue;
+                bool dup = false;
+                for (size_t j = 0; j < out_cnt; ++j) {
+                    if (out_surfaces[j] == sv) { dup = true; break; }
+                }
+                if (!dup) {
+                    out_surfaces[out_cnt++] = sv;
+                }
+            }
+            return out_cnt;
+        } catch (...) {
+            return 0;
+        }
+    }
+
+    // Issue #20: 英語ノード注入を抑止し、MARISA-Trie + KenLM のみでゼロヒープ日本語 Top-N 候補を生成する。
+    // 戻り値の string_view は ws.fallback_text_buf 内部を指す（次回同ワークスペース使用まで有効）。
+    size_t decodeTopNJapaneseFixed(
+        Stage1Workspace& ws,
+        std::string_view yomi,
+        size_t max_out,
+        std::string_view* out_views
+    ) const noexcept {
+        if (yomi.empty() || !isInitialized() || out_views == nullptr || max_out == 0) {
+            return 0;
+        }
+        try {
+            int n_chars = 0;
+            for (size_t i = 0; i < yomi.size() && n_chars < static_cast<int>(kMaxChars);) {
+                ws.fallback_char_offsets[n_chars++] = i;
+                const unsigned char c = static_cast<unsigned char>(yomi[i]);
+                const size_t step = ((c & 0x80) == 0) ? 1
+                                  : ((c & 0xE0) == 0xC0) ? 2
+                                  : ((c & 0xF0) == 0xE0) ? 3 : 4;
+                i += std::min(step, yomi.size() - i);
+            }
+            ws.fallback_char_offsets[n_chars] = yomi.size();
+            if (n_chars == 0) return 0;
+
+            ws.arena_size = 0;
+            std::memset(ws.fallback_active_start, 0, static_cast<size_t>(n_chars + 1) * sizeof(uint16_t));
+            std::memset(ws.fallback_active_count, 0, static_cast<size_t>(n_chars + 1) * sizeof(uint16_t));
+            std::memset(ws.fallback_bucket_sz, 0, static_cast<size_t>(n_chars + 1) * sizeof(uint16_t));
+
+            ws.arena[ws.arena_size++] = BeamNode{
+                UINT32_MAX, -1, 0, {bos_hash_, bos_hash_, bos_hash_}, 0, 0, 0, 0, 0, 0, 0
+            };
+            ws.fallback_active_start[0] = 0;
+            ws.fallback_active_count[0] = 1;
+
+            marisa::Agent agent;
+
+            auto push_to_bucket = [&](int end_char, const BeamNode& cand_node) noexcept {
+                uint16_t& sz = ws.fallback_bucket_sz[end_char];
+                if (sz < kBucketCap) {
+                    ws.buckets[end_char][sz++] = cand_node;
+                } else {
+                    uint16_t worst_i = 0;
+                    for (uint16_t k = 1; k < kBucketCap; ++k) {
+                        if (ws.buckets[end_char][k].cum_cost > ws.buckets[end_char][worst_i].cum_cost) {
+                            worst_i = k;
+                        }
+                    }
+                    if (cand_node.cum_cost < ws.buckets[end_char][worst_i].cum_cost) {
+                        ws.buckets[end_char][worst_i] = cand_node;
+                    }
+                }
+            };
+
+            for (int pos = 0; pos < n_chars; ++pos) {
+                if (pos > 0 && ws.fallback_bucket_sz[pos] > 0) {
+                    finalizePositionBeam(ws, ws.buckets[pos], ws.fallback_bucket_sz[pos], pos,
+                                         ws.fallback_active_start[pos], ws.fallback_active_count[pos],
+                                         nullptr);
+                }
+
+                const uint16_t b_start = ws.fallback_active_start[pos];
+                const uint16_t b_cnt   = ws.fallback_active_count[pos];
+                if (b_cnt == 0) continue;
+
+                const char* prefix_ptr  = yomi.data() + ws.fallback_char_offsets[pos];
+                const size_t prefix_len = yomi.size() - ws.fallback_char_offsets[pos];
+
+                agent.set_query(prefix_ptr, prefix_len);
+                bool matched_any = false;
+                while (trie_.common_prefix_search(agent)) {
+                    const size_t match_bytes = agent.key().length();
+                    int end_char = pos + 1;
+                    while (end_char <= n_chars &&
+                           ws.fallback_char_offsets[end_char] < ws.fallback_char_offsets[pos] + match_bytes) {
+                        ++end_char;
+                    }
+                    if (end_char > n_chars ||
+                        ws.fallback_char_offsets[end_char] != ws.fallback_char_offsets[pos] + match_bytes) {
+                        continue;
+                    }
+                    matched_any = true;
+
+                    const size_t kid       = agent.key().id();
+                    const uint32_t t_start = token_offsets_[kid];
+                    const uint32_t t_total = token_offsets_[kid + 1] - t_start;
+                    const uint32_t t_limit = std::min<uint32_t>(t_total, static_cast<uint32_t>(kMaxTokensPerSlice));
+
+                    for (uint32_t ti = 0; ti < t_limit; ++ti) {
+                        const uint32_t tok_idx = t_start + ti;
+                        const WordToken& tok   = tokens_[tok_idx];
+                        const int char_len     = end_char - pos;
+                        const std::string_view surf(str_pool_ + tok.string_offset);
+                        const int32_t tok_eff_cost = static_cast<int32_t>(tok.cost) +
+                                                     shortTokenPenalty(surf, char_len, tok.cost);
+
+                        int32_t best_c1 = kInfCost, best_c2 = kInfCost;
+                        int32_t best_p1 = -1,       best_p2 = -1;
+                        for (uint16_t bi = 0; bi < b_cnt; ++bi) {
+                            const int32_t p_idx  = static_cast<int32_t>(b_start + bi);
+                            const BeamNode& prev = ws.arena[p_idx];
+                            const int32_t c = prev.cum_cost +
+                                              getPosCost(prev.right_pos_id, tok.left_pos_id) +
+                                              tok_eff_cost;
+                            if (c < best_c1) {
+                                best_c2 = best_c1; best_p2 = best_p1;
+                                best_c1 = c;       best_p1 = p_idx;
+                            } else if (c < best_c2) {
+                                best_c2 = c;       best_p2 = p_idx;
+                            }
+                        }
+
+                        if (best_p1 >= 0) {
+                            const uint8_t d1 = static_cast<uint8_t>(
+                                ws.arena[best_p1].depth < 254 ? ws.arena[best_p1].depth + 1 : 254);
+                            push_to_bucket(end_char, BeamNode{
+                                tok_idx, best_p1, best_c1, {0, 0, 0},
+                                tok.right_pos_id, static_cast<uint8_t>(pos), static_cast<uint8_t>(end_char),
+                                d1, 0, 0, 0
+                            });
+                        }
+                        if (ti < 3 && best_p2 >= 0 && best_c2 < best_c1 + 1200) {
+                            const uint8_t d2 = static_cast<uint8_t>(
+                                ws.arena[best_p2].depth < 254 ? ws.arena[best_p2].depth + 1 : 254);
+                            push_to_bucket(end_char, BeamNode{
+                                tok_idx, best_p2, best_c2, {0, 0, 0},
+                                tok.right_pos_id, static_cast<uint8_t>(pos), static_cast<uint8_t>(end_char),
+                                d2, 0, 0, 0
+                            });
+                        }
+                    }
+                }
+
+                if (!matched_any && ws.fallback_bucket_sz[pos + 1] == 0) {
+                    const int32_t p_idx = static_cast<int32_t>(b_start);
+                    const uint8_t d = static_cast<uint8_t>(
+                        ws.arena[p_idx].depth < 254 ? ws.arena[p_idx].depth + 1 : 254);
+                    ws.fallback_bucket_sz[pos + 1] = 1;
+                    ws.buckets[pos + 1][0] = BeamNode{
+                        UINT32_MAX, p_idx, ws.arena[p_idx].cum_cost + 18000, {0, 0, 0},
+                        0, static_cast<uint8_t>(pos), static_cast<uint8_t>(pos + 1),
+                        d, 0, 0, 0
+                    };
+                }
+            }
+
+            if (ws.fallback_bucket_sz[n_chars] > 0) {
+                finalizePositionBeam(ws, ws.buckets[n_chars], ws.fallback_bucket_sz[n_chars], n_chars,
+                                     ws.fallback_active_start[n_chars], ws.fallback_active_count[n_chars],
+                                     nullptr);
+            }
+
+            const uint16_t f_start = ws.fallback_active_start[n_chars];
+            const uint16_t f_cnt   = ws.fallback_active_count[n_chars];
+            if (f_cnt == 0) return 0;
+
+            struct ScoredPath {
+                int32_t total_cost;
+                int32_t node_idx;
+            };
+            ScoredPath finals[kBeamWidth];
+            for (uint16_t i = 0; i < f_cnt; ++i) {
+                const int32_t idx = static_cast<int32_t>(f_start + i);
+                finals[i] = {ws.arena[idx].cum_cost + getPosCost(ws.arena[idx].right_pos_id, 0), idx};
+            }
+            std::sort(finals, finals + f_cnt, [](const ScoredPath& a, const ScoredPath& b) noexcept {
+                return a.total_cost < b.total_cost;
+            });
+
+            size_t out_cnt  = 0;
+            size_t text_pos = 0;
+            for (uint16_t i = 0; i < f_cnt && out_cnt < max_out; ++i) {
+                int p_len = 0;
+                int32_t cur = finals[i].node_idx;
+                while (cur > 0 && p_len < static_cast<int>(kMaxChars)) {
+                    ws.fallback_node_chain[p_len++] = cur;
+                    cur = ws.arena[cur].prev_node_idx;
+                }
+                const size_t cand_start = text_pos;
+                bool overflow = false;
+                for (int k = p_len - 1; k >= 0; --k) {
+                    const BeamNode& n = ws.arena[ws.fallback_node_chain[k]];
+                    std::string_view piece;
+                    if (n.token_idx == UINT32_MAX) {
+                        piece = yomi.substr(
+                            ws.fallback_char_offsets[n.start_char],
+                            ws.fallback_char_offsets[n.end_char] - ws.fallback_char_offsets[n.start_char]);
+                    } else {
+                        piece = std::string_view(str_pool_ + tokens_[n.token_idx].string_offset);
+                    }
+                    if (text_pos + piece.size() > Stage1Workspace::kFallbackTextCap) {
+                        overflow = true;
+                        break;
+                    }
+                    std::memcpy(ws.fallback_text_buf + text_pos, piece.data(), piece.size());
+                    text_pos += piece.size();
+                }
+                if (overflow || text_pos == cand_start) {
+                    text_pos = cand_start;
+                    continue;
+                }
+                const std::string_view cand_sv(ws.fallback_text_buf + cand_start, text_pos - cand_start);
+                bool dup = false;
+                for (size_t j = 0; j < out_cnt; ++j) {
+                    if (out_views[j] == cand_sv) { dup = true; break; }
+                }
+                if (dup) {
+                    text_pos = cand_start;
+                    continue;
+                }
+                out_views[out_cnt++] = cand_sv;
+            }
+            return out_cnt;
+        } catch (...) {
+            return 0;
+        }
     }
 
     // MARISA-Trie 完全一致の全該当エントリを単体コスト昇順・重複排除して返す（単漢字・単語大放出用）

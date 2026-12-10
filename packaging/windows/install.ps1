@@ -72,6 +72,42 @@ function Copy-FileHandlingLock {
     }
 }
 
+function Set-MokzDefaultInputMethod {
+    $mokzTip = "0411:{7E4A6F10-3C8B-4D2E-9A51-8F2C4D7E1001}{7E4A6F10-3C8B-4D2E-9A51-8F2C4D7E1002}"
+
+    try {
+        if (-not (Get-Command Set-WinDefaultInputMethodOverride -ErrorAction SilentlyContinue)) {
+            Write-Host "  [警告] Set-WinDefaultInputMethodOverride が利用できない環境のため、既定の入力方式の自動設定をスキップしました。" -ForegroundColor Yellow
+            return $false
+        }
+
+        # ユーザーの言語リスト (ja-JP) に Mokz TIP が含まれていない場合は追加を試行
+        try {
+            if ((Get-Command Get-WinUserLanguageList -ErrorAction SilentlyContinue) -and
+                (Get-Command Set-WinUserLanguageList -ErrorAction SilentlyContinue)) {
+                $langList = Get-WinUserLanguageList
+                $jaLang = $langList | Where-Object { $_.LanguageTag -ieq "ja-JP" -or $_.LanguageTag -ieq "ja" } | Select-Object -First 1
+                if ($null -ne $jaLang) {
+                    if ($jaLang.InputMethodTips -notcontains $mokzTip) {
+                        $jaLang.InputMethodTips.Add($mokzTip)
+                        Set-WinUserLanguageList -LanguageList $langList -Force -ErrorAction Stop
+                    }
+                }
+            }
+        } catch {
+            Write-Host "  [警告] ユーザー言語リストへの Mokz TIP 追加に失敗しました（既定の上書き設定は続行します）: $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+
+        Set-WinDefaultInputMethodOverride -InputTip $mokzTip -ErrorAction Stop
+        Write-Host "  既定の入力方式を Mokz Japanese IME に設定しました。" -ForegroundColor Green
+        return $true
+    } catch {
+        Write-Host "  [警告] 既定の入力方式の自動設定に失敗しました（インストール自体は正常完了します）: $($_.Exception.Message)" -ForegroundColor Yellow
+        Write-Host "  [補足] 再起動後に MS-IME へ戻る場合は、Windows の「設定 > 時刻と言語 > 入力 > 詳細なキーボード設定」から既定の入力方式に Mokz Japanese IME を選択してください。" -ForegroundColor Yellow
+        return $false
+    }
+}
+
 $exitCode = 0
 try {
     if (-not (Test-IsAdministrator)) {
@@ -92,13 +128,13 @@ try {
     Write-Host "=== Mokz Japanese IME for Windows インストール ===" -ForegroundColor Cyan
     Write-Host "インストール先: $InstallDir"
 
-    Write-Host "[1/6] 稼働中の変換サーバーを停止しています..."
+    Write-Host "[1/7] 稼働中の変換サーバーを停止しています..."
     Stop-MokzServer -CliCandidates @(
         (Join-Path $InstallDir "mokz_ipc_cli.exe"),
         (Join-Path $srcBinDir "mokz_ipc_cli.exe")
     )
 
-    Write-Host "[2/6] 実行ファイルおよび TSF DLL を配置しています..."
+    Write-Host "[2/7] 実行ファイルおよび TSF DLL を配置しています..."
     $destDataDir = Join-Path $InstallDir "data"
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     New-Item -ItemType Directory -Path $destDataDir -Force | Out-Null
@@ -122,7 +158,7 @@ try {
         }
     }
 
-    Write-Host "[3/6] 辞書・言語モデルデータを配置しています..."
+    Write-Host "[3/7] 辞書・言語モデルデータを配置しています..."
     foreach ($model in @("dict.bin", "kenlm.binary", "reranker.bin")) {
         $modelSrc = Join-Path $srcDataDir $model
         if (-not (Test-Path -LiteralPath $modelSrc)) {
@@ -145,7 +181,7 @@ try {
     & icacls.exe $InstallDir /grant "*S-1-15-2-1:(OI)(CI)(RX)" /T /C /Q 2>$null | Out-Null
     & icacls.exe $InstallDir /grant "*S-1-15-2-2:(OI)(CI)(RX)" /T /C /Q 2>$null | Out-Null
 
-    Write-Host "[4/6] レジストリ設定および自動起動を登録しています..."
+    Write-Host "[4/7] レジストリ設定および自動起動を登録しています..."
     $serverExe = Join-Path $InstallDir "mokz_server.exe"
     New-Item -Path "HKLM:\SOFTWARE\Mokz" -Force | Out-Null
     Set-ItemProperty -Path "HKLM:\SOFTWARE\Mokz" -Name "ServerPath" -Value $serverExe -Type String
@@ -156,7 +192,7 @@ try {
     }
     Set-ItemProperty -Path $runKey -Name "MokzServer" -Value "`"$serverExe`"" -Type String
 
-    Write-Host "[5/6] TSF TIP DLL (x64 / x86) を登録しています..."
+    Write-Host "[5/7] TSF TIP DLL (x64 / x86) を登録しています..."
     $regsvr64 = Join-Path $env:SystemRoot "System32\regsvr32.exe"
     $dll64 = Join-Path $InstallDir "mokz_tsf_x64.dll"
     $p64 = Start-Process -FilePath $regsvr64 -ArgumentList @("/s", "`"$dll64`"") -Wait -PassThru
@@ -173,7 +209,10 @@ try {
         }
     }
 
-    Write-Host "[6/6] 変換サーバーを起動しています..."
+    Write-Host "[6/7] 既定の入力方式 (既定の IME) を Mokz Japanese IME に設定しています..."
+    $defaultImeSet = Set-MokzDefaultInputMethod
+
+    Write-Host "[7/7] 変換サーバーを起動しています..."
     $cliExe = Join-Path $InstallDir "mokz_ipc_cli.exe"
     $started = $false
     try {
@@ -209,7 +248,11 @@ try {
     } else {
         Write-Host "  変換サーバーは初回入力時または次回サインイン時に自動起動します。" -ForegroundColor Yellow
     }
-    Write-Host "  タスクバーの言語切替または Win + Space で「Mokz Japanese IME」を選択してください。"
+    if ($defaultImeSet) {
+        Write-Host "  既定の入力方式設定: OK (再起動後も Mokz Japanese IME が維持されます)" -ForegroundColor Green
+    } else {
+        Write-Host "  タスクバーの言語切替または Win + Space で「Mokz Japanese IME」を選択してください。"
+    }
     if ($hadLocked) {
         Write-Host "  ※ インストール前から起動していたアプリに最新 DLL を反映するには、該当アプリを再起動してください。" -ForegroundColor Yellow
     }

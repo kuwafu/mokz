@@ -388,7 +388,7 @@ MOKZ_TEST(CompositionPreservingImeModeToggleInServer) {
                                   KeyEventRequest{sid, KeyEvent{KeyCode::Space, kModNone, 0}}, resp));
         EXPECT_EQ(resp.snapshot.mode, ImeMode::ConvertStage2);
         EXPECT_EQ(resp.snapshot.activeSegmentIndex, 0u);
-        EXPECT_EQ(resp.snapshot.preeditCursorByte, static_cast<std::uint32_t>(joinPreedit(resp.snapshot).size()));
+        EXPECT_EQ(resp.snapshot.preeditCursorByte, 0u);
 
         EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::CommitAction, reqId++,
                                   CommitActionRequest{sid, CommitActionKind::SetImeClose}, resp));

@@ -225,12 +225,8 @@ PreeditLayout buildPreeditLayout(const mokz::SessionOutput& out) {
         return layout;
     }
 
-    if (out.mode != mokz::ImeMode::INPUTTING) {
-        // 変換中（CONVERT_STAGE1/2）は Fcitx5 / TSF と揃えて縦棒キャレットを末尾へ固定
-        layout.cursorChar = layout.totalChars;
-        return layout;
-    }
-
+    // Issue #19: 入力中・変換中とも MokzSession が返す preeditCursorByte (cursor_char_pos_ 同期済み)
+    // をそのまま縦棒キャレット文字位置として IBus へ渡す。
     std::size_t targetByte = static_cast<std::size_t>(
         std::clamp(out.preeditCursorByte, 0, static_cast<int>(layout.text.size())));
     while (targetByte > 0 &&

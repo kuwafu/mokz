@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -30,6 +31,128 @@ public:
 
     RomajiConverter() {
         initTable();
+    }
+
+    // ゼロヒープ・固定長バッファで生 ASCII 列をローマ字→かな強制変換する（Issue #20 フォールバック用）。
+    // 戻り値は outBuf へ書き込んだバイト数（outCap を超えない）。
+    static size_t convertAsciiToKanaFixed(
+        std::string_view rawAscii,
+        char* outBuf,
+        size_t outCap) noexcept
+    {
+        if (rawAscii.empty() || outBuf == nullptr || outCap == 0) {
+            return 0;
+        }
+        const RomajiConverter& shared = sharedInstance();
+        size_t outLen = 0;
+        auto appendBytes = [&](std::string_view sv) noexcept {
+            if (sv.empty() || outLen >= outCap) return;
+            const size_t n = std::min(sv.size(), outCap - outLen);
+            std::memcpy(outBuf + outLen, sv.data(), n);
+            outLen += n;
+        };
+
+        char pend[16];
+        size_t pendLen = 0;
+
+        auto eraseFront = [&](size_t count) noexcept {
+            if (count >= pendLen) {
+                pendLen = 0;
+                return;
+            }
+            std::memmove(pend, pend + count, pendLen - count);
+            pendLen -= count;
+        };
+
+        auto lookupExact = [&](std::string_view sv) noexcept -> std::string_view {
+            for (const auto& entry : shared.sortedTable_) {
+                if (entry.first == sv) return entry.second;
+            }
+            return {};
+        };
+
+        auto isPrefixView = [&](std::string_view sv) noexcept -> bool {
+            if (sv.empty()) return false;
+            for (const auto& entry : shared.sortedTable_) {
+                if (entry.first.size() > sv.size() &&
+                    entry.first.compare(0, sv.size(), sv) == 0) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        for (char rawC : rawAscii) {
+            const unsigned char uc = static_cast<unsigned char>(rawC);
+            const char lowerC = (uc >= 'A' && uc <= 'Z')
+                                    ? static_cast<char>(uc - 'A' + 'a')
+                                    : static_cast<char>(uc);
+            if (pendLen >= sizeof(pend)) {
+                appendBytes(std::string_view(pend, 1));
+                eraseFront(1);
+            }
+            pend[pendLen++] = lowerC;
+
+            while (pendLen > 0) {
+                const std::string_view pView(pend, pendLen);
+                const std::string_view exact = lookupExact(pView);
+                if (!exact.empty()) {
+                    appendBytes(exact);
+                    pendLen = 0;
+                    break;
+                }
+
+                if (isDoubleConsonantAt(pView)) {
+                    appendBytes("っ");
+                    eraseFront(1);
+                    continue;
+                }
+
+                if (isNBeforeNonVowelAt(pView)) {
+                    appendBytes("ん");
+                    eraseFront(pend[1] == '\'' ? 2u : 1u);
+                    continue;
+                }
+
+                if (isPrefixView(pView)) {
+                    break;
+                }
+
+                bool hasResolvableSuffix = false;
+                bool hasPrefixSuffix     = false;
+                for (size_t i = 1; i < pendLen; ++i) {
+                    const std::string_view sub(pend + i, pendLen - i);
+                    if (!lookupExact(sub).empty() ||
+                        isDoubleConsonantAt(sub) ||
+                        isNBeforeNonVowelAt(sub)) {
+                        hasResolvableSuffix = true;
+                        break;
+                    }
+                    if (isPrefixView(sub)) {
+                        hasPrefixSuffix = true;
+                    }
+                }
+                if (!hasResolvableSuffix && hasPrefixSuffix) {
+                    break;
+                }
+
+                appendBytes(std::string_view(pend, 1));
+                eraseFront(1);
+            }
+        }
+
+        // Flush remaining pending characters
+        if (pendLen > 0) {
+            const bool trailingN = (pend[pendLen - 1] == 'n');
+            const size_t literalEnd = trailingN ? (pendLen - 1) : pendLen;
+            if (literalEnd > 0) {
+                appendBytes(std::string_view(pend, literalEnd));
+            }
+            if (trailingN) {
+                appendBytes("ん");
+            }
+        }
+        return outLen;
     }
 
     FeedUnitsResult feedWithUnits(char c) {
@@ -267,9 +390,15 @@ public:
     }
 
 private:
+    static const RomajiConverter& sharedInstance() {
+        static const RomajiConverter instance;
+        return instance;
+    }
+
     std::string pending_;
     std::string pendingRaw_;
     std::unordered_map<std::string, std::string> table_;
+    std::vector<std::pair<std::string_view, std::string_view>> sortedTable_;
 
     static bool isDoubleConsonantAt(std::string_view s) noexcept {
         return s.size() >= 2 && s[0] == s[1] &&
@@ -365,6 +494,11 @@ private:
         table_["-"] = "ー"; table_[","] = "、"; table_["."] = "。";
         table_["["] = "「"; table_["]"] = "」"; table_["/"] = "・";
         table_["!"] = "！"; table_["?"] = "？"; table_["~"] = "〜";
+
+        sortedTable_.reserve(table_.size());
+        for (const auto& kv : table_) {
+            sortedTable_.emplace_back(kv.first, kv.second);
+        }
     }
 };
 

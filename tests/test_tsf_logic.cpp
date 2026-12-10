@@ -106,12 +106,18 @@ MOKZ_TEST(LocalMirrorCacheFastPathMinimizesIpc) {
     }
 
     // 2. 日本語モード ON・未変換中 (imeOpen == true, hasComposition == false):
-    //    - 非印字キー (Space/Enter/矢印/Esc/BS/F7)・ショートカット (Ctrl+C/Alt+Tab/Win+R) は IPC なし即通過
-    //    - 印字可能 ASCII ('a', 'A', '-', ',') は EatLocallyThenKey (OnTestKeyDown IPC 0回 -> OnKeyDown 1回)
+    //    - 非印字キー (Enter/矢印/Esc/BS/F7)・ショートカット (Ctrl+C/Alt+Tab/Win+R/Ctrl+Space) は IPC なし即通過
+    //    - 印字可能 ASCII ('a', 'A', '-', ',') および Space / Shift+Space (Issue #18) は EatLocallyThenKey
     {
         LocalMirrorState idle{true, false, ImeMode::Inputting, false};
         EXPECT_EQ(classifyKeyEvent(idle, RawKeyInput{kVkSpace, false, false, false, false, ' '}, outKey),
-                  KeyDecision::PassThrough);
+                  KeyDecision::EatLocallyThenKey);
+        EXPECT_EQ(outKey, (KeyEvent{KeyCode::Space, kModNone, 0}));
+        EXPECT_EQ(classifyKeyEvent(idle, RawKeyInput{kVkSpace, true, false, false, false, ' '}, outKey),
+                  KeyDecision::EatLocallyThenKey);
+        EXPECT_EQ(outKey, (KeyEvent{KeyCode::Space, kModShift, 0}));
+        EXPECT_EQ(classifyKeyEvent(idle, RawKeyInput{kVkSpace, false, true, false, false, ' '}, outKey),
+                  KeyDecision::PassThrough); // Ctrl+Space
         EXPECT_EQ(classifyKeyEvent(idle, RawKeyInput{kVkReturn, false, false, false, false, 0}, outKey),
                   KeyDecision::PassThrough);
         EXPECT_EQ(classifyKeyEvent(idle, RawKeyInput{kVkLeft, false, false, false, false, 0}, outKey),
@@ -280,8 +286,8 @@ MOKZ_TEST(PreeditCaretUtf16OffsetSync) {
     multi.preeditCursorByte = 999;
     EXPECT_EQ(computePreeditCaretUtf16Offset(multi), 7u);
 
-    // 変換状態（CONVERT_STAGE2）では左端文節 (activeSegmentIndex == 0) がハイライトされていても
-    // 縦棒キャレットは常にプリエディット末尾（全 UTF-16 長）へ固定されること
+    // Issue #19: 変換状態（CONVERT_STAGE2）でも末尾固定せず preeditCursorByte に同期した
+    // UTF-16 縦棒キャレット位置を返すこと
     SessionSnapshot conv;
     conv.mode               = ImeMode::ConvertStage2;
     conv.hasComposition     = true;
@@ -291,11 +297,12 @@ MOKZ_TEST(PreeditCaretUtf16OffsetSync) {
         {"良い", PreeditStyle::Underline},
         {"天気", PreeditStyle::Underline},
     };
-    conv.preeditCursorByte = 21; // "今日は良い天気" = 7文字 × 3バイト
+    conv.preeditCursorByte = 21; // "今日は良い天気" = 7文字 × 3バイト (末尾)
     EXPECT_EQ(computePreeditCaretUtf16Offset(conv), 7u);
-    // 仮に preeditCursorByte が先頭側を指していても変換モードでは末尾へ固定される
-    conv.preeditCursorByte = 0;
-    EXPECT_EQ(computePreeditCaretUtf16Offset(conv), 7u);
+    conv.preeditCursorByte = 9; // "今日は" 末尾 / "良い" 先頭 = 3文字
+    EXPECT_EQ(computePreeditCaretUtf16Offset(conv), 3u);
+    conv.preeditCursorByte = 0; // 先頭
+    EXPECT_EQ(computePreeditCaretUtf16Offset(conv), 0u);
 }
 
 MOKZ_TEST(CandidatePagination200Items) {

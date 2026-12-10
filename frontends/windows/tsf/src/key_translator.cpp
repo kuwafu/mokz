@@ -255,11 +255,12 @@ KeyDecision classifyKeyEvent(const LocalMirrorState& mirror,
     }
 
     // 4. 未変換中 (hasComposition == false):
-    //    MokzSession は未変換中に印字可能 ASCII しか消費しないため、
-    //    Space/Enter/矢印/BS/Esc/F6..F10 等は IPC なしで即通過させ、
-    //    印字可能 ASCII のみ OnTestKeyDown でローカル Eat -> OnKeyDown で 1 往復 KEY_EVENT を送る。
+    //    MokzSession は未変換中に印字可能 ASCII および Space / Shift+Space (Issue #18) を消費するため、
+    //    Enter/矢印/BS/Esc/F6..F10 等は IPC なしで即通過させ、
+    //    印字可能 ASCII と Space / Shift+Space のみ OnTestKeyDown でローカル Eat -> OnKeyDown で 1 往復 KEY_EVENT を送る。
     if (!mirror.hasComposition) {
-        if (outKey.code == ipc::KeyCode::PrintableAscii &&
+        if ((outKey.code == ipc::KeyCode::PrintableAscii ||
+             outKey.code == ipc::KeyCode::Space) &&
             (outKey.modifiers & (ipc::kModCtrl | ipc::kModAlt)) == 0) {
             return KeyDecision::EatLocallyThenKey;
         }
@@ -318,9 +319,9 @@ std::uint32_t computePreeditCaretUtf16Offset(const ipc::SessionSnapshot& snap) n
         return 0u;
     }
 
-    // 変換中（CONVERT_STAGE1/2）は縦棒キャレットを常にプリエディット末尾へ固定する
-    std::size_t targetByte =
-        (snap.mode != ipc::ImeMode::Inputting) ? fullPreedit.size() : snap.preeditCursorByte;
+    // Issue #19: 入力中・変換中とも MokzSession が返す preeditCursorByte (cursor_char_pos_ 同期済み)
+    // をそのまま縦棒キャレット位置として UTF-16 コードユニット単位へ変換する。
+    std::size_t targetByte = snap.preeditCursorByte;
     if (targetByte > fullPreedit.size()) {
         targetByte = fullPreedit.size();
     }

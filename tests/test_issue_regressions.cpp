@@ -466,4 +466,60 @@ MOKZ_TEST(WindowsUi_4kMultiMonitorCandidatePopupClamping) {
     EXPECT_TRUE(pos2.y >= uhdWork.top && pos2.y + dims.popupHeight <= uhdWork.bottom);
 }
 
+// Issue #20: Windows サーバー (SessionManager) 経路での英語文節日本語フォールバック＆F6..F8 貫通回帰
+MOKZ_TEST(Issue20_WindowsServerEnglishFallbackAndFnKeyPenetration) {
+    mokz::EngineRuntime& rt = issueRuntime();
+    mokz::server::SessionManager sm(rt);
+    sm.registerConnection(3);
+
+    mokz::ipc::CreateSessionRequest creq{};
+    creq.clientPid  = 9012;
+    creq.clientName = "win_issue20.exe";
+
+    std::uint64_t       sid = 0;
+    mokz::SessionOutput out;
+    bool                imeOpen = true;
+    EXPECT_EQ(sm.createSession(3, creq, sid, out, &imeOpen), mokz::ipc::Status::Ok);
+
+    // 1. Shift+大文字 "Made" (tempAsciiMode) に F6/F7/F8 が英語スパン貫通でひらがな・カナへ変換されること
+    const char* word = "Made";
+    for (int i = 0; word[i] != '\0'; ++i) {
+        const uint8_t mod = (word[i] >= 'A' && word[i] <= 'Z') ? mokz::KeyMod_Shift : mokz::KeyMod_None;
+        EXPECT_EQ(sm.handleKeyEvent(3, sid, asciiEv(word[i], mod), out, &imeOpen), mokz::ipc::Status::Ok);
+    }
+    EXPECT_EQ(sm.handleKeyEvent(3, sid, specialEv(mokz::KeyCode::F6), out, &imeOpen), mokz::ipc::Status::Ok);
+    EXPECT_EQ(joinPreedit(out), std::string("まで"));
+    EXPECT_EQ(sm.handleKeyEvent(3, sid, specialEv(mokz::KeyCode::F7), out, &imeOpen), mokz::ipc::Status::Ok);
+    EXPECT_EQ(joinPreedit(out), std::string("マデ"));
+    EXPECT_EQ(sm.handleKeyEvent(3, sid, specialEv(mokz::KeyCode::F8), out, &imeOpen), mokz::ipc::Status::Ok);
+    EXPECT_EQ(joinPreedit(out), std::string("ﾏﾃﾞ"));
+    EXPECT_EQ(sm.handleKeyEvent(3, sid, specialEv(mokz::KeyCode::Escape), out, &imeOpen), mokz::ipc::Status::Ok);
+    EXPECT_EQ(sm.handleKeyEvent(3, sid, specialEv(mokz::KeyCode::Escape), out, &imeOpen), mokz::ipc::Status::Ok);
+
+    // 2. BIO Tagger 未知英語文節 "mokzni" -> Space 変換で英語文節にかな/カナ/再変換候補が注入され F6..F8 も貫通すること
+    for (char c : std::string_view("mokzni")) {
+        EXPECT_EQ(sm.handleKeyEvent(3, sid, asciiEv(c), out, &imeOpen), mokz::ipc::Status::Ok);
+    }
+    EXPECT_EQ(sm.handleKeyEvent(3, sid, specialEv(mokz::KeyCode::Space), out, &imeOpen), mokz::ipc::Status::Ok);
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_TRUE(joinPreedit(out).find("mokz") != std::string::npos);
+    const bool hasHiraFallback =
+        std::find(out.candidates.items.begin(), out.candidates.items.end(), "もkz") != out.candidates.items.end() ||
+        std::find(out.candidates.items.begin(), out.candidates.items.end(), "もkzに") != out.candidates.items.end();
+    const bool hasKataFallback =
+        std::find(out.candidates.items.begin(), out.candidates.items.end(), "モkz") != out.candidates.items.end() ||
+        std::find(out.candidates.items.begin(), out.candidates.items.end(), "モkzニ") != out.candidates.items.end();
+    EXPECT_TRUE(hasHiraFallback);
+    EXPECT_TRUE(hasKataFallback);
+    EXPECT_TRUE(std::find(out.candidates.items.begin(), out.candidates.items.end(), "日本語で再変換...") !=
+                out.candidates.items.end());
+
+    EXPECT_EQ(sm.handleKeyEvent(3, sid, specialEv(mokz::KeyCode::F6), out, &imeOpen), mokz::ipc::Status::Ok);
+    EXPECT_TRUE(joinPreedit(out).find("もkz") != std::string::npos);
+    EXPECT_EQ(sm.handleKeyEvent(3, sid, specialEv(mokz::KeyCode::F7), out, &imeOpen), mokz::ipc::Status::Ok);
+    EXPECT_TRUE(joinPreedit(out).find("モkz") != std::string::npos);
+    EXPECT_EQ(sm.handleKeyEvent(3, sid, specialEv(mokz::KeyCode::F8), out, &imeOpen), mokz::ipc::Status::Ok);
+    EXPECT_TRUE(joinPreedit(out).find("ﾓkz") != std::string::npos);
+}
+
 MOKZ_TEST_MAIN()

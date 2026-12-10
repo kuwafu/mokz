@@ -422,7 +422,11 @@ ipc::Status SessionManager::handleKeyEvent(std::uint64_t connectionId,
                 return;
             }
             if (ev.code == mokz::KeyCode::Space && !ev.hasCtrl() && !ev.hasAlt()) {
-                e.pausedLeft.push_back(' ');
+                if (ev.hasShift()) {
+                    e.pausedLeft += "\xE3\x80\x80";
+                } else {
+                    e.pausedLeft.push_back(' ');
+                }
                 outSnapshot = buildPausedSnapshot(
                     e.pausedLeft + e.pausedRight,
                     static_cast<int>(mokz::KanaUtils::countUtf8Chars(e.pausedLeft)),

@@ -23,7 +23,45 @@ public:
     static constexpr size_t kMaxConversionCandidates = 200;
     static constexpr size_t kNormalExactLookupLimit  = 36; // 通常変換候補の辞書展開上限（4列×9行=1グリッド）
     static constexpr size_t kExactFullDumpLimit      = 190;
-    static constexpr std::string_view kSingleKanjiTriggerLabel = "単漢字...";
+    static constexpr std::string_view kSingleKanjiTriggerLabel      = "単漢字...";
+    static constexpr std::string_view kReconvertJapaneseTriggerLabel = "日本語で再変換...";
+
+    static bool isActionTriggerLabel(std::string_view label) noexcept {
+        return label == kSingleKanjiTriggerLabel || label == kReconvertJapaneseTriggerLabel;
+    }
+
+    // Issue #20: 英語判定文節の DualBufferView 生 ASCII 区間から、固定長ワークスペース上で
+    // ゼロヒープにローマ字→かな変換文字列を生成する。
+    static std::string_view buildForcedKanaForSegmentFixed(
+        const ViterbiSegment& activeSeg,
+        const DualBufferView* dualView,
+        EngineWorkspace& ws) noexcept
+    {
+        auto& scratch = ws.fallback();
+        std::string_view rawSlice;
+        if (dualView != nullptr && activeSeg.startChar >= 0 &&
+            activeSeg.endChar > activeSeg.startChar &&
+            static_cast<size_t>(activeSeg.endChar) <= dualView->kanaCharCount()) {
+            rawSlice = dualView->rawSliceForKanaRange(
+                static_cast<size_t>(activeSeg.startChar),
+                static_cast<size_t>(activeSeg.endChar));
+        }
+        if (!rawSlice.empty() && KanaUtils::hasAsciiAlpha(rawSlice)) {
+            const size_t len = RomajiConverter::convertAsciiToKanaFixed(
+                rawSlice, scratch.kanaBuf, FallbackScratch::kBufCap);
+            if (len > 0) {
+                return std::string_view(scratch.kanaBuf, len);
+            }
+        }
+        if (KanaUtils::hasAsciiAlpha(activeSeg.yomi)) {
+            const size_t len = RomajiConverter::convertAsciiToKanaFixed(
+                activeSeg.yomi, scratch.kanaBuf, FallbackScratch::kBufCap);
+            if (len > 0) {
+                return std::string_view(scratch.kanaBuf, len);
+            }
+        }
+        return activeSeg.yomi;
+    }
 
     static void buildInputtingSuggestions(
         const EngineRuntime& runtime,
@@ -278,7 +316,51 @@ public:
                 break;
             }
         }
-        if (isPureAscii) {
+        const bool isEnglishSeg =
+            activeSeg.isEnglishNode ||
+            (KanaUtils::hasAsciiAlpha(activeSeg.word) &&
+             ((dualView != nullptr && activeSeg.startChar >= 0 &&
+               activeSeg.endChar > activeSeg.startChar &&
+               static_cast<size_t>(activeSeg.endChar) <= dualView->kanaCharCount() &&
+               !dualView->rawSliceForKanaRange(static_cast<size_t>(activeSeg.startChar),
+                                               static_cast<size_t>(activeSeg.endChar)).empty()) ||
+              KanaUtils::hasAsciiAlpha(activeSeg.yomi)));
+
+        // Issue #20: 英語判定文節（en_dict / BIO Tagger / Shift+大文字）に対して
+        // ゼロヒープ固定長スクラッチで生 ASCII -> 強制かな化 -> 漢字候補・ひらがな・カタカナを注入するヘルパー
+        std::string_view forcedKanaView;
+        auto pushEnglishJapaneseFallback = [&]() {
+            if (!isEnglishSeg) return;
+            forcedKanaView = buildForcedKanaForSegmentFixed(activeSeg, dualView, ws);
+            if (forcedKanaView.empty() || !KanaUtils::hasJapaneseKana(forcedKanaView)) {
+                return;
+            }
+            auto& scratch = ws.fallback();
+            if (runtime.enginesReady()) {
+                // 1) 強制かな文字列に対する MARISA-Trie 単文節完全一致の上位漢字候補（ゼロヒープ）
+                const size_t exactCnt = runtime.stage1().exactLookupTokensFixed(
+                    ws.stage1(), forcedKanaView, scratch.exactSurfaces, 8);
+                for (size_t i = 0; i < exactCnt; ++i) {
+                    pushCandidate(std::string(scratch.exactSurfaces[i]));
+                }
+                // 2) 英語抑止モードの MARISA-Trie + KenLM 単文節/連文節上位候補（ゼロヒープ）
+                const size_t jpCnt = runtime.stage1().decodeTopNJapaneseFixed(
+                    ws.stage1(), forcedKanaView, 4, scratch.japaneseTopN);
+                for (size_t i = 0; i < jpCnt; ++i) {
+                    pushCandidate(std::string(scratch.japaneseTopN[i]));
+                }
+            }
+            // 3) 強制かな化したひらがな（例: made -> まで, site -> して, mokz -> もkz）
+            pushCandidate(std::string(forcedKanaView));
+            // 4) 全角カタカナ（例: マデ, シテ, モkz）
+            const size_t kataLen = KanaUtils::toFullWidthKatakanaFixed(
+                forcedKanaView, scratch.kataBuf, FallbackScratch::kBufCap);
+            if (kataLen > 0) {
+                pushCandidate(std::string(scratch.kataBuf, kataLen));
+            }
+        };
+
+        if (isPureAscii && !KanaUtils::hasAsciiAlpha(activeSeg.yomi)) {
             pushCandidate(activeSeg.yomi);
             std::vector<std::string> numCands;
             bool isPureMultiDigit = false;
@@ -288,6 +370,19 @@ public:
                 }
             }
             pushCandidate(KanaUtils::applyFnConversion(activeSeg.yomi, activeSeg.yomi, FnKey::F9));
+            return;
+        }
+
+        if (isPureAscii && isEnglishSeg) {
+            pushCandidate(activeSeg.yomi);
+            pushEnglishJapaneseFallback();
+            pushCandidate(KanaUtils::applyFnConversion(activeSeg.yomi, activeSeg.yomi, FnKey::F9));
+            if (!forcedKanaView.empty() && KanaUtils::hasJapaneseKana(forcedKanaView)) {
+                pushCandidate(std::string(kReconvertJapaneseTriggerLabel));
+                if (!SingleKanjiDict::lookupRaw(forcedKanaView).empty()) {
+                    pushCandidate(std::string(kSingleKanjiTriggerLabel));
+                }
+            }
             return;
         }
 
@@ -391,7 +486,10 @@ public:
             }
         }
 
-        // 7. ひらがな・カタカナ・生 ASCII 表記フォールバック
+        // 7. Issue #20: 英語判定文節の日本語フォールバック候補を必ず注入
+        pushEnglishJapaneseFallback();
+
+        // 7.5. ひらがな・カタカナ・生 ASCII 表記フォールバック
         pushCandidate(activeSeg.yomi);
         pushCandidate(KanaUtils::applyFnConversion(activeSeg.yomi, "", FnKey::F7));
         if (dualView != nullptr && runtime.stage1().hasEnDict() &&
@@ -403,9 +501,16 @@ public:
             }
         }
 
+        // 7.8. Issue #20: 英語判定文節では「日本語で再変換...」アクションを「単漢字...」直前へ配置
+        if (isEnglishSeg && !forcedKanaView.empty() && KanaUtils::hasJapaneseKana(forcedKanaView)) {
+            pushCandidate(std::string(kReconvertJapaneseTriggerLabel));
+        }
+
         // 8. Issue #15: 単漢字専用枠「単漢字...」を末尾へ配置（展開は選択・決定時に遅延実行）
         {
-            const bool hasDirectKanji = !SingleKanjiDict::lookupRaw(activeSeg.yomi).empty();
+            const bool hasDirectKanji = !SingleKanjiDict::lookupRaw(activeSeg.yomi).empty() ||
+                                        (!forcedKanaView.empty() &&
+                                         !SingleKanjiDict::lookupRaw(forcedKanaView).empty());
             const bool hasStemKanji   = (!suffixWord.empty() && stemYomi != activeSeg.yomi &&
                                          !SingleKanjiDict::lookupRaw(stemYomi).empty());
             if (hasDirectKanji || hasStemKanji) {
@@ -414,14 +519,16 @@ public:
         }
     }
 
-    // Issue #15: 「単漢字...」専用枠の選択時に展開する単漢字候補一覧を構築する
+    // Issue #15 / #20: 「単漢字...」専用枠の選択時に展開する単漢字候補一覧を構築する
     static void buildSingleKanjiCandidates(
         const EngineRuntime& runtime,
+        EngineWorkspace& ws,
         const std::vector<ViterbiSegment>& currentSegments,
         int focusedSegmentIndex,
         std::vector<std::string>& outCandidates,
         std::vector<int>& outCandidateCharLengths,
-        std::vector<bool>& outIsWhole)
+        std::vector<bool>& outIsWhole,
+        const DualBufferView* dualView = nullptr)
     {
         outCandidates.clear();
         outCandidateCharLengths.clear();
@@ -436,6 +543,10 @@ public:
         const int  segLen      = std::max(1, activeSeg.endChar - activeSeg.startChar);
         const std::string& suffixWord = activeSeg.suffixWord;
         const std::string& stemYomi   = activeSeg.stemYomi.empty() ? activeSeg.yomi : activeSeg.stemYomi;
+        const std::string_view lookupYomi =
+            (activeSeg.isEnglishNode || KanaUtils::hasAsciiAlpha(activeSeg.yomi))
+                ? buildForcedKanaForSegmentFixed(activeSeg, dualView, ws)
+                : std::string_view(activeSeg.yomi);
 
         std::unordered_set<std::string> seen;
         seen.reserve(kMaxConversionCandidates * 2);
@@ -450,7 +561,7 @@ public:
         };
 
         // 1. 組み込み SingleKanjiDict から音訓単漢字を展開
-        SingleKanjiDict::forEachKanji(activeSeg.yomi, kMaxConversionCandidates, [&](std::string_view k) {
+        SingleKanjiDict::forEachKanji(lookupYomi, kMaxConversionCandidates, [&](std::string_view k) {
             pushCandidate(std::string(k));
         });
 
@@ -468,7 +579,7 @@ public:
         // 3. 実辞書上の単漢字エントリも補完
         if (runtime.enginesReady() && segLen >= 1 && segLen <= 6) {
             std::vector<hp_ime::ExactTokenEntry> exactEntries;
-            runtime.stage1().exactLookupTokens(activeSeg.yomi, kExactFullDumpLimit, exactEntries);
+            runtime.stage1().exactLookupTokens(lookupYomi, kExactFullDumpLimit, exactEntries);
             for (const auto& entry : exactEntries) {
                 if (KanaUtils::countUtf8Chars(entry.surface) == 1) {
                     pushCandidate(entry.surface);
