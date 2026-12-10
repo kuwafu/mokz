@@ -494,15 +494,20 @@ MOKZ_TEST(RegressionSakiKaAruNaJaNaAndPunctuationSplit) {
     // 全文候補と単一文節候補の混在が廃止されていること（アクティブ文節候補に「先か？」が混ざらない）
     EXPECT_TRUE(std::find(out.candidates.items.begin(), out.candidates.items.end(), "先か？") ==
                 out.candidates.items.end());
+    const std::string chosenSeg0Word = out.preeditSegments[0].text;
     // そこから Left を 1 回押して文字移動したときに初めてキャレット位置の文節 1 ("？") へ追従する
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));
     EXPECT_EQ(out.activeSegmentIndex, 1);
     EXPECT_EQ(out.preeditSegments[1].style, mokz::PreeditStyle::Highlight);
     EXPECT_EQ(out.candidates.items[0], std::string("？"));
-    // さらに Left で文節 0 へ戻る
+    // さらに Left で文節 0 へ戻ると選択中だった文節 0 の候補へ追従し、全文候補 "先か？" は混ざらない
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));
     EXPECT_EQ(out.activeSegmentIndex, 0);
-    EXPECT_EQ(out.candidates.items[0], std::string("先か"));
+    EXPECT_EQ(out.candidates.items[0], chosenSeg0Word);
+    EXPECT_TRUE(std::find(out.candidates.items.begin(), out.candidates.items.end(), "先か") !=
+                out.candidates.items.end());
+    EXPECT_TRUE(std::find(out.candidates.items.begin(), out.candidates.items.end(), "先か？") ==
+                out.candidates.items.end());
     (void)session.handleKeyEvent(specialKey(mokz::KeyCode::Enter));
 
     // 2. あるな。 -> あるな + 。
