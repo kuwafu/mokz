@@ -99,7 +99,7 @@ private:
     void syncForcedBoundaries();
     int totalConvertedChars() const noexcept;
     int segmentIndexForCursorPos(int cursorPos) const noexcept;
-    void clampCursorToFocusedSegment() noexcept;
+    void syncCursorAfterCandidateChange(int prevTotalConv) noexcept;
     void syncFocusedSegmentFromCursor(bool rebuildCandidates);
     void prepareEnterPhase3AtEnd();
     void reconvertInStage2();

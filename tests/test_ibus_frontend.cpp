@@ -844,33 +844,36 @@ MOKZ_TEST(IBusE2E_CandidateNavigationAndDataDirResolution) {
     EXPECT_EQ(l0.cursorChar, l0.totalChars);
     EXPECT_EQ(conv2.output.activeSegmentIndex, 0);
 
-    // 2回目 Space -> フェーズ 3: 候補窓表示・末尾スタートキャレット＆最終文節同期
+    // 2回目 Space -> フェーズ 3: フェーズ 2 で選択していた文節 0 の候補窓を展開しつつ、
+    // 縦棒キャレット位置のみコンポジション末尾 (totalChars) に立つこと
     const auto conv3 = sendIBusKey(session, kKeySpace);
     EXPECT_TRUE(conv3.consumed);
     EXPECT_TRUE(conv3.output.candidates.visible);
-    EXPECT_EQ(conv3.output.activeSegmentIndex,
-              static_cast<int>(conv3.output.preeditSegments.size()) - 1);
+    EXPECT_EQ(conv3.output.activeSegmentIndex, 0);
     const PreeditLayout l1 = buildPreeditLayout(conv3.output);
     EXPECT_TRUE(l1.showCaret);
     EXPECT_EQ(l1.cursorChar, l1.totalChars);
 
-    // Left 連打で末尾から 1 文字ずつ確実にデクリメントし、文節境界で選択文節が切り替わること
-    int prevSeg = conv3.output.activeSegmentIndex;
-    bool sawSegmentSwitch = false;
+    // Left を押して文字移動したときに初めてキャレット位置の文節へ追従し、0 まで 1 文字ずつ確実にデクリメントすること
+    const int lastSegIdx = static_cast<int>(conv3.output.preeditSegments.size()) - 1;
+    bool sawLastSegmentOnFirstLeft = false;
+    bool returnedToFirstSegment    = false;
     for (std::uint32_t expected = l1.totalChars; expected > 0u; --expected) {
         const auto mv = sendIBusKey(session, kKeyLeft);
         EXPECT_TRUE(mv.consumed);
         const PreeditLayout lm = buildPreeditLayout(mv.output);
         EXPECT_TRUE(lm.showCaret);
         EXPECT_EQ(lm.cursorChar, expected - 1u);
-        if (mv.output.activeSegmentIndex != prevSeg) {
-            sawSegmentSwitch = true;
-            prevSeg = mv.output.activeSegmentIndex;
+        if (expected == l1.totalChars && mv.output.activeSegmentIndex == lastSegIdx) {
+            sawLastSegmentOnFirstLeft = true;
+        }
+        if (mv.output.activeSegmentIndex == 0) {
+            returnedToFirstSegment = true;
         }
     }
     if (conv3.output.preeditSegments.size() > 1u) {
-        EXPECT_TRUE(sawSegmentSwitch);
-        EXPECT_EQ(prevSeg, 0);
+        EXPECT_TRUE(sawLastSegmentOnFirstLeft);
+        EXPECT_TRUE(returnedToFirstSegment);
     }
 
     // Issue #20: IBus 経路での英語文節フォールバック候補注入＆F6..F8 貫通

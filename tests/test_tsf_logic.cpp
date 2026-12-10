@@ -333,11 +333,19 @@ MOKZ_TEST(PreeditCaretUtf16OffsetSync) {
     }
 
     // フェーズ 3 (CONVERT_STAGE2・候補窓表示):
-    // 末尾スタート (7) から 1 文字ずつ 0 まで、すべて長さ 0 の位置として同期されること
+    // フェーズ 2 で先頭文節 (activeSegmentIndex == 0) を選択したままフェーズ 3 へ突入した直後も、
+    // SetSelection はコンポジション末尾 (7) の長さ 0 であり、Left 移動時は 1 文字ずつ 0 まで長さ 0 で同期されること
     SessionSnapshot convPhase3 = convPhase2;
-    convPhase3.activeSegmentIndex = 2;
+    convPhase3.activeSegmentIndex = 0;
     convPhase3.candidates.visible = true;
-    convPhase3.candidates.items   = {"天気", "てんき"};
+    convPhase3.candidates.items   = {"今日は", "きょうは"};
+    convPhase3.preeditCursorByte  = 21;
+    {
+        const PreeditSelectionRange sel3Init = computePreeditSelectionRange(convPhase3);
+        EXPECT_TRUE(sel3Init.isCollapsed());
+        EXPECT_EQ(sel3Init.startUtf16, 7u);
+        EXPECT_EQ(sel3Init.endUtf16, 7u);
+    }
     for (std::uint32_t ch = 7; ch <= 7; --ch) {
         convPhase3.preeditCursorByte = ch * 3u;
         const PreeditSelectionRange sel3 = computePreeditSelectionRange(convPhase3);
