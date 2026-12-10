@@ -7,3 +7,4 @@ dict_tools/cache/
 dict_tools/*.marisa
 dict_tools/libmarisa_c_shim.so
 __pycache__/
+ci-win-build/
