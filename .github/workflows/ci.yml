@@ -218,6 +218,9 @@ jobs:
   verify-windows-msvc:
     name: Verify Windows MSVC (x64 Core/Server/IPC/CLI/TSF + x86 IPC/CLI/TSF)
     runs-on: windows-latest
+    env:
+      MODEL_ARCHIVE_URL: "https://github.com/kuwafu/mokz/releases/download/v1.0.1/fcitx5-mokz-v1.0.1-x86_64.tar.gz"
+      MODEL_ARCHIVE_SHA256: "b29fc0959126e2d9a16c435a9a8e5798058eaaf6086925ad3948cbd04d43dc3c"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -248,3 +251,44 @@ jobs:
         shell: pwsh
         run: |
           ctest --test-dir build-win32 -C Release --output-on-failure -V
+
+      - name: Fetch dictionary & language model data
+        id: models
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Path "temp-models" -Force | Out-Null
+          $archive = "temp-models\base-models.tar.gz"
+          Invoke-WebRequest -Uri $env:MODEL_ARCHIVE_URL -OutFile $archive
+          $hash = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne $env:MODEL_ARCHIVE_SHA256.ToLowerInvariant()) {
+            throw "SHA256 mismatch: expected $($env:MODEL_ARCHIVE_SHA256), got $hash"
+          }
+          tar -xzf $archive -C temp-models
+          $dataDir = Get-ChildItem -Path temp-models -Recurse -Directory -Filter "data" | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $dataDir) { throw "data directory not found in base model archive" }
+          "data_dir=$dataDir" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Package Windows x64 installable bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $shortSha = $env:GITHUB_SHA.Substring(0, 7)
+          & .\packaging\windows\package.ps1 `
+            -Version "ci-$shortSha" `
+            -X64BuildDir "build-win64" `
+            -X86BuildDir "build-win32" `
+            -DataDir "${{ steps.models.outputs.data_dir }}" `
+            -OutputDir "dist-win"
+          $zip = Get-ChildItem -Path "dist-win" -Filter "mokz-v*-windows-x64.zip" | Select-Object -First 1
+          if (-not $zip) { throw "packaged zip not found" }
+          Expand-Archive -Path $zip.FullName -DestinationPath "dist-win\unpacked" -Force
+          if (!(Test-Path "dist-win\unpacked\install.bat")) { throw "install.bat missing in unpacked package" }
+
+      - name: Upload Windows MSVC build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mokz-windows-x64-ci
+          path: dist-win/unpacked
+          retention-days: 3
+          if-no-files-found: error

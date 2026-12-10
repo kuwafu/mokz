@@ -72,11 +72,11 @@ public:
             text.append(seg.text, flag);
         }
         const std::string fullPreedit = text.toString();
-        // Issue #19 精緻化 (MS-IME 準拠 3 段階遷移):
-        // - フェーズ 2 (CONVERT_STAGE2 かつ候補窓非表示): 縦棒キャレットを出さず (-1)、選択文節の強調のみ描画する。
+        // Issue #19 (全フロントエンド統一):
+        // - フェーズ 2 (CONVERT_STAGE2 かつ候補窓非表示): コンポジション文字列全体の末尾へカーソルを置き、選択文節は強調属性で表現する。
         // - フェーズ 1 (INPUTTING) / フェーズ 3 (CONVERT_STAGE2 かつ候補窓表示): preeditCursorByte に同期した縦棒キャレットを描画する。
         if (out.mode == ImeMode::CONVERT_STAGE2 && !out.candidates.visible) {
-            text.setCursor(-1);
+            text.setCursor(static_cast<int>(fullPreedit.size()));
         } else {
             const int safeCursorByte =
                 std::clamp(out.preeditCursorByte, 0, static_cast<int>(fullPreedit.size()));

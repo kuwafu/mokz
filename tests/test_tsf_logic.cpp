@@ -286,11 +286,18 @@ MOKZ_TEST(PreeditCaretUtf16OffsetSync) {
     multi.preeditCursorByte = 999;
     EXPECT_EQ(computePreeditCaretUtf16Offset(multi), 7u);
 
-    // Issue #19 精緻化: MS-IME 準拠 3 段階遷移における縦棒キャレット表示有無と UTF-16 位置同期
-    // フェーズ 1 (INPUTTING): キャレット表示あり
-    EXPECT_TRUE(shouldShowPreeditCaret(snap));
+    // Issue #19: 全フェーズ (1〜3) で SetSelection は常に長さ 0 (startUtf16 == endUtf16) とする
+    // フェーズ 1 (INPUTTING): preeditCursorByte 同期の長さ 0
+    {
+        const PreeditSelectionRange sel1 = computePreeditSelectionRange(snap);
+        EXPECT_TRUE(sel1.isCollapsed());
+        EXPECT_EQ(sel1.startUtf16, 2u);
+        EXPECT_EQ(sel1.endUtf16, 2u);
+    }
 
-    // フェーズ 2 (CONVERT_STAGE2・候補窓非表示): 縦棒キャレット非表示（先頭に長さ0キャレットを出さない）
+    // フェーズ 2 (CONVERT_STAGE2・候補窓非表示):
+    // 先頭文節 (activeSegmentIndex == 0) 選択中かつ preeditCursorByte が途中/先頭であっても、
+    // SetSelection は必ずコンポジション全体の末尾（最後の文節の最後）の長さ 0 になること
     SessionSnapshot convPhase2;
     convPhase2.mode               = ImeMode::ConvertStage2;
     convPhase2.hasComposition     = true;
@@ -301,21 +308,45 @@ MOKZ_TEST(PreeditCaretUtf16OffsetSync) {
         {"良い", PreeditStyle::Underline},
         {"天気", PreeditStyle::Underline},
     };
-    convPhase2.preeditCursorByte = 21; // 末尾バイト (0 に戻さない)
-    EXPECT_FALSE(shouldShowPreeditCaret(convPhase2));
-    EXPECT_EQ(computePreeditCaretUtf16Offset(convPhase2), 7u);
+    convPhase2.preeditCursorByte = 21; // 末尾バイト ("今日は良い天気" = 7文字)
+    {
+        const PreeditSelectionRange sel2 = computePreeditSelectionRange(convPhase2);
+        EXPECT_TRUE(sel2.isCollapsed());
+        EXPECT_EQ(sel2.startUtf16, 7u);
+        EXPECT_EQ(sel2.endUtf16, 7u);
+        EXPECT_EQ(computePreeditCaretUtf16Offset(convPhase2), 7u);
+    }
+    // 仮に preeditCursorByte が第 1 文節の後ろ (9) や先頭 (0) でもフェーズ 2 は必ず全体末尾 (7) 長さ 0
+    convPhase2.preeditCursorByte = 9;
+    {
+        const PreeditSelectionRange sel2ForceEnd = computePreeditSelectionRange(convPhase2);
+        EXPECT_TRUE(sel2ForceEnd.isCollapsed());
+        EXPECT_EQ(sel2ForceEnd.startUtf16, 7u);
+        EXPECT_EQ(sel2ForceEnd.endUtf16, 7u);
+    }
+    convPhase2.preeditCursorByte = 0;
+    {
+        const PreeditSelectionRange sel2Zero = computePreeditSelectionRange(convPhase2);
+        EXPECT_TRUE(sel2Zero.isCollapsed());
+        EXPECT_EQ(sel2Zero.startUtf16, 7u);
+        EXPECT_EQ(sel2Zero.endUtf16, 7u);
+    }
 
-    // フェーズ 3 (CONVERT_STAGE2・候補窓表示): 末尾スタートの縦棒キャレット表示＆文字単位同期
+    // フェーズ 3 (CONVERT_STAGE2・候補窓表示):
+    // 末尾スタート (7) から 1 文字ずつ 0 まで、すべて長さ 0 の位置として同期されること
     SessionSnapshot convPhase3 = convPhase2;
+    convPhase3.activeSegmentIndex = 2;
     convPhase3.candidates.visible = true;
-    convPhase3.candidates.items   = {"今日は", "きょうは"};
-    EXPECT_TRUE(shouldShowPreeditCaret(convPhase3));
-    convPhase3.preeditCursorByte = 21; // "今日は良い天気" = 7文字 × 3バイト (末尾スタート)
-    EXPECT_EQ(computePreeditCaretUtf16Offset(convPhase3), 7u);
-    convPhase3.preeditCursorByte = 9; // "今日は" 末尾 / "良い" 先頭 = 3文字
-    EXPECT_EQ(computePreeditCaretUtf16Offset(convPhase3), 3u);
-    convPhase3.preeditCursorByte = 0; // 先頭
-    EXPECT_EQ(computePreeditCaretUtf16Offset(convPhase3), 0u);
+    convPhase3.candidates.items   = {"天気", "てんき"};
+    for (std::uint32_t ch = 7; ch <= 7; --ch) {
+        convPhase3.preeditCursorByte = ch * 3u;
+        const PreeditSelectionRange sel3 = computePreeditSelectionRange(convPhase3);
+        EXPECT_TRUE(sel3.isCollapsed());
+        EXPECT_EQ(sel3.startUtf16, ch);
+        EXPECT_EQ(sel3.endUtf16, ch);
+        EXPECT_EQ(computePreeditCaretUtf16Offset(convPhase3), ch);
+        if (ch == 0) break;
+    }
 }
 
 MOKZ_TEST(CandidatePagination200Items) {

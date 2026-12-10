@@ -574,7 +574,8 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));
     EXPECT_EQ(out.activeSegmentIndex, 0);
 
-    // 3. 2回目の Space でフェーズ 3（個別変換・候補窓表示・末尾スタート縦棒キャレット）へ移行
+    // 3. 2回目の Space でフェーズ 3（個別変換・候補窓表示・末尾スタート縦棒キャレット）へ移行:
+    //    フェーズ 2 で文節 0 を選択していても、フェーズ 3 突入時に末尾 (totalChars) ＆最終文節 (2) へ同期される
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
     EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
     EXPECT_TRUE(out.candidates.visible);
@@ -582,25 +583,25 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     EXPECT_TRUE(hasNoDuplicates(out.candidates.items));
     EXPECT_TRUE(std::find(out.candidates.items.begin(), out.candidates.items.end(), "今日は良い天気") ==
                 out.candidates.items.end());
+    EXPECT_EQ(out.activeSegmentIndex, 2);
+    EXPECT_EQ(out.preeditSegments[2].style, mokz::PreeditStyle::Highlight);
     const int phase3TotalChars = static_cast<int>(mokz::KanaUtils::countUtf8Chars(joinPreedit(out)));
     EXPECT_EQ(out.charPos, phase3TotalChars);
     EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
-    // 元の文節 0 候補（「今日は」）へ戻してから文字単位移動を確認
+    // 元の最終文節候補（「天気」）へ戻しても末尾 (7) ＆最終文節 (2) が維持される
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Up));
     EXPECT_EQ(out.preeditSegments[0].text, std::string("今日は"));
-    EXPECT_EQ(out.activeSegmentIndex, 0);
-    // 末尾まで Right で進めてから Left で 1 文字ずつ逆走し、文節自動追従を検証
-    while (out.charPos < 7) {
-        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
-    }
-    EXPECT_EQ(out.charPos, 7);
-    EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
+    EXPECT_EQ(out.preeditSegments[1].text, std::string("良い"));
+    EXPECT_EQ(out.preeditSegments[2].text, std::string("天気"));
     EXPECT_EQ(out.activeSegmentIndex, 2);
     EXPECT_EQ(out.preeditSegments[2].style, mokz::PreeditStyle::Highlight);
+    EXPECT_EQ(out.charPos, 7);
+    EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
 
-    // ← で 7 -> 6 -> 5 (文節2) -> 4 (文節1) -> 3 (文節1) -> 2 (文節0) -> 0
+    // ← で 7 -> 6 -> 5 (文節2) -> 4 (文節1) -> 3 (文節1) -> 2 (文節0) -> 1 -> 0 と 1 文字ずつステップ
     for (int i = 0; i < 3; ++i) {
         out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));
+        EXPECT_EQ(out.charPos, 7 - (i + 1));
     }
     EXPECT_EQ(out.charPos, 4);
     EXPECT_EQ(out.activeSegmentIndex, 1);
@@ -608,6 +609,7 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
 
     for (int i = 0; i < 4; ++i) {
         out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));
+        EXPECT_EQ(out.charPos, 4 - (i + 1));
     }
     EXPECT_EQ(out.charPos, 0);
     EXPECT_EQ(out.preeditCursorByte, 0);
@@ -2209,39 +2211,84 @@ MOKZ_TEST(Issue19ConvertingCharCaretAndAutoSegmentFollow) {
     EXPECT_FALSE(out.candidates.visible);
 
     // フェーズ 3 (個別変換フェーズ: 2回目 Space):
-    // 候補ウィンドウ表示・文字単位キャレットモード自動切替・未確定文字列全体の末尾 (total_chars) スタート
+    // どの文節（ここでは文節 0）を選択していたかにかかわらず、
+    // 候補ウィンドウ表示・文字単位キャレットモード切替・未確定文字列全体の末尾 (total_chars) スタート・最終文節同期
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
     EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
     EXPECT_TRUE(out.candidates.visible);
     EXPECT_FALSE(out.candidates.items.empty());
     EXPECT_TRUE(session.isCharCaretMode());
-    EXPECT_EQ(out.activeSegmentIndex, 0);
+    EXPECT_EQ(out.preeditSegments.size(), size_t{3});
+    EXPECT_EQ(out.activeSegmentIndex, 2);
+    EXPECT_EQ(out.preeditSegments[0].style, mokz::PreeditStyle::Underline);
+    EXPECT_EQ(out.preeditSegments[1].style, mokz::PreeditStyle::Underline);
+    EXPECT_EQ(out.preeditSegments[2].style, mokz::PreeditStyle::Highlight);
     const std::string phase3Pre = joinPreedit(out);
     const int phase3TotalChars = static_cast<int>(mokz::KanaUtils::countUtf8Chars(phase3Pre));
     EXPECT_EQ(out.charPos, phase3TotalChars);
     EXPECT_EQ(session.cursorCharPos(), phase3TotalChars);
     EXPECT_EQ(out.preeditCursorByte, static_cast<int>(phase3Pre.size()));
-    const auto seg0Candidates = out.candidates.items;
-
-    // 1. フェーズ 3 中の Left は末尾 (total_chars) から 1 文字ずつ逆走し、文節境界を跨ぐと選択文節＆候補リストが自動追従
-    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));
-    EXPECT_EQ(out.charPos, phase3TotalChars - 1);
-    EXPECT_EQ(session.cursorCharPos(), phase3TotalChars - 1);
-    EXPECT_EQ(out.activeSegmentIndex, 2); // 末尾文節（「天気」）へ自動追従
-    EXPECT_EQ(out.preeditSegments[2].style, mokz::PreeditStyle::Highlight);
-    EXPECT_TRUE(out.candidates.visible);
-    EXPECT_TRUE(out.candidates.items != seg0Candidates);
     const auto seg2Candidates = out.candidates.items;
+    const int seg0LenInit = static_cast<int>(mokz::KanaUtils::countUtf8Chars(out.preeditSegments[0].text));
+    const int seg1LenInit = static_cast<int>(mokz::KanaUtils::countUtf8Chars(out.preeditSegments[1].text));
 
-    // さらに Left で文節 2 -> 文節 1（「良い」）へ自動追従
+    // 1. フェーズ 3 突入直後から Left 連打で最後の文節の最後 (phase3TotalChars) から 0 まで
+    //    押し戻しなく確実に 1 文字ずつデクリメントし、文節境界を跨いだ瞬間に選択文節＆候補リストが自動切替されること
+    std::vector<std::string> seg1Candidates;
+    std::vector<std::string> seg0Candidates;
+    for (int expectedPos = phase3TotalChars - 1; expectedPos >= 0; --expectedPos) {
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));
+        EXPECT_TRUE(out.consumed);
+        EXPECT_TRUE(out.candidates.visible);
+        EXPECT_EQ(out.charPos, expectedPos);
+        EXPECT_EQ(session.cursorCharPos(), expectedPos);
+        const std::string curPre = joinPreedit(out);
+        EXPECT_EQ(out.preeditCursorByte,
+                  static_cast<int>(mokz::KanaUtils::charIndexToByteOffset(curPre, expectedPos)));
+
+        const int expectedSeg = (expectedPos < seg0LenInit)
+                                    ? 0
+                                    : ((expectedPos < seg0LenInit + seg1LenInit) ? 1 : 2);
+        EXPECT_EQ(out.activeSegmentIndex, expectedSeg);
+        for (int si = 0; si < 3; ++si) {
+            EXPECT_EQ(out.preeditSegments[static_cast<size_t>(si)].style,
+                      (si == expectedSeg) ? mokz::PreeditStyle::Highlight : mokz::PreeditStyle::Underline);
+        }
+        if (expectedSeg == 1 && seg1Candidates.empty()) {
+            seg1Candidates = out.candidates.items;
+            EXPECT_TRUE(seg1Candidates != seg2Candidates);
+        } else if (expectedSeg == 0 && seg0Candidates.empty()) {
+            seg0Candidates = out.candidates.items;
+            EXPECT_TRUE(seg0Candidates != seg1Candidates);
+            EXPECT_TRUE(seg0Candidates != seg2Candidates);
+        }
+    }
+    EXPECT_FALSE(seg1Candidates.empty());
+    EXPECT_FALSE(seg0Candidates.empty());
+
+    // 先頭 (0) でさらに Left を押しても 0 でクランプ
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));
+    EXPECT_EQ(out.charPos, 0);
+    EXPECT_EQ(out.activeSegmentIndex, 0);
+
+    // 1b. 先頭 (0) から Right 連打で 1 文字ずつ末尾 (phase3TotalChars) までインクリメントし文節が自動切替されること
+    for (int expectedPos = 1; expectedPos <= phase3TotalChars; ++expectedPos) {
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
+        EXPECT_EQ(out.charPos, expectedPos);
+        EXPECT_EQ(session.cursorCharPos(), expectedPos);
+        const int expectedSeg = (expectedPos == phase3TotalChars)
+                                    ? 2
+                                    : ((expectedPos < seg0LenInit)
+                                           ? 0
+                                           : ((expectedPos < seg0LenInit + seg1LenInit) ? 1 : 2));
+        EXPECT_EQ(out.activeSegmentIndex, expectedSeg);
+    }
+
+    // 文節 1 まで Left で戻す
     while (out.activeSegmentIndex == 2 && out.charPos > 0) {
         out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));
     }
     EXPECT_EQ(out.activeSegmentIndex, 1);
-    EXPECT_EQ(out.preeditSegments[1].style, mokz::PreeditStyle::Highlight);
-    EXPECT_TRUE(out.candidates.items != seg2Candidates);
-    EXPECT_TRUE(out.candidates.items != seg0Candidates);
-    const auto seg1Candidates = out.candidates.items;
 
     // 2. 文節 1 上で候補置換（Space / Up）してもキャレットが文節 1 内へ再同期される
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
@@ -2265,7 +2312,8 @@ MOKZ_TEST(Issue19ConvertingCharCaretAndAutoSegmentFollow) {
     EXPECT_TRUE(out.candidates.items != seg0Candidates);
     EXPECT_EQ(out.preeditSegments[1].text, chosenSeg1Word);
 
-    // 4. Down キーでもフェーズ 2 -> フェーズ 3（末尾スタート縦棒キャレット）へ移行できること
+    // 4. フェーズ 2 で中間文節 (1) を選択した状態から Down キーでフェーズ 3 へ移行しても
+    //    最後の文節 (2) の最後 (downTotalChars) へ完全同期されること
     session.reset();
     for (char c : std::string("kyouhaiitenki")) {
         EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
@@ -2273,13 +2321,18 @@ MOKZ_TEST(Issue19ConvertingCharCaretAndAutoSegmentFollow) {
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
     EXPECT_FALSE(out.candidates.visible);
     EXPECT_FALSE(session.isCharCaretMode());
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
+    EXPECT_EQ(out.activeSegmentIndex, 1);
 
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Down));
     EXPECT_TRUE(out.candidates.visible);
     EXPECT_TRUE(session.isCharCaretMode());
+    EXPECT_EQ(out.activeSegmentIndex, 2);
+    EXPECT_EQ(out.preeditSegments[2].style, mokz::PreeditStyle::Highlight);
     const std::string downPre = joinPreedit(out);
     const int downTotalChars = static_cast<int>(mokz::KanaUtils::countUtf8Chars(downPre));
     EXPECT_EQ(out.charPos, downTotalChars);
+    EXPECT_EQ(session.cursorCharPos(), downTotalChars);
     EXPECT_EQ(out.preeditCursorByte, static_cast<int>(downPre.size()));
 
     // 5. フェーズ 3 での BackSpace (Issue #4 整合): 末尾 1 文字削除して即確定・キャレット 0 リセット

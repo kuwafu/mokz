@@ -226,9 +226,8 @@ PreeditLayout buildPreeditLayout(const mokz::SessionOutput& out) {
         return layout;
     }
 
-    // Issue #19 精緻化 (MS-IME 準拠 3 段階遷移):
-    // - フェーズ 2 (CONVERT_STAGE2 かつ候補窓非表示): 縦棒キャレット非表示 (showCaret = false) とし、
-    //   先頭位置 (0) へキャレットが出ないよう末尾位置へ寄せる。
+    // Issue #19 (全フロントエンド統一):
+    // - フェーズ 2 (CONVERT_STAGE2 かつ候補窓非表示): コンポジション文字列全体の末尾 (totalChars) へカーソルを配置する。
     // - フェーズ 1 (INPUTTING) / フェーズ 3 (CONVERT_STAGE2 かつ候補窓表示):
     //   MokzSession が返す preeditCursorByte (cursor_char_pos_ 同期済み) を縦棒キャレット文字位置として渡す。
     if (out.mode == mokz::ImeMode::CONVERT_STAGE2 && !out.candidates.visible) {

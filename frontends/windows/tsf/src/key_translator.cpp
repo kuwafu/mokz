@@ -310,16 +310,6 @@ CompartmentSyncValues computeCompartmentSyncValues(bool imeOpen, bool hasComposi
     return out;
 }
 
-bool shouldShowPreeditCaret(const ipc::SessionSnapshot& snap) noexcept {
-    if (!snap.hasComposition || snap.preedit.empty()) {
-        return false;
-    }
-    if (snap.mode == ipc::ImeMode::ConvertStage2 && !snap.candidates.visible) {
-        return false;
-    }
-    return true;
-}
-
 std::uint32_t computePreeditCaretUtf16Offset(const ipc::SessionSnapshot& snap) noexcept {
     std::string fullPreedit;
     for (const auto& seg : snap.preedit) {
@@ -329,15 +319,21 @@ std::uint32_t computePreeditCaretUtf16Offset(const ipc::SessionSnapshot& snap) n
         return 0u;
     }
 
-    // Issue #19: 入力中・変換中とも MokzSession が返す preeditCursorByte (cursor_char_pos_ 同期済み)
-    // をそのまま縦棒キャレット位置として UTF-16 コードユニット単位へ変換する。
-    std::size_t targetByte = snap.preeditCursorByte;
-    if (targetByte > fullPreedit.size()) {
+    // Issue #19:
+    // - フェーズ 2 (CONVERT_STAGE2・候補窓非表示): コンポジション文字列全体の末尾（最後の文節の最後）
+    // - フェーズ 1 (INPUTTING) / フェーズ 3 (CONVERT_STAGE2・候補窓表示): preeditCursorByte 同期位置
+    std::size_t targetByte = 0;
+    if (snap.mode == ipc::ImeMode::ConvertStage2 && !snap.candidates.visible) {
         targetByte = fullPreedit.size();
-    }
-    // UTF-8 継続バイトの途中で切らないよう先頭バイトまで戻す
-    while (targetByte > 0 && (static_cast<unsigned char>(fullPreedit[targetByte]) & 0xC0u) == 0x80u) {
-        --targetByte;
+    } else {
+        targetByte = snap.preeditCursorByte;
+        if (targetByte > fullPreedit.size()) {
+            targetByte = fullPreedit.size();
+        }
+        // UTF-8 継続バイトの途中で切らないよう先頭バイトまで戻す
+        while (targetByte > 0 && (static_cast<unsigned char>(fullPreedit[targetByte]) & 0xC0u) == 0x80u) {
+            --targetByte;
+        }
     }
 
     std::uint32_t utf16Units = 0;
@@ -363,6 +359,11 @@ std::uint32_t computePreeditCaretUtf16Offset(const ipc::SessionSnapshot& snap) n
         i += (i + step <= targetByte) ? step : (targetByte - i);
     }
     return utf16Units;
+}
+
+PreeditSelectionRange computePreeditSelectionRange(const ipc::SessionSnapshot& snap) noexcept {
+    const std::uint32_t offset = computePreeditCaretUtf16Offset(snap);
+    return PreeditSelectionRange{offset, offset};
 }
 
 } // namespace mokz::tsf
