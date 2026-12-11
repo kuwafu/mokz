@@ -359,14 +359,16 @@ bool splitImpl(std::string_view token,
                 runtime->stage1().decodeTopN(ws->stage1(), kana, 4, cands, &costs, nullptr, nullptr);
             } catch (...) {}
             if (!costs.empty()) {
+                const auto& scoringCfg = hp_ime::kDefaultNodeScoringConfig;
                 const int32_t costPerChar = costs[0] / std::max<int32_t>(1, static_cast<int32_t>(kanaChars));
                 // コストが異常に高い (OOV 連発) かな列は不自然な分割として減点・除外
-                if (costPerChar > 12000 && boundary != KanaBoundaryStrength::StrongMulti) {
+                if (costPerChar > scoringCfg.splitter_oov_cost_per_char_max &&
+                    boundary != KanaBoundaryStrength::StrongMulti) {
                     continue;
                 }
-                if (costPerChar < 5500) {
+                if (costPerChar < scoringCfg.splitter_good_cost_per_char_max) {
                     totalScore += 20;
-                } else if (costPerChar < 8500) {
+                } else if (costPerChar < scoringCfg.splitter_fair_cost_per_char_max) {
                     totalScore += 10;
                 }
             }

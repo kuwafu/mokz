@@ -337,9 +337,10 @@ public:
             }
             auto& scratch = ws.fallback();
             if (runtime.enginesReady()) {
-                // 1) 強制かな文字列に対する MARISA-Trie 単文節完全一致の上位漢字候補（ゼロヒープ）
+                // 1) 強制かな文字列に対する MARISA-Trie 単文節完全一致の上位漢字候補（ゼロヒープ・統一ペナルティ適用）
                 const size_t exactCnt = runtime.stage1().exactLookupTokensFixed(
-                    ws.stage1(), forcedKanaView, scratch.exactSurfaces, 8);
+                    ws.stage1(), forcedKanaView, scratch.exactSurfaces, 8,
+                    hp_ime::kNormalNodePenaltyOptions);
                 for (size_t i = 0; i < exactCnt; ++i) {
                     pushCandidate(std::string(scratch.exactSurfaces[i]));
                 }
@@ -466,11 +467,14 @@ public:
                 }
             }
 
-            // 6. 単一文節時の辞書完全一致候補（Issue #15: 通常候補リストへの単漢字大放出は廃止し、
-            //    最大 kNormalExactLookupLimit 件までに抑える。大量の単漢字は末尾の「単漢字...」枠で展開）
+            // 6. 単一文節時の辞書完全一致候補（Issue #15 / #21: 統一ノードペナルティで単体漢字・短単語・
+            //    日本語読み由来アラビア数字を下方修正し、最大 kNormalExactLookupLimit 件までに抑える。
+            //    大量の単漢字は末尾の「単漢字...」枠でペナルティ除外のうえ展開する）
             if (currentSegments.size() == 1 && segLen >= 1 && segLen <= 6) {
                 std::vector<hp_ime::ExactTokenEntry> exactEntries;
-                runtime.stage1().exactLookupTokens(activeSeg.yomi, kNormalExactLookupLimit, exactEntries);
+                runtime.stage1().exactLookupTokens(
+                    activeSeg.yomi, kNormalExactLookupLimit, exactEntries,
+                    hp_ime::kNormalNodePenaltyOptions);
                 for (const auto& entry : exactEntries) {
                     pushCandidate(entry.surface);
                 }
@@ -576,10 +580,12 @@ public:
             });
         }
 
-        // 3. 実辞書上の単漢字エントリも補完
+        // 3. 実辞書上の単漢字エントリも補完（Issue #21: 明示的単漢字展開は単体漢字ペナルティの対象外）
         if (runtime.enginesReady() && segLen >= 1 && segLen <= 6) {
             std::vector<hp_ime::ExactTokenEntry> exactEntries;
-            runtime.stage1().exactLookupTokens(lookupYomi, kExactFullDumpLimit, exactEntries);
+            runtime.stage1().exactLookupTokens(
+                lookupYomi, kExactFullDumpLimit, exactEntries,
+                hp_ime::kSingleKanjiExpansionPenaltyOptions);
             for (const auto& entry : exactEntries) {
                 if (KanaUtils::countUtf8Chars(entry.surface) == 1) {
                     pushCandidate(entry.surface);

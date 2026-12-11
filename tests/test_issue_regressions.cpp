@@ -4,11 +4,13 @@
 #include "mokz/ipc/messages.hpp"
 #include "mokz/server/server_dispatcher.hpp"
 #include "mokz/server/session_manager.hpp"
+#include "mokz/session/candidate_builder.hpp"
 #include "mokz/session/mokz_session.hpp"
 #include "mokz/tsf/candidate_layout.hpp"
 #include "mokz/tsf/edit_session_queue.hpp"
 #include "mokz/tsf/key_translator.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -44,7 +46,15 @@ bool createSyntheticDictForIssues(const std::filesystem::path& dir) {
         int16_t     cost;
     };
     const std::vector<Entry> entries = {
+        {"に", "2", 2044, 1400},
+        {"に", "２", 2044, 1450},
         {"に", "に", 372, 2200},
+        {"し", "4", 2044, 1500},
+        {"し", "死", 1945, 1600},
+        {"し", "し", 638, 1750},
+        {"て", "て", 348, 1770},
+        {"えん", "円", 2011, 3800},
+        {"ねん", "年", 2011, 2600},
         {"で", "で", 370, 2200},
         {"の", "の", 374, 2200},
         {"を", "を", 379, 2200},
@@ -524,6 +534,42 @@ MOKZ_TEST(Issue20_WindowsServerEnglishFallbackAndFnKeyPenetration) {
     EXPECT_TRUE(joinPreedit(out).find("モkz") != std::string::npos);
     EXPECT_EQ(sm.handleKeyEvent(3, sid, specialEv(mokz::KeyCode::F8), out, &imeOpen), mokz::ipc::Status::Ok);
     EXPECT_TRUE(joinPreedit(out).find("ﾓkz") != std::string::npos);
+}
+
+// Issue #21: 単体漢字・短単語・日本語読み由来アラビア数字の統一下方修正回帰
+MOKZ_TEST(Issue21_UnifiedNodeScoreDownweightingRegression) {
+    mokz::EngineRuntime& rt = issueRuntime();
+    mokz::MokzSession    s(rt);
+
+    auto convertWord = [&](std::string_view romaji) {
+        (void)s.reset();
+        for (char c : romaji) {
+            (void)sendVerified(s, asciiEv(c));
+        }
+        return sendVerified(s, specialEv(mokz::KeyCode::Space));
+    };
+
+    // 助詞「に」・活用語「し」「して」が半角/全角アラビア数字・単体漢字・英単語より優先されること
+    EXPECT_EQ(joinPreedit(convertWord("ni")), std::string("に"));
+    EXPECT_EQ(joinPreedit(convertWord("shi")), std::string("し"));
+    EXPECT_EQ(joinPreedit(convertWord("shite")), std::string("して"));
+    EXPECT_EQ(joinPreedit(convertWord("site")), std::string("して"));
+
+    // 「100円」「2026年」等の助数詞付き連続数字は維持されること
+    EXPECT_EQ(joinPreedit(convertWord("100en")), std::string("100円"));
+    EXPECT_EQ(joinPreedit(convertWord("2026nen")), std::string("2026年"));
+
+    // 明示的「単漢字...」展開は単体漢字ペナルティの対象外で単漢字一覧を展開すること
+    (void)convertWord("kou");
+    auto listOut = sendVerified(s, specialEv(mokz::KeyCode::Space));
+    EXPECT_TRUE(listOut.candidates.visible);
+    EXPECT_FALSE(listOut.candidates.items.empty());
+    EXPECT_EQ(listOut.candidates.items.back(), std::string(mokz::CandidateBuilder::kSingleKanjiTriggerLabel));
+    const int triggerIdx = static_cast<int>(listOut.candidates.items.size()) - 1;
+    auto expanded = s.selectCandidate(triggerIdx);
+    EXPECT_TRUE(expanded.candidates.visible);
+    EXPECT_TRUE(std::find(expanded.candidates.items.begin(), expanded.candidates.items.end(), "高") !=
+                expanded.candidates.items.end());
 }
 
 MOKZ_TEST_MAIN()

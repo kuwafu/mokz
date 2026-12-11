@@ -265,20 +265,27 @@ public:
         std::vector<size_t> order(cands.size());
         std::iota(order.begin(), order.end(), 0);
 
+        const auto& scoringCfg = hp_ime::kDefaultNodeScoringConfig;
         if (runtime.activeRerankerBackend() == RerankerBackend::CnnGbdtV2 &&
             ws.stage1().cand_feature_count >= cands.size()) {
             runtime.rerankerV2().scoreCandidates(
                 ws.reranker().v2, cands, ws.stage1().cand_features,
                 ws.stage1().cand_feature_count, leftCtx, scores.data());
+            const size_t penLimit = std::min(cands.size(), hp_ime::kMaxRankCandidates);
+            for (size_t i = 0; i < penLimit; ++i) {
+                scores[i] -= static_cast<float>(ws.stage1().cand_node_penalties[i]) *
+                             scoringCfg.reranker_v2_penalty_scale;
+            }
             std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
                 return scores[a] > scores[b];
             });
         } else {
             size_t evalNodes = 0;
             runtime.reranker().scoreCandidatesTrie(ws.reranker(), cands, scores.data(), evalNodes);
+            const float gruWeight = scoringCfg.gru_v1_lm_weight;
             std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-                const int32_t sa = (a < costs.size() ? costs[a] : 0) - static_cast<int32_t>(scores[a] * 600.0f);
-                const int32_t sb = (b < costs.size() ? costs[b] : 0) - static_cast<int32_t>(scores[b] * 600.0f);
+                const int32_t sa = (a < costs.size() ? costs[a] : 0) - static_cast<int32_t>(scores[a] * gruWeight);
+                const int32_t sb = (b < costs.size() ? costs[b] : 0) - static_cast<int32_t>(scores[b] * gruWeight);
                 return sa < sb;
             });
         }
@@ -389,11 +396,17 @@ private:
         std::vector<float> scores(cands.size(), 0.0f);
         size_t bestIdx = 0;
 
+        const auto& scoringCfg = hp_ime::kDefaultNodeScoringConfig;
         if (runtime.activeRerankerBackend() == RerankerBackend::CnnGbdtV2 &&
             ws.stage1().cand_feature_count >= cands.size()) {
             runtime.rerankerV2().scoreCandidates(
                 ws.reranker().v2, cands, ws.stage1().cand_features,
                 ws.stage1().cand_feature_count, leftCtx, scores.data());
+            const size_t penLimit = std::min(cands.size(), hp_ime::kMaxRankCandidates);
+            for (size_t i = 0; i < penLimit; ++i) {
+                scores[i] -= static_cast<float>(ws.stage1().cand_node_penalties[i]) *
+                             scoringCfg.reranker_v2_penalty_scale;
+            }
             float bestGbdt = -std::numeric_limits<float>::infinity();
             for (size_t i = 0; i < cands.size(); ++i) {
                 if (scores[i] > bestGbdt) {
@@ -405,9 +418,10 @@ private:
             size_t evalNodes = 0;
             runtime.reranker().scoreCandidatesTrie(ws.reranker(), cands, scores.data(), evalNodes);
 
+            const float gruWeight = scoringCfg.gru_v1_lm_weight;
             int32_t bestScore = std::numeric_limits<int32_t>::max();
             for (size_t i = 0; i < cands.size(); ++i) {
-                const int32_t lmTerm   = static_cast<int32_t>(scores[i] * 600.0f);
+                const int32_t lmTerm   = static_cast<int32_t>(scores[i] * gruWeight);
                 const int32_t combined = (i < costs.size()) ? (costs[i] - lmTerm) : (-lmTerm);
                 if (combined < bestScore) {
                     bestScore = combined;

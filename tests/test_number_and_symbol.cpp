@@ -75,6 +75,7 @@ bool buildNumeralSymbolSyntheticModels(const std::filesystem::path& dir) {
         {"わ", "話", 1, 1, 60},
         {"わ", "羽", 1, 1, 200},
         {"わ", "輪", 1, 1, 220},
+        {"いちわ", "一話", 1, 1, 150},
         {"まん", "万", 1, 1, 60},
         {"せん", "戦", 1, 1, 40},
         {"せん", "千", 1, 1, 120},
@@ -86,15 +87,15 @@ bool buildNumeralSymbolSyntheticModels(const std::filesystem::path& dir) {
         {"3", "3", 1, 1, 30},
         {"15700", "15700", 1, 1, 30},
 
-        // "にわ" で実辞書同様に 二輪/庭/2話/にわ/二話/丹羽/2羽/に和 が上位を占める状況
+        // "にわ" で実辞書同様に 二輪/庭 が最上位で 2話/にわ/二話/丹羽/2羽/に和 が続く状況
         {"にわ", "二輪", 1, 1, 40},
         {"にわ", "庭", 1, 1, 50},
-        {"にわ", "2話", 1, 1, 60},
-        {"にわ", "にわ", 1, 1, 70},
-        {"にわ", "二話", 1, 1, 80},
-        {"にわ", "丹羽", 1, 1, 90},
-        {"にわ", "2羽", 1, 1, 100},
-        {"にわ", "に和", 1, 1, 110},
+        {"にわ", "2話", 1, 1, 1100},
+        {"にわ", "にわ", 1, 1, 1200},
+        {"にわ", "二話", 1, 1, 1300},
+        {"にわ", "丹羽", 1, 1, 1400},
+        {"にわ", "2羽", 1, 1, 1500},
+        {"にわ", "に和", 1, 1, 1600},
 
         // 記号読みの通常辞書エントリ
         {"かっこ", "括弧", 1, 1, 50},
@@ -547,6 +548,9 @@ MOKZ_TEST(RealDictionaryIssues10And11IfInstalled) {
     auto numOut = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
     EXPECT_EQ(numOut.preeditSegments.size(), size_t(1));
     EXPECT_EQ(joinPreedit(numOut), std::string("一万五千七百"));
+    numOut = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+    EXPECT_TRUE(numOut.candidates.visible);
+    EXPECT_FALSE(numOut.candidates.items.empty());
     EXPECT_EQ(numOut.candidates.items[0], std::string("一万五千七百"));
 
     assertRealTopPage("15700",           {"15700", "15,700", "一万五千七百"});

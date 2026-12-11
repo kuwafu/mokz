@@ -4,6 +4,7 @@
 #include "en_dict_format.hpp"
 #include "kenlm4_format.hpp"
 #include "mapped_file.hpp"
+#include "node_scoring_config.hpp"
 #include "stage1_features.hpp"
 #include <marisa.h>
 #include <algorithm>
@@ -77,13 +78,20 @@ struct Stage1Workspace {
 
     struct ExactTokRef {
         uint32_t tok_idx;
-        int16_t  cost;
+        int32_t  eff_cost;
     };
+
+    Stage1Workspace() {
+        ja_agent.init_state();
+        en_agent.init_state();
+        part_agent.init_state();
+    }
 
     alignas(64) BeamNode arena[kMaxArenaNodes];
     alignas(64) BeamNode buckets[kMaxChars + 1][kBucketCap];
     BioTaggerWorkspace      bio_ws;
     Stage1CandidateFeatures cand_features[kMaxRankCandidates];
+    int32_t                 cand_node_penalties[kMaxRankCandidates];
     ExactTokRef             exact_tok_buf[kMaxExactRefs];
     char                    fallback_text_buf[kFallbackTextCap];
     size_t                  fallback_char_offsets[kMaxChars + 1];
@@ -91,6 +99,9 @@ struct Stage1Workspace {
     uint16_t                fallback_active_count[kMaxChars + 1];
     uint16_t                fallback_bucket_sz[kMaxChars + 1];
     int32_t                 fallback_node_chain[kMaxChars];
+    marisa::Agent           ja_agent;
+    marisa::Agent           en_agent;
+    marisa::Agent           part_agent;
     size_t                  cand_feature_count = 0;
     size_t                  arena_size         = 0;
     uint64_t                bio_invoke_count   = 0; // BIO Tagger 発動回数カウンタ（テスト検証用）
@@ -117,46 +128,34 @@ constexpr std::array<uint8_t, kMozcPosCount> buildAllowedAfterEnglishPosTable() 
 
 class Stage1Engine {
 public:
+    static constexpr const NodeScoringConfig& scoringConfig() noexcept {
+        return kDefaultNodeScoringConfig;
+    }
+
     static inline bool isDigitChar(std::string_view s) noexcept {
-        if (s.size() == 1 && s[0] >= '0' && s[0] <= '9') return true;
-        if (s.size() == 3 && static_cast<unsigned char>(s[0]) == 0xEF &&
-            static_cast<unsigned char>(s[1]) == 0xBC &&
-            static_cast<unsigned char>(s[2]) >= 0x90 && static_cast<unsigned char>(s[2]) <= 0x99) {
-            return true;
-        }
-        return false;
+        return isSingleArabicDigitChar(s);
     }
 
     static inline bool isPureKatakana(std::string_view s) noexcept {
-        if (s.empty()) return false;
-        size_t i = 0;
-        while (i < s.size()) {
-            const unsigned char c0 = static_cast<unsigned char>(s[i]);
-            if (c0 != 0xE3 || i + 2 >= s.size()) return false;
-            const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
-            const unsigned char c2 = static_cast<unsigned char>(s[i + 2]);
-            const uint32_t cp = ((static_cast<uint32_t>(c0) & 0x0F) << 12) |
-                                ((static_cast<uint32_t>(c1) & 0x3F) << 6) |
-                                (static_cast<uint32_t>(c2) & 0x3F);
-            if (!((cp >= 0x30A1 && cp <= 0x30F6) || cp == 0x30FB || cp == 0x30FC)) {
-                return false;
-            }
-            i += 3;
-        }
-        return true;
+        return hp_ime::isPureKatakana(s);
+    }
+
+    static inline int32_t nodePenalty(
+        std::string_view surface,
+        std::string_view yomi,
+        int char_len,
+        uint16_t left_pos_id,
+        int16_t tok_cost,
+        NodePenaltyOptions opts = kNormalNodePenaltyOptions
+    ) noexcept {
+        return computeJapaneseNodePenalty(
+            surface, yomi, char_len, left_pos_id, tok_cost, kDefaultNodeScoringConfig, opts);
     }
 
     static inline int32_t shortTokenPenalty(std::string_view surface, int char_len, int16_t tok_cost) noexcept {
-        if (char_len < 2 || char_len > 4) return 0;
-        if (isPureKatakana(surface)) {
-            if (tok_cost >= 8500) return 4500;
-            if (tok_cost >= 6500) return 2800;
-            return 600;
-        }
-        if (tok_cost >= 8000) {
-            return 2500;
-        }
-        return 0;
+        return computeJapaneseNodePenalty(
+            surface, std::string_view{}, char_len, 1851u, tok_cost, kDefaultNodeScoringConfig,
+            kNormalNodePenaltyOptions);
     }
 
     static constexpr size_t   kMaxChars          = Stage1Workspace::kMaxChars;
@@ -452,7 +451,7 @@ public:
     }
 
     inline int32_t getPosCost(uint16_t rid, uint16_t lid) const noexcept {
-        if (rid >= pos_dim_ || lid >= pos_dim_) return 3000;
+        if (rid >= pos_dim_ || lid >= pos_dim_) return kDefaultNodeScoringConfig.pos_oob_fallback_cost;
         return pos_matrix_[static_cast<size_t>(rid) * pos_dim_ + lid];
     }
 
@@ -460,6 +459,7 @@ public:
     inline HybridLMScore evaluateHybrid4Gram(
         uint32_t w1, uint32_t w2, uint32_t w3, uint32_t w4, uint8_t depth
     ) const noexcept {
+        const auto& cfg = kDefaultNodeScoringConfig;
         // 1. 4-gram 検索 (文頭から3語以上進んでいる場合のみ)
         if (depth >= 3) {
             const uint64_t hi = (static_cast<uint64_t>(w1) << 32) | w2;
@@ -471,7 +471,7 @@ public:
                 });
             if (it4 != end4 && it4->key_hi == hi && it4->key_lo == lo) {
                 const float lp = codebook_->prob_table[3][it4->prob_q8];
-                const int32_t adj = static_cast<int32_t>(-380.0f * lp) - 450;
+                const int32_t adj = static_cast<int32_t>(cfg.lm_4gram_weight * lp) + cfg.lm_4gram_bonus;
                 return {lp, 4, adj};
             }
         }
@@ -486,7 +486,7 @@ public:
                 });
             if (it3 != end3 && it3->key_hi == hi && it3->w3 == w4) {
                 const float lp = codebook_->prob_table[2][it3->prob_q8];
-                const int32_t adj = static_cast<int32_t>(-340.0f * lp) - 200;
+                const int32_t adj = static_cast<int32_t>(cfg.lm_3gram_weight * lp) + cfg.lm_3gram_bonus;
                 return {lp, 3, adj};
             }
         }
@@ -499,8 +499,8 @@ public:
                 [](const BigramEntry& e, uint64_t k) { return e.key < k; });
             if (it2 != end2 && it2->key == key2) {
                 const float lp = codebook_->prob_table[1][it2->prob_q8];
-                const int32_t bo_pen = (depth >= 2) ? 120 : 0;
-                const int32_t adj = static_cast<int32_t>(-300.0f * lp) + bo_pen;
+                const int32_t bo_pen = (depth >= 2) ? cfg.lm_2gram_backoff_penalty : 0;
+                const int32_t adj = static_cast<int32_t>(cfg.lm_2gram_weight * lp) + bo_pen;
                 return {lp, 2, adj};
             }
         }
@@ -512,15 +512,16 @@ public:
                 [](const UnigramEntry& e, uint32_t k) { return e.w1 < k; });
             if (it1 != end1 && it1->w1 == w4) {
                 const float lp = codebook_->prob_table[0][it1->prob_q8];
-                const int32_t bo_pen = (depth >= 2) ? 450 : 200;
-                const int32_t adj = static_cast<int32_t>(-250.0f * lp) + bo_pen;
+                const int32_t bo_pen = (depth >= 2) ? cfg.lm_1gram_backoff_deep_penalty
+                                                    : cfg.lm_1gram_backoff_shallow_penalty;
+                const int32_t adj = static_cast<int32_t>(cfg.lm_1gram_weight * lp) + bo_pen;
                 return {lp, 1, adj};
             }
         }
 
         // 5. UNK (コーパス未観測遷移)
-        const int32_t unk_pen = (depth >= 2) ? 850 : 400;
-        return {-6.5f, 0, unk_pen};
+        const int32_t unk_pen = (depth >= 2) ? cfg.lm_unk_deep_penalty : cfg.lm_unk_shallow_penalty;
+        return {cfg.lm_unk_log_prob, 0, unk_pen};
     }
 
     // Top-N 変換候補を返す（完全 const・スレッド安全・巨大スタック不使用）
@@ -535,10 +536,12 @@ public:
         const EnAlignmentView* align = nullptr,
         bool suppress_english = false
     ) const {
+        const auto& cfg = kDefaultNodeScoringConfig;
         if (out_segments) out_segments->clear();
         if (out_costs) out_costs->clear();
         out_candidates.clear();
         ws.cand_feature_count = 0;
+        std::memset(ws.cand_node_penalties, 0, sizeof(ws.cand_node_penalties));
         if (yomi.empty() || !isInitialized()) return;
 
         // 1. UTF-8文字境界の抽出
@@ -575,8 +578,8 @@ public:
         active_start[0] = 0;
         active_count[0] = 1;
 
-        marisa::Agent agent;
-        marisa::Agent en_agent;
+        marisa::Agent& agent    = ws.ja_agent;
+        marisa::Agent& en_agent = ws.en_agent;
 
         auto push_to_bucket = [&](int end_char, const BeamNode& cand_node) noexcept {
             uint16_t& sz = bucket_sz[end_char];
@@ -635,7 +638,7 @@ public:
                         if ((ws.arena[p_idx].flags & kBeamFlagEnglish) != 0u) continue;
                         const int32_t c = ws.arena[p_idx].cum_cost +
                                           getPosCost(ws.arena[p_idx].right_pos_id, 2044) +
-                                          (3500 + (end_char - pos) * 200);
+                                          computeTypedDigitNodeCost(end_char - pos, cfg);
                         if (c < best_c) { best_c = c; best_p = p_idx; }
                     }
                     if (best_p >= 0) {
@@ -745,7 +748,7 @@ public:
                                         }
 
                                         // 助詞カナを日本語 Trie で完全一致検索
-                                        marisa::Agent part_agent;
+                                        marisa::Agent& part_agent = ws.part_agent;
                                         part_agent.set_query(part_kana.data(), part_kana.size());
                                         if (!trie_.lookup(part_agent)) break;
 
@@ -753,7 +756,18 @@ public:
                                         const uint32_t pt_start = token_offsets_[part_kid];
                                         const uint32_t pt_end   = token_offsets_[part_kid + 1];
 
-                                        // 親選択
+                                        // 親選択（融合英語ノードにも統一英語ノードペナルティを適用）
+                                        const int en_mid_end = (bridge_end > pos + 1) ? (bridge_end - 1) : bridge_end;
+                                        const bool fused_has_broken = align->hasRomajiBrokenInRange(
+                                            static_cast<size_t>(pos), static_cast<size_t>(bridge_end));
+                                        const bool fused_has_upper = align->hasUppercaseInRange(
+                                            static_cast<size_t>(pos), static_cast<size_t>(en_mid_end));
+                                        const int32_t fused_en_eff_cost =
+                                            static_cast<int32_t>(en_ent.base_cost) +
+                                            computeEnglishDictNodeAdjustment(
+                                                en_ent.tier, /*is_full_span=*/false,
+                                                fused_has_broken, fused_has_upper, cfg);
+
                                         int32_t best_c = kInfCost;
                                         int32_t best_p = -1;
                                         for (uint16_t bi = 0; bi < b_cnt; ++bi) {
@@ -764,13 +778,12 @@ public:
                                             }
                                             const int32_t c = prev.cum_cost +
                                                               getPosCost(prev.right_pos_id, kEnNounPosId) +
-                                                              static_cast<int32_t>(en_ent.base_cost);
+                                                              fused_en_eff_cost;
                                             if (c < best_c) { best_c = c; best_p = p_idx; }
                                         }
                                         if (best_p < 0 || ws.arena_size >= kMaxArenaNodes) break;
 
                                         // 中間英語ノードを arena へ確定配置（[pos, en_mid_end) と [en_mid_end, bridge_end) に分割）
-                                        const int en_mid_end = (bridge_end > pos + 1) ? (bridge_end - 1) : bridge_end;
                                         const BeamNode& parent = ws.arena[best_p];
                                         const uint8_t en_depth = static_cast<uint8_t>(
                                             parent.depth < 254 ? parent.depth + 1 : 254);
@@ -799,12 +812,16 @@ public:
                                         const uint8_t part_depth = static_cast<uint8_t>(
                                             en_depth < 254 ? en_depth + 1 : 254);
                                         uint32_t pushed = 0;
+                                        const int part_chars = countUtf8Codepoints(part_kana);
                                         for (uint32_t ti = pt_start; ti < pt_end && pushed < 4; ++ti) {
                                             const WordToken& ptok = tokens_[ti];
                                             if (!isAllowedAfterEnglishPos(ptok.left_pos_id)) continue;
+                                            const std::string_view psurf(str_pool_ + ptok.string_offset);
+                                            const int32_t ppen = computeJapaneseNodePenalty(
+                                                psurf, part_kana, part_chars, ptok.left_pos_id, ptok.cost, cfg);
                                             const int32_t pc = en_node.cum_cost +
                                                                getPosCost(kEnNounPosId, ptok.left_pos_id) +
-                                                               static_cast<int32_t>(ptok.cost);
+                                                               static_cast<int32_t>(ptok.cost) + ppen;
                                             push_to_bucket(bridge_end, BeamNode{
                                                 ti, en_arena_idx, pc, {0, 0, 0},
                                                 ptok.right_pos_id, static_cast<uint8_t>(en_mid_end),
@@ -842,16 +859,16 @@ public:
                             }
                         }
 
-                        // スパン全体完全一致（piano / potato 等）の非分割ボーナス、
-                        // およびローマ字破綻の無い Tier 2 曖昧語（sudo / make / take / note 等）への日本語優先調整
-                        int32_t en_eff_cost = static_cast<int32_t>(en_ent.base_cost);
-                        if (pos == 0 && end_char == n_chars) {
-                            en_eff_cost -= 1500;
-                        } else if (en_ent.tier == kEnDictTier2Ambiguous &&
-                                   !align->hasRomajiBrokenInRange(static_cast<size_t>(pos),
-                                                                  static_cast<size_t>(end_char))) {
-                            en_eff_cost += 2500;
-                        }
+                        // Issue #21: 英語辞書由来ノードの統一スコア下方修正（Tier 1/破綻あり全スパンのみ非分割ボーナス）
+                        const bool is_full_span = (pos == 0 && end_char == n_chars);
+                        const bool has_broken   = align->hasRomajiBrokenInRange(
+                            static_cast<size_t>(pos), static_cast<size_t>(end_char));
+                        const bool has_upper    = align->hasUppercaseInRange(
+                            static_cast<size_t>(pos), static_cast<size_t>(end_char));
+                        const int32_t en_eff_cost =
+                            static_cast<int32_t>(en_ent.base_cost) +
+                            computeEnglishDictNodeAdjustment(
+                                en_ent.tier, is_full_span, has_broken, has_upper, cfg);
 
                         int32_t best_c = kInfCost;
                         int32_t best_p = -1;
@@ -930,7 +947,8 @@ public:
                                 }
                             }
                             if (!cross) {
-                                const int32_t bio_cost = getPosCost(0, kEnNounPosId) + 3200;
+                                const int32_t bio_cost =
+                                    getPosCost(0, kEnNounPosId) + computeBioOovNodeCost(cfg);
                                 push_to_bucket(end_char, BeamNode{
                                     UINT32_MAX, 0, bio_cost, {0, 0, 0},
                                     kEnNounPosId, 0, static_cast<uint8_t>(end_char),
@@ -966,6 +984,7 @@ public:
                 const uint32_t t_start = token_offsets_[kid];
                 const uint32_t t_total = token_offsets_[kid + 1] - t_start;
                 const uint32_t t_limit = std::min<uint32_t>(t_total, static_cast<uint32_t>(kMaxTokensPerSlice));
+                const std::string_view yomi_slice(prefix_ptr, match_bytes);
 
                 for (uint32_t ti = 0; ti < t_limit; ++ti) {
                     const uint32_t tok_idx = t_start + ti;
@@ -973,7 +992,8 @@ public:
                     const int char_len = end_char - pos;
                     const std::string_view surf(str_pool_ + tok.string_offset);
                     const int32_t tok_eff_cost = static_cast<int32_t>(tok.cost) +
-                                                 shortTokenPenalty(surf, char_len, tok.cost);
+                                                 computeJapaneseNodePenalty(
+                                                     surf, yomi_slice, char_len, tok.left_pos_id, tok.cost, cfg);
                     const bool allowed_after_en = isAllowedAfterEnglishPos(tok.left_pos_id);
 
                     int32_t best_c1 = kInfCost, best_c2 = kInfCost, best_en_c = kInfCost, best_ja_c = kInfCost;
@@ -1012,7 +1032,7 @@ public:
                     };
 
                     push_ja_candidate(best_p1, best_c1);
-                    const bool pushed_p2 = (ti < 3 && best_p2 >= 0 && best_c2 < best_c1 + 1200);
+                    const bool pushed_p2 = (ti < 3 && best_p2 >= 0 && best_c2 < best_c1 + cfg.second_parent_margin);
                     if (pushed_p2) {
                         push_ja_candidate(best_p2, best_c2);
                     }
@@ -1053,7 +1073,7 @@ public:
                         ws.arena[p_idx].depth < 254 ? ws.arena[p_idx].depth + 1 : 254);
                     bucket_sz[pos + 1] = 1;
                     ws.buckets[pos + 1][0] = BeamNode{
-                        UINT32_MAX, p_idx, ws.arena[p_idx].cum_cost + 18000, {0, 0, 0},
+                        UINT32_MAX, p_idx, ws.arena[p_idx].cum_cost + cfg.oov_fallback_cost, {0, 0, 0},
                         0, static_cast<uint8_t>(pos), static_cast<uint8_t>(pos + 1),
                         next_depth, 0, 0, 0
                     };
@@ -1138,9 +1158,10 @@ public:
                     int   en_t1_cnt     = 0;
                     int   en_t2_cnt     = 0;
                     int   bio_cnt       = 0;
-                    int   en_char_cnt   = 0;
-                    bool  covers_broken = false;
-                    uint16_t prev_rid   = 0;
+                    int   en_char_cnt       = 0;
+                    int32_t cand_node_pen   = 0;
+                    bool  covers_broken     = false;
+                    uint16_t prev_rid       = 0;
 
                     for (int k = p_len - 1; k >= 0; --k) {
                         const BeamNode& bn   = ws.arena[node_chain[k]];
@@ -1157,14 +1178,30 @@ public:
                             lid = kEnNounPosId;
                             if (is_bio) {
                                 ++bio_cnt;
-                                wcost = 3200.0f;
+                                wcost = static_cast<float>(computeBioOovNodeCost(cfg));
+                                cand_node_pen += cfg.bio_oov_node_penalty;
                             } else if (en_hdr_ != nullptr && bn.token_idx < en_hdr_->entry_count) {
                                 const EnDictEntry& e = en_entries_[bn.token_idx];
-                                wcost = static_cast<float>(e.base_cost);
+                                const bool is_full = (bn.start_char == 0 && bn.end_char == static_cast<uint8_t>(n_chars));
+                                const bool has_brk = has_valid_align &&
+                                    align->hasRomajiBrokenInRange(static_cast<size_t>(bn.start_char),
+                                                                  static_cast<size_t>(bn.end_char));
+                                const bool has_up = has_valid_align &&
+                                    align->hasUppercaseInRange(static_cast<size_t>(bn.start_char),
+                                                               static_cast<size_t>(bn.end_char));
+                                const int32_t en_adj = computeEnglishDictNodeAdjustment(
+                                    e.tier, is_full, has_brk, has_up, cfg);
+                                wcost = static_cast<float>(static_cast<int32_t>(e.base_cost) + en_adj);
+                                // RerankerV2 は S1F_EN_TIER2_COUNT / 左文脈特徴量を自前で評価するため、
+                                // V2 補正用 cand_node_pen には英語基本ペナルティのみを積んで二重減点を防ぐ
+                                if (en_adj > 0) {
+                                    cand_node_pen += std::min(en_adj, cfg.english_dict_base_penalty);
+                                }
                                 if (e.tier == kEnDictTier1Safe) ++en_t1_cnt;
                                 else if (e.tier == kEnDictTier2Ambiguous) ++en_t2_cnt;
                             } else {
-                                wcost = 3200.0f;
+                                wcost = static_cast<float>(computeBioOovNodeCost(cfg));
+                                cand_node_pen += cfg.bio_oov_node_penalty;
                             }
                             if (has_valid_align &&
                                 align->hasRomajiBrokenInRange(static_cast<size_t>(bn.start_char),
@@ -1174,18 +1211,24 @@ public:
                         } else if (bn.token_idx == UINT32_MAX) {
                             lid = bn.right_pos_id;
                             if (bn.right_pos_id == 2044) {
-                                wcost = static_cast<float>(3500 + char_len * 200);
+                                wcost = static_cast<float>(computeTypedDigitNodeCost(char_len, cfg));
                             } else {
                                 ++oov_cnt;
-                                wcost = 18000.0f;
+                                wcost = static_cast<float>(cfg.oov_fallback_cost);
                             }
                         } else {
                             const WordToken& tok = tokens_[bn.token_idx];
                             lid = tok.left_pos_id;
-                            wcost = static_cast<float>(tok.cost);
                             const std::string_view surf(str_pool_ + tok.string_offset);
-                            if (shortTokenPenalty(surf, char_len, tok.cost) > 0) {
+                            const std::string_view node_yomi = yomi.substr(
+                                char_offsets[bn.start_char],
+                                char_offsets[bn.end_char] - char_offsets[bn.start_char]);
+                            const int32_t node_pen = computeJapaneseNodePenalty(
+                                surf, node_yomi, char_len, tok.left_pos_id, tok.cost, cfg);
+                            wcost = static_cast<float>(static_cast<int32_t>(tok.cost) + node_pen);
+                            if (node_pen > 0) {
                                 ++short_pen_cnt;
+                                cand_node_pen += node_pen;
                             }
                         }
 
@@ -1275,6 +1318,7 @@ public:
                     feat.v[S1F_HIRA_RATIO]              = static_cast<float>(hira_c) / surf_f;
                     feat.v[S1F_KATA_RATIO]              = static_cast<float>(kata_c) / surf_f;
                     feat.v[S1F_ASCII_RATIO]             = static_cast<float>(ascii_c) / surf_f;
+                    ws.cand_node_penalties[cand_idx]    = cand_node_pen;
                     ws.cand_feature_count = cand_idx + 1;
                 }
 
@@ -1300,13 +1344,16 @@ public:
                             seg.right_pos_id = kEnNounPosId;
                             seg.cost         = ((bn.flags & kBeamFlagBioOov) == 0u &&
                                                 en_hdr_ != nullptr && bn.token_idx < en_hdr_->entry_count)
-                                                   ? en_entries_[bn.token_idx].base_cost
-                                                   : 3200;
+                                                   ? (static_cast<int32_t>(en_entries_[bn.token_idx].base_cost) +
+                                                      cfg.english_dict_base_penalty)
+                                                   : computeBioOovNodeCost(cfg);
                         } else if (bn.token_idx == UINT32_MAX) {
                             seg.surface      = seg.yomi;
                             seg.left_pos_id  = bn.right_pos_id;
                             seg.right_pos_id = bn.right_pos_id;
-                            seg.cost         = 3500;
+                            seg.cost         = (bn.right_pos_id == 2044)
+                                                   ? computeTypedDigitNodeCost(seg.char_length, cfg)
+                                                   : cfg.oov_fallback_cost;
                         } else {
                             const WordToken& tok = tokens_[bn.token_idx];
                             seg.surface      = std::string(str_pool_ + tok.string_offset);
@@ -1380,18 +1427,19 @@ public:
         decodeTopN(ws, yomi, top_n, out_candidates, &out_costs);
     }
 
-    // Issue #20: ゼロヒープ・固定長ワークスペースで MARISA-Trie 完全一致の上位表記を返す
+    // Issue #20 / #21: ゼロヒープ・固定長ワークスペースで MARISA-Trie 完全一致の上位表記を返す
     size_t exactLookupTokensFixed(
         Stage1Workspace& ws,
         std::string_view yomi,
         std::string_view* out_surfaces,
-        size_t max_out
+        size_t max_out,
+        NodePenaltyOptions penalty_opts = kNormalNodePenaltyOptions
     ) const noexcept {
         if (yomi.empty() || !isInitialized() || out_surfaces == nullptr || max_out == 0) {
             return 0;
         }
         try {
-            marisa::Agent agent;
+            marisa::Agent& agent = ws.ja_agent;
             agent.set_query(yomi.data(), yomi.size());
             if (!trie_.lookup(agent)) return 0;
 
@@ -1400,19 +1448,25 @@ public:
             const uint32_t t_end   = token_offsets_[kid + 1];
             if (t_end <= t_start) return 0;
 
+            const int yomi_chars = countUtf8Codepoints(yomi);
+            const auto& cfg = kDefaultNodeScoringConfig;
             size_t ref_cnt = 0;
             for (uint32_t ti = t_start; ti < t_end && ref_cnt < Stage1Workspace::kMaxExactRefs; ++ti) {
                 const WordToken& tok = tokens_[ti];
                 const char* surf = str_pool_ + tok.string_offset;
                 if (!surf || !*surf) continue;
-                ws.exact_tok_buf[ref_cnt++] = {ti, tok.cost};
+                const std::string_view sv(surf);
+                const int32_t eff_cost = static_cast<int32_t>(tok.cost) +
+                                         computeJapaneseNodePenalty(
+                                             sv, yomi, yomi_chars, tok.left_pos_id, tok.cost, cfg, penalty_opts);
+                ws.exact_tok_buf[ref_cnt++] = {ti, eff_cost};
             }
             if (ref_cnt == 0) return 0;
 
-            // コスト昇順（安定化のため同コストは tok_idx 昇順）
+            // 統一ペナルティ反映後の実効コスト昇順（安定化のため同コストは tok_idx 昇順）
             std::sort(ws.exact_tok_buf, ws.exact_tok_buf + ref_cnt,
                       [](const Stage1Workspace::ExactTokRef& a, const Stage1Workspace::ExactTokRef& b) noexcept {
-                          if (a.cost != b.cost) return a.cost < b.cost;
+                          if (a.eff_cost != b.eff_cost) return a.eff_cost < b.eff_cost;
                           return a.tok_idx < b.tok_idx;
                       });
 
@@ -1470,7 +1524,7 @@ public:
             ws.fallback_active_start[0] = 0;
             ws.fallback_active_count[0] = 1;
 
-            marisa::Agent agent;
+            marisa::Agent& agent = ws.ja_agent;
 
             auto push_to_bucket = [&](int end_char, const BeamNode& cand_node) noexcept {
                 uint16_t& sz = ws.fallback_bucket_sz[end_char];
@@ -1522,6 +1576,8 @@ public:
                     const uint32_t t_start = token_offsets_[kid];
                     const uint32_t t_total = token_offsets_[kid + 1] - t_start;
                     const uint32_t t_limit = std::min<uint32_t>(t_total, static_cast<uint32_t>(kMaxTokensPerSlice));
+                    const std::string_view yomi_slice(prefix_ptr, match_bytes);
+                    const auto& cfg = kDefaultNodeScoringConfig;
 
                     for (uint32_t ti = 0; ti < t_limit; ++ti) {
                         const uint32_t tok_idx = t_start + ti;
@@ -1529,7 +1585,8 @@ public:
                         const int char_len     = end_char - pos;
                         const std::string_view surf(str_pool_ + tok.string_offset);
                         const int32_t tok_eff_cost = static_cast<int32_t>(tok.cost) +
-                                                     shortTokenPenalty(surf, char_len, tok.cost);
+                                                     computeJapaneseNodePenalty(
+                                                         surf, yomi_slice, char_len, tok.left_pos_id, tok.cost, cfg);
 
                         int32_t best_c1 = kInfCost, best_c2 = kInfCost;
                         int32_t best_p1 = -1,       best_p2 = -1;
@@ -1556,7 +1613,7 @@ public:
                                 d1, 0, 0, 0
                             });
                         }
-                        if (ti < 3 && best_p2 >= 0 && best_c2 < best_c1 + 1200) {
+                        if (ti < 3 && best_p2 >= 0 && best_c2 < best_c1 + cfg.second_parent_margin) {
                             const uint8_t d2 = static_cast<uint8_t>(
                                 ws.arena[best_p2].depth < 254 ? ws.arena[best_p2].depth + 1 : 254);
                             push_to_bucket(end_char, BeamNode{
@@ -1574,7 +1631,7 @@ public:
                         ws.arena[p_idx].depth < 254 ? ws.arena[p_idx].depth + 1 : 254);
                     ws.fallback_bucket_sz[pos + 1] = 1;
                     ws.buckets[pos + 1][0] = BeamNode{
-                        UINT32_MAX, p_idx, ws.arena[p_idx].cum_cost + 18000, {0, 0, 0},
+                        UINT32_MAX, p_idx, ws.arena[p_idx].cum_cost + kDefaultNodeScoringConfig.oov_fallback_cost, {0, 0, 0},
                         0, static_cast<uint8_t>(pos), static_cast<uint8_t>(pos + 1),
                         d, 0, 0, 0
                     };
@@ -1653,11 +1710,13 @@ public:
         }
     }
 
-    // MARISA-Trie 完全一致の全該当エントリを単体コスト昇順・重複排除して返す（単漢字・単語大放出用）
+    // MARISA-Trie 完全一致の全該当エントリを実効コスト昇順・重複排除して返す。
+    // 通常変換では統一ノードペナルティを適用し、明示的「単漢字...」展開では penalty_opts で除外する。
     void exactLookupTokens(
         std::string_view yomi,
         size_t max_tokens,
-        std::vector<ExactTokenEntry>& out_entries
+        std::vector<ExactTokenEntry>& out_entries,
+        NodePenaltyOptions penalty_opts = kNormalNodePenaltyOptions
     ) const {
         out_entries.clear();
         if (yomi.empty() || !isInitialized() || max_tokens == 0) return;
@@ -1671,29 +1730,43 @@ public:
         const uint32_t t_end   = token_offsets_[kid + 1];
         if (t_end <= t_start) return;
 
-        std::vector<ExactTokenEntry> raw;
+        const int yomi_chars = countUtf8Codepoints(yomi);
+        const auto& cfg = kDefaultNodeScoringConfig;
+
+        struct ScoredExactEntry {
+            ExactTokenEntry entry;
+            int32_t         eff_cost;
+        };
+        std::vector<ScoredExactEntry> raw;
         raw.reserve(t_end - t_start);
         for (uint32_t ti = t_start; ti < t_end; ++ti) {
             const WordToken& tok = tokens_[ti];
             const char* surf = str_pool_ + tok.string_offset;
             if (!surf || !*surf) continue;
-            raw.push_back(ExactTokenEntry{
-                std::string(surf),
-                tok.cost,
-                tok.left_pos_id,
-                tok.right_pos_id
+            const std::string_view sv(surf);
+            const int32_t eff_cost = static_cast<int32_t>(tok.cost) +
+                                     computeJapaneseNodePenalty(
+                                         sv, yomi, yomi_chars, tok.left_pos_id, tok.cost, cfg, penalty_opts);
+            raw.push_back(ScoredExactEntry{
+                ExactTokenEntry{
+                    std::string(sv),
+                    tok.cost,
+                    tok.left_pos_id,
+                    tok.right_pos_id
+                },
+                eff_cost
             });
         }
 
-        std::stable_sort(raw.begin(), raw.end(), [](const ExactTokenEntry& a, const ExactTokenEntry& b) {
-            return a.cost < b.cost;
+        std::stable_sort(raw.begin(), raw.end(), [](const ScoredExactEntry& a, const ScoredExactEntry& b) {
+            return a.eff_cost < b.eff_cost;
         });
 
         std::unordered_set<std::string> seen;
         seen.reserve(std::min(max_tokens, raw.size()) * 2);
-        for (auto& e : raw) {
-            if (seen.insert(e.surface).second) {
-                out_entries.push_back(std::move(e));
+        for (auto& item : raw) {
+            if (seen.insert(item.entry.surface).second) {
+                out_entries.push_back(std::move(item.entry));
                 if (out_entries.size() >= max_tokens) break;
             }
         }
@@ -1711,6 +1784,7 @@ public:
         std::vector<PredictiveEntry> collected;
         collected.reserve(max_results * 4);
 
+        const auto& cfg = kDefaultNodeScoringConfig;
         const size_t budget_per_prefix = std::max<size_t>(400, 3000 / prefixes.size());
         std::vector<ExactTokenEntry> exact_buf;
         marisa::Agent agent;
@@ -1718,10 +1792,12 @@ public:
         for (const std::string& prefix : prefixes) {
             if (prefix.empty()) continue;
 
-            // 1. プレフィックス完全一致を優先収集
-            exactLookupTokens(prefix, 8, exact_buf);
+            // 1. プレフィックス完全一致を優先収集（統一ノードペナルティ適用済み）
+            const int prefix_chars = countUtf8Codepoints(prefix);
+            exactLookupTokens(prefix, 8, exact_buf, kNormalNodePenaltyOptions);
             for (const auto& e : exact_buf) {
-                const int32_t pen = isPureKatakana(e.surface) && e.cost >= 8000 ? 4500 : 0;
+                const int32_t pen = computeJapaneseNodePenalty(
+                    e.surface, prefix, prefix_chars, e.left_pos_id, e.cost, cfg, kNormalNodePenaltyOptions);
                 collected.push_back(PredictiveEntry{prefix, e.surface, static_cast<int32_t>(e.cost) + pen});
             }
 
@@ -1737,14 +1813,17 @@ public:
                 const uint32_t t_start = token_offsets_[kid];
                 const uint32_t t_end   = token_offsets_[kid + 1];
                 const uint32_t t_limit = std::min<uint32_t>(t_end - t_start, 3u);
-                const int32_t len_pen  = static_cast<int32_t>(key_sv.size() - prefix.size()) * 220;
+                const int32_t len_pen  = static_cast<int32_t>(key_sv.size() - prefix.size()) *
+                                         cfg.predictive_len_penalty_per_byte;
+                const int key_chars = countUtf8Codepoints(key_sv);
 
                 for (uint32_t ti = 0; ti < t_limit; ++ti) {
                     const WordToken& tok = tokens_[t_start + ti];
                     const std::string_view surf(str_pool_ + tok.string_offset);
                     if (surf.empty()) continue;
-                    const int32_t kata_pen = (isPureKatakana(surf) && tok.cost >= 8000) ? 4500 : 0;
-                    const int32_t score = static_cast<int32_t>(tok.cost) + len_pen + kata_pen;
+                    const int32_t node_pen = computeJapaneseNodePenalty(
+                        surf, key_sv, key_chars, tok.left_pos_id, tok.cost, cfg, kNormalNodePenaltyOptions);
+                    const int32_t score = static_cast<int32_t>(tok.cost) + len_pen + node_pen;
                     collected.push_back(PredictiveEntry{std::string(key_sv), std::string(surf), score});
                 }
             }
@@ -1884,12 +1963,14 @@ private:
             node.cum_cost += lm.cost_adjustment;
 
             if (!is_en && node.token_idx != UINT32_MAX && lm.matched_order == 0) {
+                const auto& cfg = kDefaultNodeScoringConfig;
                 const int char_len = static_cast<int>(node.end_char) - static_cast<int>(node.start_char);
-                if (char_len >= 2 && char_len <= 4) {
+                if (char_len >= 1 && char_len <= 4) {
                     const WordToken& tok = tokens_[node.token_idx];
                     const std::string_view surf(str_pool_ + tok.string_offset);
-                    if (isPureKatakana(surf) || tok.cost >= 7000) {
-                        node.cum_cost += 2000;
+                    if (!isProtectedHiraganaFunctionToken(surf, tok.left_pos_id, tok.cost, cfg) &&
+                        (isPureKatakana(surf) || tok.cost >= cfg.unk_high_cost_threshold)) {
+                        node.cum_cost += cfg.unk_short_token_penalty;
                     }
                 }
             }

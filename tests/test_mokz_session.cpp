@@ -69,7 +69,7 @@ bool buildRichSyntheticModels(const std::filesystem::path& dir) {
         {"かんじ", "幹事", 1, 1, 300},
         // さきか？ -> 先か / あるな。 -> あるな。 / じゃな。 -> じゃな。
         {"さき", "先", 1, 1, 120},
-        {"さき", "咲き", 3, 3, 400},
+        {"さき", "咲き", 3, 3, 1500},
         {"さき", "崎", 1, 1, 500},
         {"さきか", "サキカ", 1, 1, 9800},
         {"さきか", "先夏", 1, 1, 9500},
@@ -2456,11 +2456,13 @@ MOKZ_TEST(Issue20EnglishNodeJapaneseFallbackAndFnKeyPenetration) {
             {"は", "は", 376, 376, 1500},
             {"に", "に", 372, 372, 1500},
             {"で", "で", 370, 370, 1500},
-            {"まで", "迄", 1851, 1851, 7500},
-            {"まで", "まで", 372, 372, 7800},
-            {"して", "為て", 1851, 1851, 7500},
-            {"して", "仕手", 1851, 1851, 7700},
-            {"して", "して", 617, 617, 7900},
+            // Issue #21 の英語ノード統一下方修正下でも英語判定文節フォールバック経路 (Issue #20) を
+            // 決定的に再現するため、合成辞書側の日本語候補コストを意図的に高く設定する
+            {"まで", "迄", 1851, 1851, 11200},
+            {"まで", "まで", 372, 372, 17200},
+            {"して", "為て", 1851, 1851, 11500},
+            {"して", "仕手", 1851, 1851, 11800},
+            {"して", "して", 617, 617, 17200},
         };
 
         marisa::Keyset ks;
@@ -2745,7 +2747,7 @@ MOKZ_TEST(Issue20EnglishNodeJapaneseFallbackAndFnKeyPenetration) {
         EXPECT_TRUE(session.isCharCaretMode());
         conv = session.handleKeyEvent(specialKey(mokz::KeyCode::Up));
         EXPECT_EQ(joinPreedit(conv), std::string("made"));
-        while (conv.charPos < 4) {
+        for (int guard = 0; guard < 16 && conv.charPos < 4; ++guard) {
             conv = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
         }
         EXPECT_EQ(conv.charPos, 4);
