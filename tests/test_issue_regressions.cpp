@@ -59,6 +59,10 @@ bool createSyntheticDictForIssues(const std::filesystem::path& dir) {
         {"の", "の", 374, 2200},
         {"を", "を", 379, 2200},
         {"は", "は", 376, 2200},
+        {"する", "する", 633, 2100},
+        {"ばん", "版", 2011, 2400},
+        {"かく", "書く", 500, 2600},
+        {"たけ", "竹", 1851, 3200},
         {"かんじ", "漢字", 1851, 3000},
         {"かんじ", "感じ", 1851, 3300},
         {"かんじ", "幹事", 1851, 3600},
@@ -570,6 +574,36 @@ MOKZ_TEST(Issue21_UnifiedNodeScoreDownweightingRegression) {
     EXPECT_TRUE(expanded.candidates.visible);
     EXPECT_TRUE(std::find(expanded.candidates.items.begin(), expanded.candidates.items.end(), "高") !=
                 expanded.candidates.items.end());
+}
+
+// Issue #22: 英語候補の名詞限定化および Trie 途切れバックトラック戻り目回帰
+MOKZ_TEST(Issue22_EnglishNounFilterAndTrieBacktrackBoundaryRegression) {
+    mokz::EngineRuntime& rt = issueRuntime();
+    if (!rt.stage1().hasEnDict()) return;
+    mokz::MokzSession s(rt);
+
+    auto convertWord = [&](std::string_view romaji) {
+        (void)s.reset();
+        for (char c : romaji) {
+            (void)sendVerified(s, asciiEv(c));
+        }
+        return sendVerified(s, specialEv(mokz::KeyCode::Space));
+    };
+
+    // 助詞付き・助詞なし戻り目分割（linuxwo / buildsuru / windowsban / pythonkaku）
+    EXPECT_EQ(joinPreedit(convertWord("linuxwo")), std::string("Linuxを"));
+    EXPECT_EQ(joinPreedit(convertWord("buildsuru")), std::string("buildする"));
+    EXPECT_EQ(joinPreedit(convertWord("windowsban")), std::string("Windows版"));
+    EXPECT_EQ(joinPreedit(convertWord("pythonkaku")), std::string("Python書く"));
+
+    // 連続英語名詞（buildtool）は日本語化されず英語のまま維持
+    EXPECT_EQ(joinPreedit(convertWord("buildtool")), std::string("buildtool"));
+
+    // 非名詞機能語・一般動詞の抑制（takeni -> 竹に、from/with/this は en_dict 非採用）
+    EXPECT_EQ(joinPreedit(convertWord("takeni")), std::string("竹に"));
+    EXPECT_FALSE(rt.stage1().lookupEnDictExact("from").found);
+    EXPECT_FALSE(rt.stage1().lookupEnDictExact("with").found);
+    EXPECT_FALSE(rt.stage1().lookupEnDictExact("this").found);
 }
 
 MOKZ_TEST_MAIN()

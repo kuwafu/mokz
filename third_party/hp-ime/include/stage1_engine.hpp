@@ -47,8 +47,11 @@ struct WordSegment {
     uint8_t flags = 0; // kBeamFlagEnglish / kBeamFlagBioOov
 };
 
-static constexpr uint8_t kBeamFlagEnglish = 0x01u;
-static constexpr uint8_t kBeamFlagBioOov  = 0x02u;
+static constexpr uint8_t kBeamFlagEnglish          = 0x01u;
+static constexpr uint8_t kBeamFlagBioOov           = 0x02u;
+static constexpr uint8_t kBeamFlagEnReturnBoundary = 0x04u; // Issue #22: Trie 途切れバックトラック戻り目境界
+static constexpr uint8_t kBeamFlagEnStrong         = 0x08u; // Issue #22: Tier 1 / 破綻 / 大文字の強い英語名詞
+static constexpr uint8_t kBeamFlagEnSubspanSplit   = 0x10u; // Issue #22: より長い英語名詞に包含される途中分割ノード
 
 struct alignas(32) BeamNode {
     uint32_t token_idx;      // WordToken index (UINT32_MAX = BOS or OOV; when English = en_dict key ID)
@@ -363,7 +366,7 @@ public:
     bool hasBioTagger() const noexcept { return bio_tagger_.isInitialized(); }
     const BioTagger& bioTagger() const noexcept { return bio_tagger_; }
 
-    // Stage 5 UX 意図判定向けの軽量・ゼロヒープ en_dict 参照 API
+    // Stage 5 UX 意図判定・Issue #22 戻り目検出向けの軽量・ゼロヒープ en_dict 参照 API
     struct EnLookupResult {
         bool             found     = false;
         uint8_t          tier      = 0;
@@ -373,77 +376,277 @@ public:
         std::string_view canonical{}; // string_pool 内ポインタ（空なら小文字キー同一）
     };
 
-    // 完全一致検索（raw_ascii の大文字小文字を CASE_SENSITIVE_ONLY 判定に使用）
+    struct EnJpBoundaryResult {
+        bool             found            = false;
+        size_t           split_raw_offset = 0;
+        uint32_t         en_entry_id      = UINT32_MAX;
+        std::string_view en_canonical{};
+        size_t           kana_len         = 0;
+    };
+
+    // 完全一致検索（ワークスペース再利用ゼロヒープ版・Issue #22 名詞限定フィルタ適用）
+    EnLookupResult lookupEnDictExact(Stage1Workspace& ws, std::string_view raw_ascii) const noexcept {
+        return lookupEnDictExactWithAgent(ws.en_agent, raw_ascii);
+    }
+
+    // 完全一致検索（ワークスペース不要の簡易版・Issue #22 名詞限定フィルタ適用）
     EnLookupResult lookupEnDictExact(std::string_view raw_ascii) const noexcept {
-        EnLookupResult res{};
-        if (!en_hdr_ || raw_ascii.empty() || raw_ascii.size() > 32) return res;
-        char lower_buf[32];
-        bool has_upper = false;
-        for (size_t i = 0; i < raw_ascii.size(); ++i) {
+        marisa::Agent ag;
+        return lookupEnDictExactWithAgent(ag, raw_ascii);
+    }
+
+    // 最長プレフィックス検索（ワークスペース再利用ゼロヒープ版・Issue #22 名詞限定フィルタ適用）
+    EnLookupResult lookupEnDictLongestPrefix(
+        Stage1Workspace& ws, std::string_view raw_ascii, bool tier1_only = false
+    ) const noexcept {
+        return lookupEnDictLongestPrefixWithAgent(ws.en_agent, raw_ascii, tier1_only);
+    }
+
+    // 最長プレフィックス検索（Tier 1 限定オプション付き・Issue #22 名詞限定フィルタ適用）
+    EnLookupResult lookupEnDictLongestPrefix(std::string_view raw_ascii, bool tier1_only = false) const noexcept {
+        marisa::Agent ag;
+        return lookupEnDictLongestPrefixWithAgent(ag, raw_ascii, tier1_only);
+    }
+
+    // MARISA-trie 前方一致確認（有効な英語名詞の継続候補が存在するか・ゼロヒープ）
+    bool hasAllowedEnDictPrefix(Stage1Workspace& ws, std::string_view raw_ascii) const noexcept {
+        return hasAllowedEnDictPrefixWithAgent(ws.en_agent, raw_ascii);
+    }
+
+    bool hasAllowedEnDictPrefix(std::string_view raw_ascii) const noexcept {
+        marisa::Agent ag;
+        return hasAllowedEnDictPrefixWithAgent(ag, raw_ascii);
+    }
+
+    // 日本語 MARISA-trie の先頭一致確認（ゼロヒープ・ハードコード助詞リスト不使用）
+    bool hasJapaneseDictPrefix(Stage1Workspace& ws, std::string_view kana) const noexcept {
+        return hasJapaneseDictPrefixWithAgent(ws.part_agent, kana);
+    }
+
+    bool hasJapaneseDictPrefix(std::string_view kana) const noexcept {
+        marisa::Agent ag;
+        return hasJapaneseDictPrefixWithAgent(ag, kana);
+    }
+
+    // Issue #22: MARISA-trie 前方一致途切れ + 最長英語名詞バックトラックによるゼロヒープ戻り目検出
+    // - ハードコード助詞リストは一切使用しない
+    // - 全スパンが英語名詞（node/code/gemini/cache/alpha/window/cargo 等）なら分割しない
+    // - 残余側も英語名詞（buildtool 等）なら英語のまま維持する
+    // - 残余側が厳格ローマ字変換可能かつ日本語辞書に成立する場合のみ戻り目として返す
+    EnJpBoundaryResult detectEnglishToJapaneseBoundary(
+        Stage1Workspace& ws,
+        std::string_view raw_ascii,
+        char* out_kana_buf,
+        size_t out_kana_cap,
+        bool live_typing_mode = false
+    ) const noexcept {
+        EnJpBoundaryResult out{};
+        if (!en_hdr_ || !isInitialized() || out_kana_buf == nullptr || out_kana_cap == 0u) {
+            return out;
+        }
+        const auto& cfg = kDefaultNodeScoringConfig;
+        const size_t n = raw_ascii.size();
+        if (n < 4u || n > 64u) return out;
+
+        char lower_buf[64];
+        bool has_any_upper = false;
+        for (size_t i = 0; i < n; ++i) {
             const unsigned char c = static_cast<unsigned char>(raw_ascii[i]);
+            if (c < 0x21u || c > 0x7Eu) return out;
             if (c >= 'A' && c <= 'Z') {
-                has_upper = true;
+                has_any_upper = true;
                 lower_buf[i] = static_cast<char>(c - 'A' + 'a');
             } else {
                 lower_buf[i] = static_cast<char>(c);
             }
         }
-        marisa::Agent ag;
-        ag.set_query(lower_buf, raw_ascii.size());
-        if (!en_trie_.lookup(ag)) return res;
-        const uint32_t kid = static_cast<uint32_t>(ag.key().id());
-        if (kid >= en_hdr_->entry_count) return res;
-        const EnDictEntry& ent = en_entries_[kid];
-        if ((ent.flags & kEnFlagCaseSensitiveOnly) != 0u && !has_upper) return res;
-        res.found     = true;
-        res.tier      = ent.tier;
-        res.flags     = ent.flags;
-        res.base_cost = ent.base_cost;
-        res.match_len = raw_ascii.size();
-        if (ent.canonical_offset != kEnDictCanonicalSameAsKey && ent.canonical_offset < en_str_pool_sz_) {
-            res.canonical = std::string_view(en_str_pool_ + ent.canonical_offset);
-        }
-        return res;
-    }
+        const std::string_view lower_all(lower_buf, n);
 
-    // 最長プレフィックス検索（Tier 1 限定オプション付き: MixedEnJaPreview 判定用）
-    EnLookupResult lookupEnDictLongestPrefix(std::string_view raw_ascii, bool tier1_only = false) const noexcept {
-        EnLookupResult best{};
-        if (!en_hdr_ || raw_ascii.empty()) return best;
-        char lower_buf[32];
-        const size_t copy_len = std::min<size_t>(raw_ascii.size(), sizeof(lower_buf));
-        for (size_t i = 0; i < copy_len; ++i) {
-            const unsigned char c = static_cast<unsigned char>(raw_ascii[i]);
-            lower_buf[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
+        // 1. 全体が有効な英語名詞と完全一致する場合は絶対に分割しない
+        if (lookupEnDictExactWithAgent(ws.en_agent, raw_ascii).found) {
+            return out;
         }
-        marisa::Agent ag;
-        ag.set_query(lower_buf, copy_len);
-        while (en_trie_.common_prefix_search(ag)) {
-            const size_t mlen = ag.key().length();
-            const uint32_t kid = static_cast<uint32_t>(ag.key().id());
-            if (kid >= en_hdr_->entry_count) continue;
-            const EnDictEntry& ent = en_entries_[kid];
-            if (tier1_only && ent.tier != kEnDictTier1Safe) continue;
-            if ((ent.flags & kEnFlagCaseSensitiveOnly) != 0u) {
-                bool has_upper = false;
+        // ライブ入力中で全体がまだ英語名詞の前方一致途中なら途切れまで待機する
+        if (live_typing_mode && hasAllowedEnDictPrefixWithAgent(ws.en_agent, raw_ascii)) {
+            return out;
+        }
+
+        // 2. 左から en_dict の完全一致英語名詞候補をすべて収集（ゼロヒープ固定配列）
+        struct ExactCandidate {
+            uint32_t kid;
+            uint8_t  split_len;
+            uint8_t  tier;
+            int16_t  base_cost;
+        };
+        ExactCandidate cands[16];
+        size_t cand_cnt = 0;
+
+        try {
+            ws.en_agent.set_query(lower_buf, std::min<size_t>(n, 32u));
+            while (en_trie_.common_prefix_search(ws.en_agent)) {
+                const size_t mlen = ws.en_agent.key().length();
+                if (mlen == 0u || mlen >= n) continue;
+                const uint32_t kid = static_cast<uint32_t>(ws.en_agent.key().id());
+                if (kid >= en_hdr_->entry_count) continue;
+                const EnDictEntry& ent = en_entries_[kid];
+                bool pref_has_upper = false;
                 for (size_t i = 0; i < mlen; ++i) {
-                    if (raw_ascii[i] >= 'A' && raw_ascii[i] <= 'Z') { has_upper = true; break; }
+                    if (raw_ascii[i] >= 'A' && raw_ascii[i] <= 'Z') {
+                        pref_has_upper = true;
+                        break;
+                    }
                 }
-                if (!has_upper) continue;
+                const std::string_view key_sv(lower_buf, mlen);
+                if (!isAllowedEnglishNounCandidate(key_sv, ent.flags, pref_has_upper)) {
+                    continue;
+                }
+                const size_t min_len = pref_has_upper
+                                           ? cfg.splitter_min_english_len
+                                           : cfg.splitter_min_lowercase_english_len;
+                if (mlen < min_len) continue;
+                if (cand_cnt < 16u) {
+                    cands[cand_cnt++] = {kid, static_cast<uint8_t>(mlen), ent.tier, ent.base_cost};
+                }
+                // 固有名詞＋バージョン数字（例: Windows11nosettei）も同一名詞終端として記録
+                size_t digit_end = mlen;
+                while (digit_end < n && raw_ascii[digit_end] >= '0' && raw_ascii[digit_end] <= '9') {
+                    ++digit_end;
+                }
+                if (digit_end > mlen && digit_end < n && cand_cnt < 16u) {
+                    cands[cand_cnt++] = {kid, static_cast<uint8_t>(digit_end), ent.tier, ent.base_cost};
+                }
             }
-            if (mlen >= best.match_len) {
-                best.found     = true;
-                best.tier      = ent.tier;
-                best.flags     = ent.flags;
-                best.base_cost = ent.base_cost;
-                best.match_len = mlen;
-                best.canonical = (ent.canonical_offset != kEnDictCanonicalSameAsKey &&
-                                  ent.canonical_offset < en_str_pool_sz_)
-                                     ? std::string_view(en_str_pool_ + ent.canonical_offset)
-                                     : std::string_view{};
+        } catch (...) {
+            return out;
+        }
+
+        if (cand_cnt == 0u) return out;
+
+        // 3. 左から MARISA-trie 前方一致が途切れる位置 break_len を確定（途切れなければ分割しない）
+        size_t break_len = n + 1u;
+        const size_t scan_start = cands[0].split_len;
+        for (size_t len = scan_start; len <= n; ++len) {
+            if (!hasAllowedEnDictPrefixWithAgent(ws.en_agent, raw_ascii.substr(0, len))) {
+                break_len = len;
+                break;
             }
         }
-        return best;
+        if (break_len > n) {
+            // まだ Trie 前方一致が継続中（例: buildin -> building）
+            return out;
+        }
+
+        // 4. 途切れ位置直前の最長完全一致英語名詞からバックトラックしつつ最良の日本語戻り目を検証
+        int32_t best_score = kInfCost;
+        char best_kana[192];
+        size_t best_kana_len = 0;
+
+        for (size_t ci = cand_cnt; ci > 0u; --ci) {
+            const ExactCandidate& c = cands[ci - 1u];
+            const size_t k = c.split_len;
+            if (k >= n) continue;
+
+            const std::string_view tail_raw = raw_ascii.substr(k);
+            // 残余は純粋な小文字 ASCII ローマ字列であること
+            bool tail_all_lower = !tail_raw.empty();
+            for (char ch : tail_raw) {
+                if (!(ch >= 'a' && ch <= 'z')) {
+                    tail_all_lower = false;
+                    break;
+                }
+            }
+            if (!tail_all_lower) continue;
+
+            // 残余側が英語名詞として成立する場合（例: buildtool）は日本語化せず英語として維持
+            if (lookupEnDictExactWithAgent(ws.en_agent, tail_raw).found) {
+                return EnJpBoundaryResult{};
+            }
+            // 残余先頭自体が 4 文字以上の強い英語名詞（Tier 1）で始まる複合語も英語維持
+            const EnLookupResult tail_pref =
+                lookupEnDictLongestPrefixWithAgent(ws.en_agent, tail_raw, /*tier1_only=*/true);
+            if (tail_pref.found && tail_pref.match_len == tail_raw.size()) {
+                return EnJpBoundaryResult{};
+            }
+
+            // 厳格ローマ字→かな変換（ライブ入力時は末尾単体 'n' を未確定扱いにして誤分割を防止）
+            char kana_tmp[192];
+            size_t kana_len = 0;
+            const bool allow_trailing_n = !live_typing_mode || (tail_raw.size() >= 3u);
+            if (!convertRomajiStrictToKanaFixed(tail_raw, kana_tmp, sizeof(kana_tmp), kana_len, allow_trailing_n)) {
+                continue;
+            }
+            const std::string_view kana_sv(kana_tmp, kana_len);
+            const int kana_chars = countUtf8Codepoints(kana_sv);
+            if (kana_chars <= 0) continue;
+
+            // 日本語 MARISA-trie で残余先頭が実在する日本語語彙として成立するか検証（ハードコード助詞不使用）
+            int32_t best_head_cost = kInfCost;
+            bool head_is_particle_or_sahen = false;
+            try {
+                ws.part_agent.set_query(kana_sv.data(), kana_sv.size());
+                while (trie_.common_prefix_search(ws.part_agent)) {
+                    const size_t mb = ws.part_agent.key().length();
+                    const int mchars = countUtf8Codepoints(kana_sv.substr(0, mb));
+                    const size_t jkid = ws.part_agent.key().id();
+                    const uint32_t ts = token_offsets_[jkid];
+                    const uint32_t te = token_offsets_[jkid + 1];
+                    const uint32_t lim = std::min<uint32_t>(te - ts, 8u);
+                    for (uint32_t ti = 0; ti < lim; ++ti) {
+                        const WordToken& tok = tokens_[ts + ti];
+                        const std::string_view surf(str_pool_ + tok.string_offset);
+                        const int32_t pen = computeJapaneseNodePenalty(
+                            surf, kana_sv.substr(0, mb), mchars, tok.left_pos_id, tok.cost, cfg);
+                        const bool allowed_func = isAllowedAfterEnglishPos(tok.left_pos_id);
+                        const int32_t extra = allowed_func ? 0 : cfg.english_after_non_particle_penalty;
+                        const int32_t sc = getPosCost(kEnNounPosId, tok.left_pos_id) +
+                                           static_cast<int32_t>(tok.cost) + pen + extra -
+                                           mchars * cfg.splitter_head_match_char_bonus;
+                        if (sc < best_head_cost) {
+                            best_head_cost = sc;
+                            head_is_particle_or_sahen = allowed_func;
+                        }
+                    }
+                }
+            } catch (...) {
+                continue;
+            }
+            if (best_head_cost >= kInfCost) {
+                continue;
+            }
+
+            // ライブ入力時の 1 かな確定は「2 文字以上のローマ字（wo/no/ni 等）かつ英語後続機能品詞」に限定
+            if (live_typing_mode && kana_chars == 1) {
+                if (tail_raw.size() < 2u || !head_is_particle_or_sahen) {
+                    continue;
+                }
+            }
+
+            // 英語名詞本体のコスト＋最長英語優遇（途中分割を抑制しつつ build+する vs builds+うる を構造評価）
+            const int32_t total_score = static_cast<int32_t>(c.base_cost) + best_head_cost -
+                                        static_cast<int32_t>(k) * cfg.splitter_en_length_bonus_per_char;
+            if (total_score < best_score) {
+                best_score = total_score;
+                out.found = true;
+                out.split_raw_offset = k;
+                out.en_entry_id = c.kid;
+                const EnDictEntry& ent = en_entries_[c.kid];
+                out.en_canonical = (ent.canonical_offset != kEnDictCanonicalSameAsKey &&
+                                    ent.canonical_offset < en_str_pool_sz_)
+                                       ? std::string_view(en_str_pool_ + ent.canonical_offset)
+                                       : std::string_view{};
+                best_kana_len = std::min(kana_len, sizeof(best_kana));
+                std::memcpy(best_kana, kana_tmp, best_kana_len);
+            }
+        }
+
+        if (!out.found || best_kana_len == 0u || best_kana_len > out_kana_cap) {
+            return EnJpBoundaryResult{};
+        }
+        std::memcpy(out_kana_buf, best_kana, best_kana_len);
+        out.kana_len = best_kana_len;
+        (void)lower_all;
+        (void)has_any_upper;
+        return out;
     }
 
     bool isInitialized() const noexcept {
@@ -652,7 +855,7 @@ public:
                 }
             }
 
-            // --- [B. 英語辞書 (en_dict.bin) 並列ノード注入（日本語パス非破壊）] ---
+            // --- [B. 英語辞書 (en_dict.bin) 並列ノード注入（名詞限定・最長英語優先・Trie 戻り目検出）] ---
             if (use_en_dict && align->isValidBoundary(static_cast<size_t>(pos))) {
                 const size_t raw_start = align->meta[pos].raw_start;
                 if (raw_start < align->raw_size) {
@@ -681,10 +884,37 @@ public:
                                            align->raw_ascii[raw_start - 1] == '/' ||
                                            align->raw_ascii[raw_start - 1] == '+'));
 
+                    // 1) 同一開始位置の全英語名詞一致をゼロヒープ固定配列へ収集し、最長一致スパンを特定
+                    struct EnHit {
+                        uint32_t kid;
+                        uint16_t raw_len;
+                        int16_t  end_char; // < 0 なら境界融合（クリーン境界未達）
+                        bool     has_upper;
+                    };
+                    EnHit en_hits[16];
+                    size_t en_hit_cnt = 0;
+                    size_t max_clean_en_raw_len = 0;
+
                     en_agent.set_query(lower_buf, copy_len);
                     while (en_trie_.common_prefix_search(en_agent)) {
-                        const size_t en_raw_len     = en_agent.key().length();
+                        const size_t en_raw_len = en_agent.key().length();
+                        const uint32_t en_kid = static_cast<uint32_t>(en_agent.key().id());
+                        if (en_kid >= en_hdr_->entry_count) continue;
+                        const EnDictEntry& en_ent = en_entries_[en_kid];
                         const size_t target_raw_end = raw_start + en_raw_len;
+
+                        bool hit_has_upper = false;
+                        for (size_t ri = raw_start; ri < target_raw_end && ri < align->raw_size; ++ri) {
+                            if (align->raw_ascii[ri] >= 'A' && align->raw_ascii[ri] <= 'Z') {
+                                hit_has_upper = true;
+                                break;
+                            }
+                        }
+                        // Issue #22: 英語候補の名詞限定フィルタ（前置詞・冠詞・代名詞・一般動詞等を除外）
+                        if (!isAllowedEnglishNounCandidate(
+                                std::string_view(lower_buf, en_raw_len), en_ent.flags, hit_has_upper)) {
+                            continue;
+                        }
 
                         int end_char = pos + 1;
                         while (end_char < n_chars &&
@@ -696,38 +926,83 @@ public:
                                static_cast<size_t>(align->meta[end_char - 1].raw_end) == target_raw_end) {
                             ++end_char;
                         }
-                        // (2) 英語語末子音が後続助詞と1かな単位へ融合したケースの救済
-                        //     例: proxmoxno (x+n -> ん, o -> お), pythonno (n+n -> ん, o -> お), rustha (t+h+a -> てゃ)
-                        if (end_char > n_chars ||
-                            !align->isValidBoundary(static_cast<size_t>(end_char)) ||
-                            static_cast<size_t>(align->meta[end_char - 1].raw_end) != target_raw_end) {
-                            const uint32_t en_kid = static_cast<uint32_t>(en_agent.key().id());
-                            if (en_kid < en_hdr_->entry_count) {
-                                const EnDictEntry& en_ent = en_entries_[en_kid];
-                                // 融合したかな単位 (meta[split_c].raw_start < target_raw_end < meta[split_c].raw_end) を探す
-                                int split_c = pos;
-                                while (split_c < n_chars &&
-                                       static_cast<size_t>(align->meta[split_c].raw_end) <= target_raw_end) {
-                                    ++split_c;
-                                }
-                                if (split_c < n_chars &&
-                                    static_cast<size_t>(align->meta[split_c].raw_start) < target_raw_end &&
-                                    target_raw_end < static_cast<size_t>(align->meta[split_c].raw_end)) {
-                                    // target_raw_end 以降 1〜3 文字先の有効境界 bridge_end で後続助詞ローマ字と一致するか確認
+                        const bool is_clean =
+                            (end_char <= n_chars &&
+                             align->isValidBoundary(static_cast<size_t>(end_char)) &&
+                             static_cast<size_t>(align->meta[end_char - 1].raw_end) == target_raw_end);
+
+                        if (is_clean && en_raw_len > max_clean_en_raw_len) {
+                            max_clean_en_raw_len = en_raw_len;
+                        }
+                        if (en_hit_cnt < 16u) {
+                            en_hits[en_hit_cnt++] = {
+                                en_kid,
+                                static_cast<uint16_t>(en_raw_len),
+                                is_clean ? static_cast<int16_t>(end_char) : static_cast<int16_t>(-1),
+                                hit_has_upper
+                            };
+                        }
+                    }
+
+                    // 2) 収集済み英語名詞候補を展開（最長英語優先・融合境界の一般ローマ字復元・戻り目付与）
+                    for (size_t hi = 0; hi < en_hit_cnt; ++hi) {
+                        const EnHit& hit = en_hits[hi];
+                        const uint32_t en_kid = hit.kid;
+                        const size_t en_raw_len = hit.raw_len;
+                        const size_t target_raw_end = raw_start + en_raw_len;
+                        const EnDictEntry& en_ent = en_entries_[en_kid];
+
+                        // (a) 英語語末子音が後続日本語と1かな単位へ融合したケースの構造救済
+                        //     例: pythonno (n+n -> ん, o -> お), rustha (t+h+a -> てゃ)
+                        //     ※ ハードコード助詞リストは使わず厳格ローマ字変換＋日本語 MARISA-trie で検証する
+                        if (hit.end_char < 0) {
+                            int split_c = pos;
+                            while (split_c < n_chars &&
+                                   static_cast<size_t>(align->meta[split_c].raw_end) <= target_raw_end) {
+                                ++split_c;
+                            }
+                            if (split_c < n_chars &&
+                                static_cast<size_t>(align->meta[split_c].raw_start) < target_raw_end &&
+                                target_raw_end < static_cast<size_t>(align->meta[split_c].raw_end)) {
+                                // 子音起点の融合のみ対象（builds|u のように CV 音節の母音だけを切り離す誤分割を防ぐ）
+                                const char first_tail =
+                                    static_cast<char>(align->raw_ascii[target_raw_end] >= 'A' &&
+                                                              align->raw_ascii[target_raw_end] <= 'Z'
+                                                          ? align->raw_ascii[target_raw_end] - 'A' + 'a'
+                                                          : align->raw_ascii[target_raw_end]);
+                                const bool starts_with_consonant =
+                                    (first_tail >= 'a' && first_tail <= 'z') &&
+                                    !(first_tail == 'a' || first_tail == 'i' || first_tail == 'u' ||
+                                      first_tail == 'e' || first_tail == 'o');
+                                if (starts_with_consonant) {
                                     for (int bridge_end = split_c + 1;
                                          bridge_end <= n_chars && bridge_end <= split_c + 3;
                                          ++bridge_end) {
                                         if (!align->isValidBoundary(static_cast<size_t>(bridge_end))) continue;
                                         const size_t bridge_raw_end = align->meta[bridge_end - 1].raw_end;
-                                        if (bridge_raw_end <= target_raw_end ||
-                                            bridge_raw_end - target_raw_end > 3 ||
+                                        if (bridge_raw_end <= target_raw_end + 1u ||
+                                            bridge_raw_end - target_raw_end > 6u ||
                                             bridge_raw_end > align->raw_size) {
                                             continue;
                                         }
-                                        const std::string_view part_kana = matchFusedParticleRomaji(
-                                            std::string_view(align->raw_ascii + target_raw_end,
-                                                             bridge_raw_end - target_raw_end));
-                                        if (part_kana.empty()) continue;
+                                        char fused_raw_lo[8];
+                                        const size_t flen = bridge_raw_end - target_raw_end;
+                                        for (size_t fi = 0; fi < flen; ++fi) {
+                                            const unsigned char fc =
+                                                static_cast<unsigned char>(align->raw_ascii[target_raw_end + fi]);
+                                            fused_raw_lo[fi] = (fc >= 'A' && fc <= 'Z')
+                                                                   ? static_cast<char>(fc - 'A' + 'a')
+                                                                   : static_cast<char>(fc);
+                                        }
+                                        char part_kana_buf[24];
+                                        size_t part_kana_len = 0;
+                                        if (!convertRomajiStrictToKanaFixed(
+                                                std::string_view(fused_raw_lo, flen),
+                                                part_kana_buf, sizeof(part_kana_buf), part_kana_len,
+                                                /*allow_trailing_n=*/true)) {
+                                            continue;
+                                        }
+                                        const std::string_view part_kana(part_kana_buf, part_kana_len);
 
                                         if (forced_boundaries) {
                                             bool cross = false;
@@ -736,63 +1011,60 @@ public:
                                             }
                                             if (cross) break;
                                         }
-                                        if ((en_ent.flags & kEnFlagCaseSensitiveOnly) != 0u) {
-                                            bool has_up = false;
-                                            for (size_t ri = raw_start; ri < target_raw_end; ++ri) {
-                                                if (align->raw_ascii[ri] >= 'A' && align->raw_ascii[ri] <= 'Z') {
-                                                    has_up = true;
-                                                    break;
-                                                }
-                                            }
-                                            if (!has_up) break;
-                                        }
 
-                                        // 助詞カナを日本語 Trie で完全一致検索
+                                        // 復元かなを日本語 Trie で完全一致検索
                                         marisa::Agent& part_agent = ws.part_agent;
                                         part_agent.set_query(part_kana.data(), part_kana.size());
-                                        if (!trie_.lookup(part_agent)) break;
+                                        if (!trie_.lookup(part_agent)) continue;
 
                                         const size_t part_kid = part_agent.key().id();
                                         const uint32_t pt_start = token_offsets_[part_kid];
                                         const uint32_t pt_end   = token_offsets_[part_kid + 1];
 
-                                        // 親選択（融合英語ノードにも統一英語ノードペナルティを適用）
                                         const int en_mid_end = (bridge_end > pos + 1) ? (bridge_end - 1) : bridge_end;
                                         const bool fused_has_broken = align->hasRomajiBrokenInRange(
                                             static_cast<size_t>(pos), static_cast<size_t>(bridge_end));
-                                        const bool fused_has_upper = align->hasUppercaseInRange(
-                                            static_cast<size_t>(pos), static_cast<size_t>(en_mid_end));
+                                        const bool fused_is_strong =
+                                            (en_ent.tier == kEnDictTier1Safe || fused_has_broken || hit.has_upper);
                                         const int32_t fused_en_eff_cost =
                                             static_cast<int32_t>(en_ent.base_cost) +
                                             computeEnglishDictNodeAdjustment(
                                                 en_ent.tier, /*is_full_span=*/false,
-                                                fused_has_broken, fused_has_upper, cfg);
+                                                fused_has_broken, hit.has_upper, cfg);
 
                                         int32_t best_c = kInfCost;
                                         int32_t best_p = -1;
                                         for (uint16_t bi = 0; bi < b_cnt; ++bi) {
                                             const int32_t p_idx = static_cast<int32_t>(b_start + bi);
                                             const BeamNode& prev = ws.arena[p_idx];
-                                            if ((prev.flags & kBeamFlagEnglish) != 0u && !explicit_en_boundary) {
-                                                continue;
-                                            }
+                                            const bool prev_is_en = (prev.flags & kBeamFlagEnglish) != 0u;
+                                            const bool allow_chain =
+                                                prev_is_en && (explicit_en_boundary ||
+                                                               (fused_is_strong && (prev.flags & kBeamFlagEnStrong) != 0u));
+                                            if (prev_is_en && !allow_chain) continue;
+                                            const int32_t chain_pen =
+                                                (prev_is_en && !explicit_en_boundary) ? cfg.english_compound_chain_penalty : 0;
                                             const int32_t c = prev.cum_cost +
                                                               getPosCost(prev.right_pos_id, kEnNounPosId) +
-                                                              fused_en_eff_cost;
+                                                              fused_en_eff_cost + chain_pen;
                                             if (c < best_c) { best_c = c; best_p = p_idx; }
                                         }
                                         if (best_p < 0 || ws.arena_size >= kMaxArenaNodes) break;
 
-                                        // 中間英語ノードを arena へ確定配置（[pos, en_mid_end) と [en_mid_end, bridge_end) に分割）
                                         const BeamNode& parent = ws.arena[best_p];
                                         const uint8_t en_depth = static_cast<uint8_t>(
                                             parent.depth < 254 ? parent.depth + 1 : 254);
 
+                                        uint8_t fused_flags = kBeamFlagEnglish;
+                                        if (fused_is_strong) {
+                                            fused_flags = static_cast<uint8_t>(
+                                                fused_flags | kBeamFlagEnStrong | kBeamFlagEnReturnBoundary);
+                                        }
                                         BeamNode en_node{
                                             en_kid, best_p, best_c, {0, 0, 0},
                                             kEnNounPosId, static_cast<uint8_t>(pos),
                                             static_cast<uint8_t>(en_mid_end),
-                                            en_depth, kBeamFlagEnglish,
+                                            en_depth, fused_flags,
                                             static_cast<uint8_t>(std::min<size_t>(en_raw_len, 255u)), 0
                                         };
                                         char surf_scratch[32];
@@ -815,13 +1087,16 @@ public:
                                         const int part_chars = countUtf8Codepoints(part_kana);
                                         for (uint32_t ti = pt_start; ti < pt_end && pushed < 4; ++ti) {
                                             const WordToken& ptok = tokens_[ti];
-                                            if (!isAllowedAfterEnglishPos(ptok.left_pos_id)) continue;
+                                            const bool is_func_pos = isAllowedAfterEnglishPos(ptok.left_pos_id);
+                                            if (!is_func_pos && !fused_is_strong) continue;
                                             const std::string_view psurf(str_pool_ + ptok.string_offset);
                                             const int32_t ppen = computeJapaneseNodePenalty(
                                                 psurf, part_kana, part_chars, ptok.left_pos_id, ptok.cost, cfg);
+                                            const int32_t non_part_pen =
+                                                is_func_pos ? 0 : cfg.english_after_non_particle_penalty;
                                             const int32_t pc = en_node.cum_cost +
                                                                getPosCost(kEnNounPosId, ptok.left_pos_id) +
-                                                               static_cast<int32_t>(ptok.cost) + ppen;
+                                                               static_cast<int32_t>(ptok.cost) + ppen + non_part_pen;
                                             push_to_bucket(bridge_end, BeamNode{
                                                 ti, en_arena_idx, pc, {0, 0, 0},
                                                 ptok.right_pos_id, static_cast<uint8_t>(en_mid_end),
@@ -840,6 +1115,8 @@ public:
                             continue;
                         }
 
+                        // (b) クリーン境界に一致した英語名詞ノード
+                        const int end_char = static_cast<int>(hit.end_char);
                         if (forced_boundaries) {
                             bool cross = false;
                             for (int fb : *forced_boundaries) {
@@ -848,39 +1125,55 @@ public:
                             if (cross) continue;
                         }
 
-                        const uint32_t en_kid = static_cast<uint32_t>(en_agent.key().id());
-                        if (en_kid >= en_hdr_->entry_count) continue;
-                        const EnDictEntry& en_ent = en_entries_[en_kid];
+                        const bool is_full_span      = (pos == 0 && end_char == n_chars);
+                        const bool has_broken        = align->hasRomajiBrokenInRange(
+                            static_cast<size_t>(pos), static_cast<size_t>(end_char));
+                        const bool is_strict_subspan = (en_raw_len < max_clean_en_raw_len);
+                        const bool is_strong_en =
+                            (en_ent.tier == kEnDictTier1Safe || has_broken || hit.has_upper);
 
-                        if ((en_ent.flags & kEnFlagCaseSensitiveOnly) != 0u) {
-                            if (!align->hasUppercaseInRange(static_cast<size_t>(pos),
-                                                            static_cast<size_t>(end_char))) {
-                                continue;
+                        // Issue #22: Trie 途切れバックトラック戻り目判定
+                        // - 最長クリーン一致英語名詞であり、後続に日本語があり、
+                        //   後続側が英語名詞ではなく日本語辞書に成立する場合にのみ戻り目フラグを付与する
+                        bool is_return_boundary = false;
+                        if (!is_strict_subspan && is_strong_en && end_char < n_chars &&
+                            target_raw_end < align->raw_size) {
+                            const std::string_view rem_raw(
+                                align->raw_ascii + target_raw_end, align->raw_size - target_raw_end);
+                            const bool rem_is_en_noun =
+                                lookupEnDictExactWithAgent(en_agent, rem_raw).found;
+                            const bool next_is_broken =
+                                (align->meta[end_char].flags & EnAlignmentView::kFlagRomajiBroken) != 0u;
+                            if (!rem_is_en_noun && !next_is_broken) {
+                                const std::string_view rem_yomi = yomi.substr(char_offsets[end_char]);
+                                if (hasJapaneseDictPrefixWithAgent(ws.part_agent, rem_yomi)) {
+                                    is_return_boundary = true;
+                                }
                             }
                         }
 
-                        // Issue #21: 英語辞書由来ノードの統一スコア下方修正（Tier 1/破綻あり全スパンのみ非分割ボーナス）
-                        const bool is_full_span = (pos == 0 && end_char == n_chars);
-                        const bool has_broken   = align->hasRomajiBrokenInRange(
-                            static_cast<size_t>(pos), static_cast<size_t>(end_char));
-                        const bool has_upper    = align->hasUppercaseInRange(
-                            static_cast<size_t>(pos), static_cast<size_t>(end_char));
                         const int32_t en_eff_cost =
                             static_cast<int32_t>(en_ent.base_cost) +
                             computeEnglishDictNodeAdjustment(
-                                en_ent.tier, is_full_span, has_broken, has_upper, cfg);
+                                en_ent.tier, is_full_span, has_broken, hit.has_upper, cfg, is_strict_subspan);
 
                         int32_t best_c = kInfCost;
                         int32_t best_p = -1;
                         for (uint16_t bi = 0; bi < b_cnt; ++bi) {
                             const int32_t p_idx = static_cast<int32_t>(b_start + bi);
                             const BeamNode& prev = ws.arena[p_idx];
-                            if ((prev.flags & kBeamFlagEnglish) != 0u && !explicit_en_boundary) {
+                            const bool prev_is_en = (prev.flags & kBeamFlagEnglish) != 0u;
+                            const bool allow_en_chain =
+                                prev_is_en && (explicit_en_boundary ||
+                                               (is_strong_en && (prev.flags & kBeamFlagEnStrong) != 0u));
+                            if (prev_is_en && !allow_en_chain) {
                                 continue;
                             }
+                            const int32_t chain_pen =
+                                (prev_is_en && !explicit_en_boundary) ? cfg.english_compound_chain_penalty : 0;
                             const int32_t c = prev.cum_cost +
                                               getPosCost(prev.right_pos_id, kEnNounPosId) +
-                                              en_eff_cost;
+                                              en_eff_cost + chain_pen;
                             if (c < best_c) {
                                 best_c = c;
                                 best_p = p_idx;
@@ -888,12 +1181,17 @@ public:
                         }
 
                         if (best_p >= 0) {
+                            uint8_t node_flags = kBeamFlagEnglish;
+                            if (is_strong_en) node_flags = static_cast<uint8_t>(node_flags | kBeamFlagEnStrong);
+                            if (is_return_boundary) node_flags = static_cast<uint8_t>(node_flags | kBeamFlagEnReturnBoundary);
+                            if (is_strict_subspan) node_flags = static_cast<uint8_t>(node_flags | kBeamFlagEnSubspanSplit);
+
                             const uint8_t next_depth = static_cast<uint8_t>(
                                 ws.arena[best_p].depth < 254 ? ws.arena[best_p].depth + 1 : 254);
                             push_to_bucket(end_char, BeamNode{
                                 en_kid, best_p, best_c, {0, 0, 0},
                                 kEnNounPosId, static_cast<uint8_t>(pos), static_cast<uint8_t>(end_char),
-                                next_depth, kBeamFlagEnglish,
+                                next_depth, node_flags,
                                 static_cast<uint8_t>(std::min<size_t>(en_raw_len, 255u)), 0
                             });
                             if (pos == 0 && end_char > en_pos0_max_end) {
@@ -904,7 +1202,7 @@ public:
                 }
             }
 
-            // --- [B2. OOV 限定 BIO Tagger 並列エッジ注入（ローマ字破綻/識別子あり かつ en_dict 未カバー時のみ発動）] ---
+            // --- [B2. OOV 限定 BIO Tagger 並列エッジ注入（名詞限定フィルタ＋en_dict 未カバー時のみ発動）] ---
             if (pos == 0 && can_use_bio && align->raw_size >= 4 && align->raw_size <= kBioTaggerMaxLen) {
                 int first_oov_char = -1;
                 for (int ci = 0; ci < n_chars; ++ci) {
@@ -923,38 +1221,69 @@ public:
                 if (first_oov_char >= 0 && en_pos0_max_end <= first_oov_char) {
                     ++ws.bio_invoke_count;
                     const BioPrediction pred = bio_tagger_.predictBoundary(
-                        ws.bio_ws, std::string_view(align->raw_ascii, align->raw_size), 0.75f);
+                        ws.bio_ws, std::string_view(align->raw_ascii, align->raw_size),
+                        cfg.bio_tagger_min_confidence);
                     if (pred.valid && pred.split_raw_offset >= 2 && pred.split_raw_offset < align->raw_size) {
                         const size_t k_raw = pred.split_raw_offset;
-                        int end_char = 1;
-                        while (end_char < n_chars &&
-                               static_cast<size_t>(align->meta[end_char - 1].raw_end) < k_raw) {
-                            ++end_char;
-                        }
-                        while (end_char < n_chars &&
-                               !align->isValidBoundary(static_cast<size_t>(end_char)) &&
-                               static_cast<size_t>(align->meta[end_char - 1].raw_end) == k_raw) {
-                            ++end_char;
-                        }
-                        if (end_char > 0 && end_char < n_chars &&
-                            align->isValidBoundary(static_cast<size_t>(end_char)) &&
-                            static_cast<size_t>(align->meta[end_char - 1].raw_end) == k_raw &&
-                            !align->hasRomajiBrokenInRange(static_cast<size_t>(end_char), static_cast<size_t>(n_chars))) {
-                            bool cross = false;
-                            if (forced_boundaries) {
-                                for (int fb : *forced_boundaries) {
-                                    if (0 < fb && end_char > fb) { cross = true; break; }
-                                }
+                        // Issue #22: BIO Tagger の予測英語スパンにも名詞限定フィルタを適用
+                        char oov_lo[kBioTaggerMaxLen];
+                        const size_t oov_len = std::min<size_t>(k_raw, sizeof(oov_lo));
+                        bool oov_has_upper = false;
+                        for (size_t ri = 0; ri < oov_len; ++ri) {
+                            const unsigned char ch = static_cast<unsigned char>(align->raw_ascii[ri]);
+                            if (ch >= 'A' && ch <= 'Z') {
+                                oov_has_upper = true;
+                                oov_lo[ri] = static_cast<char>(ch - 'A' + 'a');
+                            } else {
+                                oov_lo[ri] = static_cast<char>(ch);
                             }
-                            if (!cross) {
-                                const int32_t bio_cost =
-                                    getPosCost(0, kEnNounPosId) + computeBioOovNodeCost(cfg);
-                                push_to_bucket(end_char, BeamNode{
-                                    UINT32_MAX, 0, bio_cost, {0, 0, 0},
-                                    kEnNounPosId, 0, static_cast<uint8_t>(end_char),
-                                    1, static_cast<uint8_t>(kBeamFlagEnglish | kBeamFlagBioOov),
-                                    static_cast<uint8_t>(std::min<size_t>(k_raw, 255u)), 0
-                                });
+                        }
+                        const bool oov_allowed =
+                            isAllowedEnglishNounCandidate(std::string_view(oov_lo, oov_len), 0u, oov_has_upper) ||
+                            (oov_has_upper && oov_len >= 2u);
+                        const std::string_view bio_rem_raw(
+                            align->raw_ascii + k_raw, align->raw_size - k_raw);
+                        const bool bio_rem_is_en =
+                            use_en_dict && lookupEnDictExactWithAgent(en_agent, bio_rem_raw).found;
+
+                        if (oov_allowed && !bio_rem_is_en) {
+                            int end_char = 1;
+                            while (end_char < n_chars &&
+                                   static_cast<size_t>(align->meta[end_char - 1].raw_end) < k_raw) {
+                                ++end_char;
+                            }
+                            while (end_char < n_chars &&
+                                   !align->isValidBoundary(static_cast<size_t>(end_char)) &&
+                                   static_cast<size_t>(align->meta[end_char - 1].raw_end) == k_raw) {
+                                ++end_char;
+                            }
+                            if (end_char > 0 && end_char < n_chars &&
+                                align->isValidBoundary(static_cast<size_t>(end_char)) &&
+                                static_cast<size_t>(align->meta[end_char - 1].raw_end) == k_raw &&
+                                !align->hasRomajiBrokenInRange(static_cast<size_t>(end_char), static_cast<size_t>(n_chars))) {
+                                bool cross = false;
+                                if (forced_boundaries) {
+                                    for (int fb : *forced_boundaries) {
+                                        if (0 < fb && end_char > fb) { cross = true; break; }
+                                    }
+                                }
+                                if (!cross) {
+                                    const bool bio_ret = hasJapaneseDictPrefixWithAgent(
+                                        ws.part_agent, yomi.substr(char_offsets[end_char]));
+                                    uint8_t bio_flags = static_cast<uint8_t>(
+                                        kBeamFlagEnglish | kBeamFlagBioOov | kBeamFlagEnStrong);
+                                    if (bio_ret) {
+                                        bio_flags = static_cast<uint8_t>(bio_flags | kBeamFlagEnReturnBoundary);
+                                    }
+                                    const int32_t bio_cost =
+                                        getPosCost(0, kEnNounPosId) + computeBioOovNodeCost(cfg);
+                                    push_to_bucket(end_char, BeamNode{
+                                        UINT32_MAX, 0, bio_cost, {0, 0, 0},
+                                        kEnNounPosId, 0, static_cast<uint8_t>(end_char),
+                                        1, bio_flags,
+                                        static_cast<uint8_t>(std::min<size_t>(k_raw, 255u)), 0
+                                    });
+                                }
                             }
                         }
                     }
@@ -1003,10 +1332,18 @@ public:
                         const int32_t p_idx = static_cast<int32_t>(b_start + bi);
                         const BeamNode& prev = ws.arena[p_idx];
                         const bool prev_is_en = (prev.flags & kBeamFlagEnglish) != 0u;
-                        if (prev_is_en && !allowed_after_en) {
+                        const bool prev_is_ret = (prev.flags & kBeamFlagEnReturnBoundary) != 0u;
+                        if (prev_is_en && !allowed_after_en && !prev_is_ret) {
                             continue;
                         }
-                        const int32_t c = prev.cum_cost + getPosCost(prev.right_pos_id, tok.left_pos_id) + tok_eff_cost;
+                        const int32_t pos_trans =
+                            (prev_is_en && !allowed_after_en)
+                                ? std::min(getPosCost(prev.right_pos_id, tok.left_pos_id),
+                                           getPosCost(0, tok.left_pos_id))
+                                : getPosCost(prev.right_pos_id, tok.left_pos_id);
+                        const int32_t en_ret_pen =
+                            (prev_is_en && !allowed_after_en) ? cfg.english_after_non_particle_penalty : 0;
+                        const int32_t c = prev.cum_cost + pos_trans + tok_eff_cost + en_ret_pen;
                         if (prev_is_en) {
                             if (c < best_en_c) { best_en_c = c; best_en_p = p_idx; }
                         } else {
@@ -1189,13 +1526,17 @@ public:
                                 const bool has_up = has_valid_align &&
                                     align->hasUppercaseInRange(static_cast<size_t>(bn.start_char),
                                                                static_cast<size_t>(bn.end_char));
+                                const bool is_subspan = (bn.flags & kBeamFlagEnSubspanSplit) != 0u;
                                 const int32_t en_adj = computeEnglishDictNodeAdjustment(
-                                    e.tier, is_full, has_brk, has_up, cfg);
+                                    e.tier, is_full, has_brk, has_up, cfg, is_subspan);
                                 wcost = static_cast<float>(static_cast<int32_t>(e.base_cost) + en_adj);
                                 // RerankerV2 は S1F_EN_TIER2_COUNT / 左文脈特徴量を自前で評価するため、
-                                // V2 補正用 cand_node_pen には英語基本ペナルティのみを積んで二重減点を防ぐ
+                                // V2 補正用 cand_node_pen には英語基本ペナルティ＋途中分割ペナルティのみを積む
                                 if (en_adj > 0) {
                                     cand_node_pen += std::min(en_adj, cfg.english_dict_base_penalty);
+                                }
+                                if (is_subspan) {
+                                    cand_node_pen += cfg.english_subspan_split_penalty;
                                 }
                                 if (e.tier == kEnDictTier1Safe) ++en_t1_cnt;
                                 else if (e.tier == kEnDictTier2Ambiguous) ++en_t2_cnt;
@@ -1845,30 +2186,129 @@ public:
     }
 
 private:
-    static inline std::string_view matchFusedParticleRomaji(std::string_view raw) noexcept {
-        if (raw.size() != 2) return {};
-        char lo[2];
-        for (size_t i = 0; i < 2; ++i) {
-            const unsigned char c = static_cast<unsigned char>(raw[i]);
-            lo[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
+    EnLookupResult lookupEnDictExactWithAgent(marisa::Agent& ag, std::string_view raw_ascii) const noexcept {
+        EnLookupResult res{};
+        if (!en_hdr_ || raw_ascii.empty() || raw_ascii.size() > 32u) return res;
+        char lower_buf[32];
+        bool has_upper = false;
+        for (size_t i = 0; i < raw_ascii.size(); ++i) {
+            const unsigned char c = static_cast<unsigned char>(raw_ascii[i]);
+            if (c >= 'A' && c <= 'Z') {
+                has_upper = true;
+                lower_buf[i] = static_cast<char>(c - 'A' + 'a');
+            } else {
+                lower_buf[i] = static_cast<char>(c);
+            }
         }
-        const std::string_view s(lo, 2);
-        if (s == "no") return "の";
-        if (s == "ni") return "に";
-        if (s == "na") return "な";
-        if (s == "ne") return "ね";
-        if (s == "ha") return "は";
-        if (s == "he") return "へ";
-        if (s == "wa") return "わ";
-        if (s == "wo") return "を";
-        if (s == "ga") return "が";
-        if (s == "de") return "で";
-        if (s == "to") return "と";
-        if (s == "mo") return "も";
-        if (s == "ka") return "か";
-        if (s == "ya") return "や";
-        if (s == "yo") return "よ";
-        return {};
+        try {
+            ag.set_query(lower_buf, raw_ascii.size());
+            if (!en_trie_.lookup(ag)) return res;
+            const uint32_t kid = static_cast<uint32_t>(ag.key().id());
+            if (kid >= en_hdr_->entry_count) return res;
+            const EnDictEntry& ent = en_entries_[kid];
+            if (!isAllowedEnglishNounCandidate(
+                    std::string_view(lower_buf, raw_ascii.size()), ent.flags, has_upper)) {
+                return res;
+            }
+            res.found     = true;
+            res.tier      = ent.tier;
+            res.flags     = ent.flags;
+            res.base_cost = ent.base_cost;
+            res.match_len = raw_ascii.size();
+            if (ent.canonical_offset != kEnDictCanonicalSameAsKey && ent.canonical_offset < en_str_pool_sz_) {
+                res.canonical = std::string_view(en_str_pool_ + ent.canonical_offset);
+            }
+        } catch (...) {
+            return EnLookupResult{};
+        }
+        return res;
+    }
+
+    EnLookupResult lookupEnDictLongestPrefixWithAgent(
+        marisa::Agent& ag, std::string_view raw_ascii, bool tier1_only
+    ) const noexcept {
+        EnLookupResult best{};
+        if (!en_hdr_ || raw_ascii.empty()) return best;
+        char lower_buf[32];
+        const size_t copy_len = std::min<size_t>(raw_ascii.size(), sizeof(lower_buf));
+        for (size_t i = 0; i < copy_len; ++i) {
+            const unsigned char c = static_cast<unsigned char>(raw_ascii[i]);
+            lower_buf[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
+        }
+        try {
+            ag.set_query(lower_buf, copy_len);
+            while (en_trie_.common_prefix_search(ag)) {
+                const size_t mlen = ag.key().length();
+                const uint32_t kid = static_cast<uint32_t>(ag.key().id());
+                if (kid >= en_hdr_->entry_count) continue;
+                const EnDictEntry& ent = en_entries_[kid];
+                if (tier1_only && ent.tier != kEnDictTier1Safe) continue;
+                bool has_upper = false;
+                for (size_t i = 0; i < mlen; ++i) {
+                    if (raw_ascii[i] >= 'A' && raw_ascii[i] <= 'Z') { has_upper = true; break; }
+                }
+                if (!isAllowedEnglishNounCandidate(std::string_view(lower_buf, mlen), ent.flags, has_upper)) {
+                    continue;
+                }
+                if (mlen >= best.match_len) {
+                    best.found     = true;
+                    best.tier      = ent.tier;
+                    best.flags     = ent.flags;
+                    best.base_cost = ent.base_cost;
+                    best.match_len = mlen;
+                    best.canonical = (ent.canonical_offset != kEnDictCanonicalSameAsKey &&
+                                      ent.canonical_offset < en_str_pool_sz_)
+                                         ? std::string_view(en_str_pool_ + ent.canonical_offset)
+                                         : std::string_view{};
+                }
+            }
+        } catch (...) {
+            return EnLookupResult{};
+        }
+        return best;
+    }
+
+    bool hasAllowedEnDictPrefixWithAgent(marisa::Agent& ag, std::string_view raw_ascii) const noexcept {
+        if (!en_hdr_ || raw_ascii.empty() || raw_ascii.size() > 32u) return false;
+        char lower_buf[32];
+        bool has_upper = false;
+        for (size_t i = 0; i < raw_ascii.size(); ++i) {
+            const unsigned char c = static_cast<unsigned char>(raw_ascii[i]);
+            if (c >= 'A' && c <= 'Z') {
+                has_upper = true;
+                lower_buf[i] = static_cast<char>(c - 'A' + 'a');
+            } else {
+                lower_buf[i] = static_cast<char>(c);
+            }
+        }
+        try {
+            const size_t probe_lim = kDefaultNodeScoringConfig.trie_prefix_probe_limit;
+            ag.set_query(lower_buf, raw_ascii.size());
+            size_t probed = 0;
+            while (probed < probe_lim && en_trie_.predictive_search(ag)) {
+                ++probed;
+                const uint32_t kid = static_cast<uint32_t>(ag.key().id());
+                if (kid >= en_hdr_->entry_count) continue;
+                const EnDictEntry& ent = en_entries_[kid];
+                const std::string_view key_sv(ag.key().ptr(), ag.key().length());
+                if (isAllowedEnglishNounCandidate(key_sv, ent.flags, has_upper)) {
+                    return true;
+                }
+            }
+        } catch (...) {
+            return false;
+        }
+        return false;
+    }
+
+    bool hasJapaneseDictPrefixWithAgent(marisa::Agent& ag, std::string_view kana) const noexcept {
+        if (!isInitialized() || kana.empty()) return false;
+        try {
+            ag.set_query(kana.data(), kana.size());
+            return trie_.common_prefix_search(ag);
+        } catch (...) {
+            return false;
+        }
     }
 
     inline std::string_view resolveEnglishSurface(

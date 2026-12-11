@@ -1,6 +1,7 @@
 #pragma once
 
 #include "en_dict_format.hpp"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
@@ -78,6 +79,19 @@ struct NodeScoringConfig {
     int32_t splitter_oov_cost_per_char_max     = 12000;
     int32_t splitter_good_cost_per_char_max    = 5500;
     int32_t splitter_fair_cost_per_char_max    = 8500;
+
+    // -------------------------------------------------------------------------
+    // 6. Issue #22: 英語名詞限定・Trie 途切れバックトラック・最長英語優先定数
+    // -------------------------------------------------------------------------
+    int32_t english_subspan_split_penalty      = 3600;  // 最長英語名詞スパンが存在する位置での途中分割ペナルティ (car+ご vs cargo 等)
+    int32_t english_after_non_particle_penalty = 450;   // 英語名詞戻り目直後の非助詞日本語（版・書く等）への接続調整
+    int32_t english_compound_chain_penalty     = 300;   // 連続英語名詞結合（build + tool -> buildtool 等）の接続調整
+    float   bio_tagger_min_confidence          = 0.75f; // BIO Tagger OOV 境界採用の最小信頼度閾値
+    size_t  splitter_min_english_len           = 2u;    // 大文字略語含む最小英語名詞長
+    size_t  splitter_min_lowercase_english_len = 3u;    // 小文字英語名詞の最小長
+    size_t  trie_prefix_probe_limit            = 8u;    // MARISA-trie predictive_search で有効名詞を確認する最大件数
+    int32_t splitter_head_match_char_bonus     = 350;   // 戻り目検証時の日本語先頭一致文字長ボーナス
+    int32_t splitter_en_length_bonus_per_char  = 180;   // 戻り目検証時の最長英語名詞優先ボーナス（1文字あたり）
 };
 
 inline constexpr NodeScoringConfig kDefaultNodeScoringConfig{};
@@ -310,7 +324,8 @@ inline constexpr int32_t computeEnglishDictNodeAdjustment(
     bool is_full_span,
     bool has_romaji_broken,
     bool has_uppercase,
-    const NodeScoringConfig& cfg = kDefaultNodeScoringConfig
+    const NodeScoringConfig& cfg = kDefaultNodeScoringConfig,
+    bool is_strict_subspan_of_longer_en = false
 ) noexcept {
     int32_t adj = cfg.english_dict_base_penalty;
     const bool is_ambiguous_t2 =
@@ -320,7 +335,432 @@ inline constexpr int32_t computeEnglishDictNodeAdjustment(
     } else if (is_full_span) {
         adj += cfg.english_full_span_safe_bonus;
     }
+    if (is_strict_subspan_of_longer_en) {
+        adj += cfg.english_subspan_split_penalty;
+    }
     return adj;
+}
+
+// -----------------------------------------------------------------------------
+// Issue #22: 英語候補の名詞限定フィルタ（ゼロヒープ・constexpr 二分探索）
+// 前置詞・冠詞・代名詞・接続詞・助動詞・一般動詞（非名詞）・機能副詞・日本語短文節衝突語を除外する。
+// -----------------------------------------------------------------------------
+namespace detail {
+
+template <size_t N>
+constexpr bool isStrictlySortedViews(const std::array<std::string_view, N>& arr) noexcept {
+    for (size_t i = 1; i < N; ++i) {
+        if (!(arr[i - 1] < arr[i])) return false;
+    }
+    return true;
+}
+
+inline constexpr auto kExcludedNonNounEnglishWords = std::to_array<std::string_view>({
+    "a", "able", "about", "above", "across", "actually", "after", "again", "against",
+    "alive", "all", "almost", "alone", "along", "already", "also", "although", "always",
+    "am", "amid", "among", "amongst", "an", "and", "angry", "another", "any", "anybody",
+    "anymore", "anyone", "anything", "anyway", "anywhere", "apparently", "approximately",
+    "are", "arent", "around", "as", "asked", "asking", "at", "aware", "away",
+    "badly", "barely", "basically", "be", "became", "because", "become", "becoming",
+    "been", "before", "began", "begin", "beginning", "begun", "behind", "being", "believe",
+    "believed", "believing", "below", "beneath", "beside", "besides", "better", "between",
+    "beyond", "both", "bought", "bring", "bringing", "brought", "but", "by",
+    "called", "calling", "came", "cannot", "cant", "caught", "certain", "certainly",
+    "chose", "chosen", "clearly", "come", "comes", "coming", "completely", "could",
+    "couldnt",
+    "dake", "dame", "dare", "decided", "definitely", "demo", "describe", "described",
+    "despite", "did", "didnt", "directly", "do", "does", "doesnt", "doing", "doko",
+    "done", "dont", "drank", "drawn", "drew", "driven", "drove", "during",
+    "each", "easily", "eaten", "either", "else", "empty", "enough", "entire", "entirely",
+    "especially", "even", "eventually", "ever", "every", "everybody", "everyone",
+    "everything", "everywhere", "exact", "exactly", "except", "expect", "expected",
+    "explain", "explained",
+    "fallen", "feel", "feeling", "feels", "fell", "felt", "few", "finally", "flew",
+    "flown", "for", "forgave", "forget", "forgetting", "forgot", "forgotten",
+    "fortunately", "found", "frequently", "from", "frozen", "further", "furthermore",
+    "gave", "generally", "gets", "getting", "give", "given", "gives", "giving", "glad",
+    "goes", "going", "gone", "gotten", "grew", "grown",
+    "had", "hadnt", "happen", "happened", "happening", "happy", "hardly", "has", "hasnt",
+    "have", "havent", "having", "he", "hear", "heard", "hearing", "heavy", "hence",
+    "her", "here", "hers", "herself", "hidden", "highly", "him", "himself", "his", "hodo",
+    "hoka", "how", "however", "hung",
+    "i", "immediately", "in", "indeed", "inside", "instead", "into", "is", "isnt", "it",
+    "its", "itself", "itsu",
+    "just",
+    "kana", "kara", "kare", "kedo", "keep", "keeping", "keeps", "kept", "knew", "know",
+    "knowing", "known", "knows", "koko", "kono", "kore", "koto",
+    "laid", "lain", "large", "largely", "late", "later", "leave", "leaves", "leaving",
+    "left", "less", "liked", "likely", "little", "live", "lived", "lives", "living",
+    "looked", "looking", "looks", "lose", "loses", "losing", "lost", "lucky",
+    "made", "makes", "making", "mama", "many", "maybe", "me", "meant", "meanwhile",
+    "meet", "meets", "merely", "met", "might", "mine", "mono", "more", "moreover",
+    "most", "mostly", "moto", "moved", "much", "must", "my", "myself",
+    "naka", "nani", "nara", "naze", "near", "nearly", "necessarily", "needed", "neither",
+    "never", "nevertheless", "nice", "nobody", "none", "nonetheless", "nor", "normally",
+    "nothing", "now", "nowhere",
+    "obviously", "of", "off", "often", "older", "oldest", "on", "once", "only", "onto",
+    "or", "originally", "other", "others", "otherwise", "ought", "our", "ours",
+    "ourselves", "out", "outside", "over",
+    "paid", "particularly", "perhaps", "played", "please", "poor", "possibly", "prefer",
+    "preferred", "pretty", "previously", "probably", "proud", "provide", "provided",
+    "providing", "purely", "putting",
+    "quick", "quickly", "quiet", "quietly", "quite",
+    "rapid", "rapidly", "rare", "rarely", "rather", "reach", "reached", "ready",
+    "realize", "realized", "really", "receive", "received", "recent", "recently",
+    "remain", "remained", "remember", "remembered", "require", "required", "ridden",
+    "risen", "rode", "rose", "roughly",
+    "sadly", "said", "sang", "sank", "sara", "saying", "says", "scared", "see", "seeing",
+    "seem", "seemed", "seems", "seen", "sees", "seldom", "sent", "serious", "seriously",
+    "several", "shaken", "shall", "she", "shone", "shot", "should", "shouldnt", "showed",
+    "shown", "silly", "similar", "similarly", "simple", "simply", "since", "slept",
+    "slid", "slightly", "slowly", "so", "soko", "sold", "some", "somebody", "someone",
+    "something", "somewhere", "soon", "sore", "sorry", "sought", "speak", "speaking",
+    "specifically", "spent", "spoke", "spoken", "stay", "stayed", "still", "stole",
+    "stolen", "stood", "strange", "strict", "strictly", "strong", "strongly", "struck",
+    "stupid", "such", "sudden", "suddenly", "suggest", "suggested", "suki", "sung",
+    "sunk", "suppose", "supposed", "sure", "surely", "swore", "sworn",
+    "take", "taken", "takes", "taking", "talked", "tall", "tame", "tara", "taught",
+    "tell", "telling", "tells", "terrible", "than", "that", "the", "thee", "their",
+    "theirs", "them", "themselves", "then", "there", "therefore", "these", "they",
+    "thick", "thin", "think", "thinking", "thinks", "this", "those", "thou", "though",
+    "thought", "threw", "through", "throughout", "thrown", "thus", "thy", "tight", "tiny",
+    "tired", "to", "together", "toki", "told", "too", "took", "tore", "torn", "tough",
+    "toward", "towards", "tried", "truly", "trying", "twice", "typically",
+    "ugly", "unable", "under", "underneath", "understand", "understanding", "understood",
+    "unfair", "unfortunately", "unless", "unlikely", "until", "unto", "unusual", "up",
+    "upon", "us", "used", "useful", "using", "usual", "usually",
+    "vague", "various", "vast", "versus", "very", "via",
+    "want", "wanted", "wanting", "wants", "was", "wasnt", "we", "weak", "wear", "wearing",
+    "weird", "well", "went", "were", "werent", "what", "whatever", "when", "whenever",
+    "where", "whereas", "wherever", "whether", "which", "whichever", "while", "who",
+    "whoever", "whole", "whom", "whose", "why", "wide", "widely", "wild", "will",
+    "willing", "wise", "with", "within", "without", "woke", "woken", "wont", "wore",
+    "worked", "worn", "worse", "worst", "worth", "would", "wouldnt", "written", "wrong",
+    "wrote",
+    "yet", "yori", "you", "young", "your", "yours", "yourself", "yourselves",
+});
+static_assert(isStrictlySortedViews(kExcludedNonNounEnglishWords),
+              "kExcludedNonNounEnglishWords must be strictly sorted in ASCII ascending order");
+
+struct RomajiMoraEntry {
+    std::string_view romaji;
+    std::string_view kana;
+};
+
+template <size_t N>
+constexpr bool isStrictlySortedMoras(const std::array<RomajiMoraEntry, N>& arr) noexcept {
+    for (size_t i = 1; i < N; ++i) {
+        if (!(arr[i - 1].romaji < arr[i].romaji)) return false;
+    }
+    return true;
+}
+
+inline constexpr auto kStrictRomajiTable = std::to_array<RomajiMoraEntry>({
+    {"-",   "\xE3\x83\xBC"}, // ー
+    {"a",   "\xE3\x81\x82"}, // あ
+    {"ba",  "\xE3\x81\xB0"}, // ば
+    {"be",  "\xE3\x81\xB9"}, // べ
+    {"bi",  "\xE3\x81\xB3"}, // び
+    {"bo",  "\xE3\x81\xBC"}, // ぼ
+    {"bu",  "\xE3\x81\xB6"}, // ぶ
+    {"bya", "\xE3\x81\xB3\xE3\x82\x83"}, // びゃ
+    {"byo", "\xE3\x81\xB3\xE3\x82\x87"}, // びょ
+    {"byu", "\xE3\x81\xB3\xE3\x82\x85"}, // びゅ
+    {"cha", "\xE3\x81\xA1\xE3\x82\x83"}, // ちゃ
+    {"che", "\xE3\x81\xA1\xE3\x81\x87"}, // ちぇ
+    {"chi", "\xE3\x81\xA1"},             // ち
+    {"cho", "\xE3\x81\xA1\xE3\x82\x87"}, // ちょ
+    {"chu", "\xE3\x81\xA1\xE3\x82\x85"}, // ちゅ
+    {"da",  "\xE3\x81\xA0"}, // だ
+    {"de",  "\xE3\x81\xA7"}, // で
+    {"dhi", "\xE3\x81\xA7\xE3\x81\x83"}, // でぃ
+    {"di",  "\xE3\x81\xA2"}, // ぢ
+    {"do",  "\xE3\x81\xA9"}, // ど
+    {"du",  "\xE3\x81\xA5"}, // づ
+    {"dya", "\xE3\x81\xA2\xE3\x82\x83"}, // ぢゃ
+    {"dyo", "\xE3\x81\xA2\xE3\x82\x87"}, // ぢょ
+    {"dyu", "\xE3\x81\xA2\xE3\x82\x85"}, // ぢゅ
+    {"e",   "\xE3\x81\x88"}, // え
+    {"fa",  "\xE3\x81\xB5\xE3\x81\x81"}, // ふぁ
+    {"fe",  "\xE3\x81\xB5\xE3\x81\x87"}, // ふぇ
+    {"fi",  "\xE3\x81\xB5\xE3\x81\x83"}, // ふぃ
+    {"fo",  "\xE3\x81\xB5\xE3\x81\x89"}, // ふぉ
+    {"fu",  "\xE3\x81\xB5"}, // ふ
+    {"ga",  "\xE3\x81\x8C"}, // が
+    {"ge",  "\xE3\x81\x92"}, // げ
+    {"gi",  "\xE3\x81\x8E"}, // ぎ
+    {"go",  "\xE3\x81\x94"}, // ご
+    {"gu",  "\xE3\x81\x90"}, // ぐ
+    {"gya", "\xE3\x81\x8E\xE3\x82\x83"}, // ぎゃ
+    {"gyo", "\xE3\x81\x8E\xE3\x82\x87"}, // ぎょ
+    {"gyu", "\xE3\x81\x8E\xE3\x82\x85"}, // ぎゅ
+    {"ha",  "\xE3\x81\xAF"}, // は
+    {"he",  "\xE3\x81\xB8"}, // へ
+    {"hi",  "\xE3\x81\xB2"}, // ひ
+    {"ho",  "\xE3\x81\xBB"}, // ほ
+    {"hu",  "\xE3\x81\xB5"}, // ふ
+    {"hya", "\xE3\x81\xB2\xE3\x82\x83"}, // ひゃ
+    {"hyo", "\xE3\x81\xB2\xE3\x82\x87"}, // ひょ
+    {"hyu", "\xE3\x81\xB2\xE3\x82\x85"}, // ひゅ
+    {"i",   "\xE3\x81\x84"}, // い
+    {"ja",  "\xE3\x81\x98\xE3\x82\x83"}, // じゃ
+    {"je",  "\xE3\x81\x98\xE3\x81\x87"}, // じぇ
+    {"ji",  "\xE3\x81\x98"},             // じ
+    {"jo",  "\xE3\x81\x98\xE3\x82\x87"}, // じょ
+    {"ju",  "\xE3\x81\x98\xE3\x82\x85"}, // じゅ
+    {"jya", "\xE3\x81\x98\xE3\x82\x83"}, // じゃ
+    {"jyo", "\xE3\x81\x98\xE3\x82\x87"}, // じょ
+    {"jyu", "\xE3\x81\x98\xE3\x82\x85"}, // じゅ
+    {"ka",  "\xE3\x81\x8B"}, // か
+    {"ke",  "\xE3\x81\x91"}, // け
+    {"ki",  "\xE3\x81\x8D"}, // き
+    {"ko",  "\xE3\x81\x93"}, // こ
+    {"ku",  "\xE3\x81\x8F"}, // く
+    {"kya", "\xE3\x81\x8D\xE3\x82\x83"}, // きゃ
+    {"kyo", "\xE3\x81\x8D\xE3\x82\x87"}, // きょ
+    {"kyu", "\xE3\x81\x8D\xE3\x82\x85"}, // きゅ
+    {"ma",  "\xE3\x81\xBE"}, // ま
+    {"me",  "\xE3\x82\x81"}, // め
+    {"mi",  "\xE3\x81\xBF"}, // み
+    {"mo",  "\xE3\x82\x82"}, // も
+    {"mu",  "\xE3\x82\x80"}, // む
+    {"mya", "\xE3\x81\xBF\xE3\x82\x83"}, // みゃ
+    {"myo", "\xE3\x81\xBF\xE3\x82\x87"}, // みょ
+    {"myu", "\xE3\x81\xBF\xE3\x82\x85"}, // みゅ
+    {"na",  "\xE3\x81\xAA"}, // な
+    {"ne",  "\xE3\x81\xAD"}, // ね
+    {"ni",  "\xE3\x81\xAB"}, // に
+    {"nn",  "\xE3\x82\x93"}, // ん
+    {"no",  "\xE3\x81\xAE"}, // の
+    {"nu",  "\xE3\x81\xAC"}, // ぬ
+    {"nya", "\xE3\x81\xAB\xE3\x82\x83"}, // にゃ
+    {"nyo", "\xE3\x81\xAB\xE3\x82\x87"}, // にょ
+    {"nyu", "\xE3\x81\xAB\xE3\x82\x85"}, // にゅ
+    {"o",   "\xE3\x81\x8A"}, // お
+    {"pa",  "\xE3\x81\xB1"}, // ぱ
+    {"pe",  "\xE3\x81\xBA"}, // ぺ
+    {"pi",  "\xE3\x81\xB4"}, // ぴ
+    {"po",  "\xE3\x81\xBD"}, // ぽ
+    {"pu",  "\xE3\x81\xB7"}, // ぷ
+    {"pya", "\xE3\x81\xB4\xE3\x82\x83"}, // ぴゃ
+    {"pyo", "\xE3\x81\xB4\xE3\x82\x87"}, // ぴょ
+    {"pyu", "\xE3\x81\xB4\xE3\x82\x85"}, // ぴゅ
+    {"ra",  "\xE3\x82\x89"}, // ら
+    {"re",  "\xE3\x82\x8C"}, // れ
+    {"ri",  "\xE3\x82\x8A"}, // り
+    {"ro",  "\xE3\x82\x8D"}, // ろ
+    {"ru",  "\xE3\x82\x8B"}, // る
+    {"rya", "\xE3\x82\x8A\xE3\x82\x83"}, // りゃ
+    {"ryo", "\xE3\x82\x8A\xE3\x82\x87"}, // りょ
+    {"ryu", "\xE3\x82\x8A\xE3\x82\x85"}, // りゅ
+    {"sa",  "\xE3\x81\x95"}, // さ
+    {"se",  "\xE3\x81\x9B"}, // せ
+    {"sha", "\xE3\x81\x97\xE3\x82\x83"}, // しゃ
+    {"she", "\xE3\x81\x97\xE3\x81\x87"}, // しぇ
+    {"shi", "\xE3\x81\x97"},             // し
+    {"sho", "\xE3\x81\x97\xE3\x82\x87"}, // しょ
+    {"shu", "\xE3\x81\x97\xE3\x82\x85"}, // しゅ
+    {"si",  "\xE3\x81\x97"}, // し
+    {"so",  "\xE3\x81\x9D"}, // そ
+    {"su",  "\xE3\x81\x99"}, // す
+    {"sya", "\xE3\x81\x97\xE3\x82\x83"}, // しゃ
+    {"syo", "\xE3\x81\x97\xE3\x82\x87"}, // しょ
+    {"syu", "\xE3\x81\x97\xE3\x82\x85"}, // しゅ
+    {"ta",  "\xE3\x81\x9F"}, // た
+    {"te",  "\xE3\x81\xA6"}, // て
+    {"thi", "\xE3\x81\xA6\xE3\x81\x83"}, // てぃ
+    {"ti",  "\xE3\x81\xA1"}, // ち
+    {"to",  "\xE3\x81\xA8"}, // と
+    {"tsa", "\xE3\x81\xA4\xE3\x81\x81"}, // つぁ
+    {"tse", "\xE3\x81\xA4\xE3\x81\x87"}, // つぇ
+    {"tsi", "\xE3\x81\xA4\xE3\x81\x83"}, // つぃ
+    {"tso", "\xE3\x81\xA4\xE3\x81\x89"}, // つぉ
+    {"tsu", "\xE3\x81\xA4"},             // つ
+    {"tu",  "\xE3\x81\xA4"}, // つ
+    {"tya", "\xE3\x81\xA1\xE3\x82\x83"}, // ちゃ
+    {"tyo", "\xE3\x81\xA1\xE3\x82\x87"}, // ちょ
+    {"tyu", "\xE3\x81\xA1\xE3\x82\x85"}, // ちゅ
+    {"u",   "\xE3\x81\x86"}, // う
+    {"wa",  "\xE3\x82\x8F"}, // わ
+    {"we",  "\xE3\x81\x86\xE3\x81\x87"}, // うぇ
+    {"wi",  "\xE3\x81\x86\xE3\x81\x83"}, // うぃ
+    {"wo",  "\xE3\x82\x92"}, // を
+    {"ya",  "\xE3\x82\x84"}, // や
+    {"yo",  "\xE3\x82\x88"}, // よ
+    {"yu",  "\xE3\x82\x86"}, // ゆ
+    {"za",  "\xE3\x81\x96"}, // ざ
+    {"ze",  "\xE3\x81\x9C"}, // ぜ
+    {"zi",  "\xE3\x81\x98"}, // じ
+    {"zo",  "\xE3\x81\x9E"}, // ぞ
+    {"zu",  "\xE3\x81\x9A"}, // ず
+    {"zya", "\xE3\x81\x98\xE3\x82\x83"}, // じゃ
+    {"zyo", "\xE3\x81\x98\xE3\x82\x87"}, // じょ
+    {"zyu", "\xE3\x81\x98\xE3\x82\x85"}, // じゅ
+});
+static_assert(isStrictlySortedMoras(kStrictRomajiTable),
+              "kStrictRomajiTable must be strictly sorted in ASCII ascending order");
+
+inline constexpr std::string_view lookupStrictRomajiMora(std::string_view key) noexcept {
+    size_t lo = 0;
+    size_t hi = kStrictRomajiTable.size();
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2u;
+        const std::string_view cur = kStrictRomajiTable[mid].romaji;
+        if (cur == key) return kStrictRomajiTable[mid].kana;
+        if (cur < key) lo = mid + 1u;
+        else hi = mid;
+    }
+    return {};
+}
+
+inline constexpr bool isRomajiVowelLower(char c) noexcept {
+    return c == 'a' || c == 'i' || c == 'u' || c == 'e' || c == 'o';
+}
+
+inline constexpr bool isRomajiGeminateLower(char c) noexcept {
+    return c == 'k' || c == 's' || c == 't' || c == 'p' || c == 'c' ||
+           c == 'g' || c == 'z' || c == 'd' || c == 'b' || c == 'j' ||
+           c == 'h' || c == 'm' || c == 'f' || c == 'r';
+}
+
+inline constexpr bool isInvalidLeadingKanaCp(uint32_t cp) noexcept {
+    return cp == 0x3041u || cp == 0x3043u || cp == 0x3045u || cp == 0x3047u ||
+           cp == 0x3049u || cp == 0x3063u || cp == 0x3083u || cp == 0x3085u ||
+           cp == 0x3087u || cp == 0x308Eu || cp == 0x3093u || cp == 0x30FCu;
+}
+
+} // namespace detail
+
+// 非名詞（冠詞・前置詞・代名詞・接続詞・助動詞・一般動詞・機能副詞・日本語短文節衝突語）かを O(log N) ゼロヒープ判定
+inline constexpr bool isExcludedNonNounEnglishWord(std::string_view lower_key) noexcept {
+    if (lower_key.empty()) return true;
+    size_t lo = 0;
+    size_t hi = detail::kExcludedNonNounEnglishWords.size();
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2u;
+        const std::string_view cur = detail::kExcludedNonNounEnglishWords[mid];
+        if (cur == lower_key) return true;
+        if (cur < lower_key) lo = mid + 1u;
+        else hi = mid;
+    }
+    return false;
+}
+
+// 英語辞書 / BIO Tagger 共通の名詞限定フィルタ（大文字略語 kEnFlagCaseSensitiveOnly は許可）
+inline constexpr bool isAllowedEnglishNounCandidate(
+    std::string_view lower_key,
+    uint8_t en_flags,
+    bool has_uppercase
+) noexcept {
+    if (lower_key.empty()) return false;
+    if ((en_flags & kEnFlagCaseSensitiveOnly) != 0u) {
+        return has_uppercase;
+    }
+    if (lower_key.size() <= 2u) {
+        return false;
+    }
+    return !isExcludedNonNounEnglishWord(lower_key);
+}
+
+// ゼロヒープ・厳格ローマ字→ひらがな変換（1 文字でも破綻すれば false を返し、先頭の っ/ん/小文字/ー も拒否する）
+inline constexpr bool convertRomajiStrictToKanaFixed(
+    std::string_view romaji,
+    char* out_buf,
+    size_t out_cap,
+    size_t& out_len,
+    bool allow_trailing_n = true
+) noexcept {
+    out_len = 0;
+    if (romaji.empty() || out_buf == nullptr || out_cap == 0u) {
+        return false;
+    }
+
+    auto appendSv = [&](std::string_view sv) noexcept -> bool {
+        if (out_len + sv.size() > out_cap) return false;
+        for (size_t k = 0; k < sv.size(); ++k) {
+            out_buf[out_len + k] = sv[k];
+        }
+        out_len += sv.size();
+        return true;
+    };
+
+    size_t i = 0;
+    while (i < romaji.size()) {
+        const unsigned char uc = static_cast<unsigned char>(romaji[i]);
+        if (!((uc >= 'a' && uc <= 'z') || uc == '-' || uc == '\'')) {
+            out_len = 0;
+            return false;
+        }
+        const char c = static_cast<char>(uc);
+
+        // 1. 3文字 -> 2文字 -> 1文字の最長モーラ一致
+        bool matched = false;
+        for (size_t mlen = 3u; mlen >= 1u; --mlen) {
+            if (i + mlen > romaji.size()) continue;
+            const std::string_view kana = detail::lookupStrictRomajiMora(romaji.substr(i, mlen));
+            if (!kana.empty()) {
+                if (!appendSv(kana)) {
+                    out_len = 0;
+                    return false;
+                }
+                i += mlen;
+                matched = true;
+                break;
+            }
+        }
+        if (matched) continue;
+
+        // 2. 撥音 'n'（直後が母音/y/n 以外の文字、または n'、または末尾 n）
+        if (c == 'n') {
+            if (i + 1u == romaji.size()) {
+                if (!allow_trailing_n || !appendSv("\xE3\x82\x93")) {
+                    out_len = 0;
+                    return false;
+                }
+                ++i;
+                continue;
+            }
+            const char nxt = romaji[i + 1u];
+            if (nxt == '\'') {
+                if (!appendSv("\xE3\x82\x93")) {
+                    out_len = 0;
+                    return false;
+                }
+                i += 2u;
+                continue;
+            }
+            if (!detail::isRomajiVowelLower(nxt) && nxt != 'y' && nxt != 'n') {
+                if (!appendSv("\xE3\x82\x93")) {
+                    out_len = 0;
+                    return false;
+                }
+                ++i;
+                continue;
+            }
+        }
+
+        // 3. 促音（同一子音連続: kk/ss/tt/pp 等、直後に有効モーラが続く場合）
+        if (i + 1u < romaji.size() && c == romaji[i + 1u] && detail::isRomajiGeminateLower(c)) {
+            if (!appendSv("\xE3\x81\xA3")) {
+                out_len = 0;
+                return false;
+            }
+            ++i;
+            continue;
+        }
+
+        out_len = 0;
+        return false;
+    }
+
+    if (out_len == 0u) return false;
+    size_t pos = 0;
+    const uint32_t first_cp = decodeUtf8Codepoint(std::string_view(out_buf, out_len), pos);
+    if (detail::isInvalidLeadingKanaCp(first_cp)) {
+        out_len = 0;
+        return false;
+    }
+    return true;
 }
 
 // BIO Tagger OOV 由来英単語ノードの統一コスト

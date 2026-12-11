@@ -2456,10 +2456,10 @@ MOKZ_TEST(Issue20EnglishNodeJapaneseFallbackAndFnKeyPenetration) {
             {"は", "は", 376, 376, 1500},
             {"に", "に", 372, 372, 1500},
             {"で", "で", 370, 370, 1500},
-            // Issue #21 の英語ノード統一下方修正下でも英語判定文節フォールバック経路 (Issue #20) を
-            // 決定的に再現するため、合成辞書側の日本語候補コストを意図的に高く設定する
-            {"まで", "迄", 1851, 1851, 11200},
-            {"まで", "まで", 372, 372, 17200},
+            // Issue #21 / #22 の英語名詞限定・統一下方修正下でも英語判定文節フォールバック経路 (Issue #20) を
+            // 決定的に再現するため、英語名詞ノード (node / site) に対する合成辞書側の日本語候補コストを高く設定する
+            {"ので", "野", 1851, 1851, 11200},
+            {"ので", "ので", 372, 372, 17200},
             {"して", "為て", 1851, 1851, 11500},
             {"して", "仕手", 1851, 1851, 11800},
             {"して", "して", 617, 617, 17200},
@@ -2611,44 +2611,44 @@ MOKZ_TEST(Issue20EnglishNodeJapaneseFallbackAndFnKeyPenetration) {
         return -1;
     };
 
-    // 1. made -> 英語 "made" 優先状態から、候補リスト経由・F6 押下・英語抑止再変換で「まで」「迄」「マデ」へ復帰
+    // 1. node -> 英語名詞 "node" 優先状態から、候補リスト経由・F6 押下・英語抑止再変換で「ので」「野」「ノデ」へ復帰
     {
         session.reset();
-        (void)typeRaw("made");
+        (void)typeRaw("node");
         auto conv = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
         EXPECT_EQ(conv.mode, mokz::ImeMode::CONVERT_STAGE2);
         EXPECT_FALSE(conv.candidates.visible);
-        EXPECT_EQ(joinPreedit(conv), std::string("made"));
+        EXPECT_EQ(joinPreedit(conv), std::string("node"));
         // 2回目 Space で候補リスト展開
         conv = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
         EXPECT_TRUE(conv.candidates.visible);
-        EXPECT_TRUE(containsCand(conv, "迄"));
-        EXPECT_TRUE(containsCand(conv, "まで"));
-        EXPECT_TRUE(containsCand(conv, "マデ"));
+        EXPECT_TRUE(containsCand(conv, "野"));
+        EXPECT_TRUE(containsCand(conv, "ので"));
+        EXPECT_TRUE(containsCand(conv, "ノデ"));
         EXPECT_TRUE(containsCand(conv, "日本語で再変換..."));
         EXPECT_TRUE(hasNoDuplicates(conv.candidates.items));
 
-        // 候補リスト経由で「まで」を選択確定
-        const int hiraIdx = findCandIdx(conv, "まで");
+        // 候補リスト経由で「ので」を選択確定
+        const int hiraIdx = findCandIdx(conv, "ので");
         EXPECT_TRUE(hiraIdx >= 0);
         auto selOut = session.selectCandidate(hiraIdx);
-        EXPECT_EQ(selOut.committedText, std::string("まで"));
+        EXPECT_EQ(selOut.committedText, std::string("ので"));
 
-        // 再度 "made" 英語優先状態（フェーズ 2）から F6/F7/F8 で ひらがな・全角カナ・半角カナへ強制切替
-        (void)typeRaw("made");
+        // 再度 "node" 英語優先状態（フェーズ 2）から F6/F7/F8 で ひらがな・全角カナ・半角カナへ強制切替
+        (void)typeRaw("node");
         conv = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
-        EXPECT_EQ(joinPreedit(conv), std::string("made"));
+        EXPECT_EQ(joinPreedit(conv), std::string("node"));
 
         auto f6 = session.handleKeyEvent(specialKey(mokz::KeyCode::F6));
-        EXPECT_EQ(joinPreedit(f6), std::string("まで"));
+        EXPECT_EQ(joinPreedit(f6), std::string("ので"));
         auto f7 = session.handleKeyEvent(specialKey(mokz::KeyCode::F7));
-        EXPECT_EQ(joinPreedit(f7), std::string("マデ"));
+        EXPECT_EQ(joinPreedit(f7), std::string("ノデ"));
         auto f8 = session.handleKeyEvent(specialKey(mokz::KeyCode::F8));
-        EXPECT_EQ(joinPreedit(f8), std::string("ﾏﾃﾞ"));
+        EXPECT_EQ(joinPreedit(f8), std::string("ﾉﾃﾞ"));
 
-        // "日本語で再変換..." アクション（英語ノード抑止）で漢字候補「迄」へ復帰
+        // "日本語で再変換..." アクション（英語ノード抑止）で漢字候補「野」へ復帰
         session.reset();
-        (void)typeRaw("made");
+        (void)typeRaw("node");
         conv = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
         conv = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
         const int reconvIdx = findCandIdx(conv, "日本語で再変換...");
@@ -2656,7 +2656,7 @@ MOKZ_TEST(Issue20EnglishNodeJapaneseFallbackAndFnKeyPenetration) {
         auto reconvOut = session.selectCandidate(reconvIdx);
         EXPECT_EQ(reconvOut.mode, mokz::ImeMode::CONVERT_STAGE2);
         EXPECT_TRUE(reconvOut.hasComposition);
-        EXPECT_EQ(joinPreedit(reconvOut), std::string("迄"));
+        EXPECT_EQ(joinPreedit(reconvOut), std::string("野"));
     }
 
     // 2. site -> 英語 "site" 優先状態から「して」「シテ」「為て」へ復帰
@@ -2720,40 +2720,40 @@ MOKZ_TEST(Issue20EnglishNodeJapaneseFallbackAndFnKeyPenetration) {
         auto inpF8 = session.handleKeyEvent(specialKey(mokz::KeyCode::F8));
         EXPECT_EQ(joinPreedit(inpF8), std::string("ﾏﾃﾞ"));
 
-        // (c) 長めの英語誤認スパン "Sitemade" (F10 で CONVERT_STAGE2 英語文節) から英語抑止再変換で
-        //     複数文節 ("為て" + "迄") へ切り直し復帰できること
+        // (c) 長めの英語誤認スパン "Sitenode" (F10 で CONVERT_STAGE2 英語文節) から英語抑止再変換で
+        //     複数文節 ("為て" + "野") へ切り直し復帰できること
         session.reset();
-        (void)typeRaw("Sitemade");
+        (void)typeRaw("Sitenode");
         conv = session.handleKeyEvent(specialKey(mokz::KeyCode::F10));
         EXPECT_EQ(conv.mode, mokz::ImeMode::CONVERT_STAGE2);
-        EXPECT_EQ(joinPreedit(conv), std::string("Sitemade"));
+        EXPECT_EQ(joinPreedit(conv), std::string("Sitenode"));
         auto reconvLong = session.reconvertFocusedAsJapanese();
         EXPECT_TRUE(reconvLong.consumed);
         EXPECT_EQ(reconvLong.mode, mokz::ImeMode::CONVERT_STAGE2);
         EXPECT_TRUE(reconvLong.preeditSegments.size() >= 2u);
-        EXPECT_EQ(joinPreedit(reconvLong), std::string("為て迄"));
+        EXPECT_EQ(joinPreedit(reconvLong), std::string("為て野"));
     }
 
     // 4. 日本語復帰後に文節長・文字数が変化しても Issue #19 縦棒キャレットと文節自動追従が破綻しないこと
     {
-        // (a) 単一英語文節 "made"(4文字) -> 2回目 Space (フェーズ 3) -> Up で "made" 末尾 (charPos=4)
-        //     から "迄"(1文字) へ短縮復帰 -> charPos が [0, 1] へ再同期
+        // (a) 単一英語文節 "node"(4文字) -> 2回目 Space (フェーズ 3) -> Up で "node" 末尾 (charPos=4)
+        //     から "野"(1文字) へ短縮復帰 -> charPos が [0, 1] へ再同期
         session.reset();
-        (void)typeRaw("made");
+        (void)typeRaw("node");
         auto conv = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
-        EXPECT_EQ(joinPreedit(conv), std::string("made"));
+        EXPECT_EQ(joinPreedit(conv), std::string("node"));
         conv = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
         EXPECT_TRUE(conv.candidates.visible);
         EXPECT_TRUE(session.isCharCaretMode());
         conv = session.handleKeyEvent(specialKey(mokz::KeyCode::Up));
-        EXPECT_EQ(joinPreedit(conv), std::string("made"));
+        EXPECT_EQ(joinPreedit(conv), std::string("node"));
         for (int guard = 0; guard < 16 && conv.charPos < 4; ++guard) {
             conv = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
         }
         EXPECT_EQ(conv.charPos, 4);
         auto afterReconv = session.reconvertFocusedAsJapanese();
         EXPECT_TRUE(afterReconv.consumed);
-        EXPECT_EQ(joinPreedit(afterReconv), std::string("迄"));
+        EXPECT_EQ(joinPreedit(afterReconv), std::string("野"));
         EXPECT_EQ(afterReconv.activeSegmentIndex, 0);
         EXPECT_TRUE(afterReconv.charPos >= 0 && afterReconv.charPos <= 1);
         EXPECT_EQ(afterReconv.preeditCursorByte,

@@ -495,16 +495,21 @@ private:
             if (!chunks.empty() && localFbSet.count(seg.startChar) == 0) {
                 auto& back = chunks.back();
 
-                const bool mergeFunction = isFunctionPos(seg.pos);
-                const bool mergePrefix   = (back.pos == POS_PREFIX);
-                const bool mergeVerbAux  = (back.pos == POS_VERB && seg.pos == POS_AUX);
+                const bool mergeFunction  = isFunctionPos(seg.pos);
+                const bool mergePrefix    = (back.pos == POS_PREFIX);
+                const bool mergeVerbAux   = (back.pos == POS_VERB && seg.pos == POS_AUX);
+                const bool mergeEnCompound =
+                    back.isEnglishNode && seg.isEnglishNode &&
+                    back.suffixWord.empty() && seg.suffixWord.empty();
 
-                if (mergeFunction || mergePrefix || mergeVerbAux) {
+                if (mergeFunction || mergePrefix || mergeVerbAux || mergeEnCompound) {
                     back.endChar = seg.endChar;
                     back.word += seg.word;
                     back.yomi += seg.yomi;
 
-                    if (isFunctionPos(seg.pos)) {
+                    if (mergeEnCompound) {
+                        back.stemYomi += seg.stemYomi;
+                    } else if (isFunctionPos(seg.pos)) {
                         back.suffixWord += seg.word;
                     }
                     if (back.pos == POS_PREFIX) {

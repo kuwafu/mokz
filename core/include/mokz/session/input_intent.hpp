@@ -79,38 +79,38 @@ public:
         return hasAlpha && (hasUnderscore || hasInternalDotOrSlash);
     }
 
-    // 末尾に日本語助詞・機能語（ni/no/de/wo/wa/ha/ga/to/mo/he/kara/made/desu/suru/shita/shite/da）の
-    // 分割余地があるかを判定（例: my_funcwo -> true, mokz_core -> false, main.cpp -> false）
-    static bool hasTrailingJapaneseParticleRoom(std::string_view raw) noexcept {
+    // 識別子（my_funcwo 等）の末尾に日本語ローマ字戻り目の余地があるか構造判定（ハードコード助詞不使用）
+    static bool hasTrailingJapaneseRomajiRoom(
+        const EngineRuntime& runtime,
+        std::string_view raw) noexcept
+    {
         if (raw.size() < 5) return false;
-        static constexpr std::string_view kSuffixes[] = {
-            "shita", "shite", "desu", "suru", "kara", "made", "yori", "dake",
-            "ni", "no", "de", "wo", "wa", "ha", "ga", "to", "mo", "he", "da",
-        };
-        auto endsWithLower = [&](std::string_view suf) noexcept {
-            if (raw.size() <= suf.size() + 2) return false;
-            const size_t off = raw.size() - suf.size();
-            for (size_t i = 0; i < suf.size(); ++i) {
-                const unsigned char c = static_cast<unsigned char>(raw[off + i]);
-                const char lo = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
-                if (lo != suf[i]) return false;
+        // 最後の識別子記号（_ / . / / / :）以降を取り出し、英語名詞そのものでなければ末尾ローマ字成立を確認
+        size_t segStart = 0;
+        for (size_t i = raw.size(); i > 0; --i) {
+            const char c = raw[i - 1];
+            if (c == '_' || c == '.' || c == '/' || c == ':') {
+                segStart = i;
+                break;
             }
-            return true;
-        };
-        for (const auto suf : kSuffixes) {
-            if (endsWithLower(suf)) return true;
         }
-        return false;
-    }
-
-    static bool startsWithJapaneseFunctionalKana(std::string_view kana) noexcept {
-        static constexpr std::string_view kPrefixes[] = {
-            "に", "の", "で", "を", "は", "が", "と", "へ", "も", "か", "や", "よ", "ね", "な",
-            "だ", "です", "から", "まで", "より", "だけ", "など", "する", "し", "さ", "せ",
-            "。", "、",
-        };
-        for (const auto p : kPrefixes) {
-            if (kana.size() >= p.size() && kana.compare(0, p.size(), p) == 0) {
+        const std::string_view tailSeg = raw.substr(segStart);
+        if (tailSeg.size() < 3) return false;
+        if (runtime.enginesReady() && runtime.stage1().hasEnDict() &&
+            runtime.stage1().lookupEnDictExact(tailSeg).found) {
+            return false;
+        }
+        // 末尾 2..6 文字が厳格ローマ字変換可能かつ日本語辞書に成立するか（例: my_funcwo -> "wo" -> "を"）
+        const size_t maxProbe = std::min<size_t>(tailSeg.size() - 1u, 6u);
+        for (size_t len = 2u; len <= maxProbe; ++len) {
+            const std::string_view suf = tailSeg.substr(tailSeg.size() - len);
+            char kanaBuf[32];
+            size_t kanaLen = 0;
+            if (!hp_ime::convertRomajiStrictToKanaFixed(suf, kanaBuf, sizeof(kanaBuf), kanaLen, false)) {
+                continue;
+            }
+            if (!runtime.enginesReady() ||
+                runtime.stage1().hasJapaneseDictPrefix(std::string_view(kanaBuf, kanaLen))) {
                 return true;
             }
         }
@@ -214,43 +214,47 @@ public:
             }
         }
 
-        // 2. MixedEnJaPreview: 先頭 [0, k) が en_dict Tier 1 一致 + 残りが破綻ゼロの助詞/かな
-        if (hasEnDict) {
+        // 2. MixedEnJaPreview: 先頭 [0, k) が en_dict Tier 1 名詞一致（Trie 前方一致途切れ後）+
+        //    残余が英語名詞ではなく破綻ゼロの日本語辞書一致かな（ハードコード助詞不使用）
+        if (hasEnDict && !runtime.stage1().hasAllowedEnDictPrefix(fullRaw)) {
             const auto pref = runtime.stage1().lookupEnDictLongestPrefix(fullRaw, /*tier1_only=*/true);
             if (pref.found && pref.match_len >= 4 && pref.match_len < fullRaw.size()) {
                 const std::string_view tailRaw = std::string_view(fullRaw).substr(pref.match_len);
-                // tailRaw を単体 RomajiConverter で非破壊変換し、破綻ゼロの助詞系か判定
-                RomajiConverter tailConv;
-                std::string tailKana;
-                bool tailBroken = false;
-                for (char c : tailRaw) {
-                    auto r = tailConv.feedWithUnits(c);
-                    for (const auto& u : r.units) {
-                        if (u.romajiBroken) { tailBroken = true; break; }
-                        tailKana += u.kana;
-                    }
-                    if (tailBroken) break;
-                }
-                if (!tailBroken) {
-                    const std::string& tailPending = tailConv.pending();
-                    const bool validPendingOnly =
-                        tailKana.empty() && (tailPending == "n" || tailPending == "w" || tailPending == "sh");
-                    const bool validKanaPrefix =
-                        !tailKana.empty() && startsWithJapaneseFunctionalKana(tailKana);
-                    if (validPendingOnly || validKanaPrefix) {
-                        std::string preview;
-                        if (!pref.canonical.empty()) {
-                            preview.assign(pref.canonical.data(), pref.canonical.size());
-                        } else {
-                            preview.assign(fullRaw.data(), pref.match_len);
+                const bool tailIsEnNoun = runtime.stage1().lookupEnDictExact(tailRaw).found;
+                if (!tailIsEnNoun) {
+                    // tailRaw を単体 RomajiConverter で非破壊変換し、破綻ゼロかつ日本語辞書に成立するか判定
+                    RomajiConverter tailConv;
+                    std::string tailKana;
+                    bool tailBroken = false;
+                    for (char c : tailRaw) {
+                        auto r = tailConv.feedWithUnits(c);
+                        for (const auto& u : r.units) {
+                            if (u.romajiBroken) { tailBroken = true; break; }
+                            tailKana += u.kana;
                         }
-                        preview += tailKana;
-                        preview += tailPending;
+                        if (tailBroken) break;
+                    }
+                    if (!tailBroken) {
+                        const std::string& tailPending = tailConv.pending();
+                        const bool validPendingOnly =
+                            tailKana.empty() && (tailPending == "n" || tailPending == "w" || tailPending == "sh");
+                        const bool validKanaPrefix =
+                            !tailKana.empty() && runtime.stage1().hasJapaneseDictPrefix(tailKana);
+                        if (validPendingOnly || validKanaPrefix) {
+                            std::string preview;
+                            if (!pref.canonical.empty()) {
+                                preview.assign(pref.canonical.data(), pref.canonical.size());
+                            } else {
+                                preview.assign(fullRaw.data(), pref.match_len);
+                            }
+                            preview += tailKana;
+                            preview += tailPending;
 
-                        res.intent             = InputIntent::MixedEnJaPreview;
-                        res.displayText        = std::move(preview);
-                        res.canImmediateCommit = false;
-                        return res;
+                            res.intent             = InputIntent::MixedEnJaPreview;
+                            res.displayText        = std::move(preview);
+                            res.canImmediateCommit = false;
+                            return res;
+                        }
                     }
                 }
             }
@@ -270,8 +274,8 @@ public:
             res.intent        = InputIntent::LikelyEnglish;
             res.displayText   = fullRaw;
             res.commitSurface = fullRaw;
-            // 末尾に助詞分割余地（例: my_funcwo）がある場合は即コミットせず Stage1 + BIO Tagger へ流す
-            res.canImmediateCommit = !hasTrailingJapaneseParticleRoom(fullRaw);
+            // 末尾に日本語戻り目の分割余地（例: my_funcwo）がある場合は即コミットせず Stage1 + BIO Tagger へ流す
+            res.canImmediateCommit = !hasTrailingJapaneseRomajiRoom(runtime, fullRaw);
             return res;
         }
 

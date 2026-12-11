@@ -344,8 +344,15 @@ MOKZ_TEST(Stage5UxPreeditSpaceCommitAndSymbolProtection) {
         EXPECT_FALSE(session.lastCommitWasAsciiSpace());
     }
 
-    // 1-d. 曖昧語の隔離: take / sudo / make + Space は即コミットされず CONVERT_STAGE2 へ遷移
-    for (const char* amb : {"take", "sudo", "make"}) {
+    // 1-d. 曖昧語の隔離: node / sudo / make (名詞/CLI) + Space は即コミットされず CONVERT_STAGE2 へ遷移
+    //      非名詞一般動詞 "take" は Issue #22 名詞限定フィルタにより LikelyJapanese のまま隔離される
+    {
+        session.reset();
+        auto typedTake = typeString(session, "take");
+        EXPECT_EQ(session.currentInputIntent(), mokz::InputIntent::LikelyJapanese);
+        EXPECT_EQ(joinPreedit(typedTake), std::string("たけ"));
+    }
+    for (const char* amb : {"node", "sudo", "make"}) {
         session.reset();
         auto typed = typeString(session, amb);
         EXPECT_EQ(session.currentInputIntent(), mokz::InputIntent::Ambiguous);
