@@ -306,9 +306,8 @@ MOKZ_TEST(PreeditCaretUtf16OffsetSync) {
         EXPECT_EQ(sel1.endUtf16, 2u);
     }
 
-    // フェーズ 2 (CONVERT_STAGE2・候補窓非表示):
-    // 先頭文節 (activeSegmentIndex == 0) 選択中かつ preeditCursorByte が途中/先頭であっても、
-    // SetSelection は必ずコンポジション全体の末尾（最後の文節の最後）の長さ 0 になること
+    // Issue #25: 状態 β (CONVERT_STAGE2・候補窓非表示) でも末尾固定にせず、
+    // サーバーが返す preeditCursorByte（選択文節直後 seg.end_char）へ長さ 0 の SetSelection を同期する。
     SessionSnapshot convPhase2;
     convPhase2.mode               = ImeMode::ConvertStage2;
     convPhase2.hasComposition     = true;
@@ -319,43 +318,63 @@ MOKZ_TEST(PreeditCaretUtf16OffsetSync) {
         {"良い", PreeditStyle::Underline},
         {"天気", PreeditStyle::Underline},
     };
-    convPhase2.preeditCursorByte = 21; // 末尾バイト ("今日は良い天気" = 7文字)
-    {
-        const PreeditSelectionRange sel2 = computePreeditSelectionRange(convPhase2);
-        EXPECT_TRUE(sel2.isCollapsed());
-        EXPECT_EQ(sel2.startUtf16, 7u);
-        EXPECT_EQ(sel2.endUtf16, 7u);
-        EXPECT_EQ(computePreeditCaretUtf16Offset(convPhase2), 7u);
-    }
-    // 仮に preeditCursorByte が第 1 文節の後ろ (9) や先頭 (0) でもフェーズ 2 は必ず全体末尾 (7) 長さ 0
+    // 先頭文節 ("今日は": 9 bytes / 3 UTF-16 units) の直後に縦棒が立つこと
     convPhase2.preeditCursorByte = 9;
     {
-        const PreeditSelectionRange sel2ForceEnd = computePreeditSelectionRange(convPhase2);
-        EXPECT_TRUE(sel2ForceEnd.isCollapsed());
-        EXPECT_EQ(sel2ForceEnd.startUtf16, 7u);
-        EXPECT_EQ(sel2ForceEnd.endUtf16, 7u);
+        const PreeditSelectionRange sel2Seg0 = computePreeditSelectionRange(convPhase2);
+        EXPECT_TRUE(sel2Seg0.isCollapsed());
+        EXPECT_EQ(sel2Seg0.startUtf16, 3u);
+        EXPECT_EQ(sel2Seg0.endUtf16, 3u);
+        EXPECT_EQ(computePreeditCaretUtf16Offset(convPhase2), 3u);
     }
-    convPhase2.preeditCursorByte = 0;
+    // 中間文節 ("良い": 累積 15 bytes / 5 UTF-16 units) へ移動すると縦棒も追従
+    convPhase2.activeSegmentIndex = 1;
+    convPhase2.preeditCursorByte  = 15;
     {
-        const PreeditSelectionRange sel2Zero = computePreeditSelectionRange(convPhase2);
-        EXPECT_TRUE(sel2Zero.isCollapsed());
-        EXPECT_EQ(sel2Zero.startUtf16, 7u);
-        EXPECT_EQ(sel2Zero.endUtf16, 7u);
+        const PreeditSelectionRange sel2Seg1 = computePreeditSelectionRange(convPhase2);
+        EXPECT_TRUE(sel2Seg1.isCollapsed());
+        EXPECT_EQ(sel2Seg1.startUtf16, 5u);
+        EXPECT_EQ(sel2Seg1.endUtf16, 5u);
+    }
+    // 末尾文節 ("天気": 累積 21 bytes / 7 UTF-16 units)
+    convPhase2.activeSegmentIndex = 2;
+    convPhase2.preeditCursorByte  = 21;
+    {
+        const PreeditSelectionRange sel2Seg2 = computePreeditSelectionRange(convPhase2);
+        EXPECT_TRUE(sel2Seg2.isCollapsed());
+        EXPECT_EQ(sel2Seg2.startUtf16, 7u);
+        EXPECT_EQ(sel2Seg2.endUtf16, 7u);
+    }
+    // サロゲートペアを含む文節（"𠀋a" = 4+1=5 bytes, 2+1=3 UTF-16 code units）でもズレないこと
+    {
+        SessionSnapshot surrogateBeta;
+        surrogateBeta.mode               = ImeMode::ConvertStage2;
+        surrogateBeta.hasComposition     = true;
+        surrogateBeta.activeSegmentIndex = 0;
+        surrogateBeta.candidates.visible = false;
+        surrogateBeta.preedit = {
+            {"\xF0\xA0\x80\x8B" "a", PreeditStyle::Highlight},
+            {"天気", PreeditStyle::Underline},
+        };
+        surrogateBeta.preeditCursorByte = 5; // "𠀋a" 直後 -> 2 + 1 = 3 UTF-16 units
+        const PreeditSelectionRange selSur = computePreeditSelectionRange(surrogateBeta);
+        EXPECT_TRUE(selSur.isCollapsed());
+        EXPECT_EQ(selSur.startUtf16, 3u);
+        EXPECT_EQ(selSur.endUtf16, 3u);
     }
 
-    // フェーズ 3 (CONVERT_STAGE2・候補窓表示):
-    // フェーズ 2 で先頭文節 (activeSegmentIndex == 0) を選択したままフェーズ 3 へ突入した直後も、
-    // SetSelection はコンポジション末尾 (7) の長さ 0 であり、Left 移動時は 1 文字ずつ 0 まで長さ 0 で同期されること
+    // 状態 γ (CONVERT_STAGE2・候補窓表示):
+    // 選択文節の候補長変化に応じて preeditCursorByte 同期の長さ 0 の SetSelection が追従すること
     SessionSnapshot convPhase3 = convPhase2;
     convPhase3.activeSegmentIndex = 0;
     convPhase3.candidates.visible = true;
     convPhase3.candidates.items   = {"今日は", "きょうは"};
-    convPhase3.preeditCursorByte  = 21;
+    convPhase3.preeditCursorByte  = 9;
     {
         const PreeditSelectionRange sel3Init = computePreeditSelectionRange(convPhase3);
         EXPECT_TRUE(sel3Init.isCollapsed());
-        EXPECT_EQ(sel3Init.startUtf16, 7u);
-        EXPECT_EQ(sel3Init.endUtf16, 7u);
+        EXPECT_EQ(sel3Init.startUtf16, 3u);
+        EXPECT_EQ(sel3Init.endUtf16, 3u);
     }
     for (std::uint32_t ch = 7; ch <= 7; --ch) {
         convPhase3.preeditCursorByte = ch * 3u;

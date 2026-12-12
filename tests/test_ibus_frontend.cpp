@@ -470,14 +470,14 @@ MOKZ_TEST(IBusPreeditLayout_Utf8CharIndicesAndHighlight) {
         EXPECT_EQ(layout.spans[0].style, mokz::PreeditStyle::Underline);
     }
 
-    // Issue #19 精緻化 (フェーズ 2: 一括変換・候補窓非表示):
-    // 縦棒キャレット非表示 (showCaret == false)、末尾位置維持、フォーカス文節のみ Highlight
+    // Issue #25 (状態 β: 一括変換・候補窓非表示):
+    // 縦棒キャレット表示 (showCaret == true)、選択文節直後 (preeditCursorByte 同期)、フォーカス文節のみ Highlight
     {
         mokz::SessionOutput out;
         out.mode               = mokz::ImeMode::CONVERT_STAGE2;
         out.hasComposition     = true;
         out.candidates.visible = false;
-        out.preeditCursorByte  = 15;
+        out.preeditCursorByte  = 6; // "GitHub" の直後 (6 ASCII chars)
         out.preeditSegments    = {
             {"GitHub", mokz::PreeditStyle::Highlight},
             {"に", mokz::PreeditStyle::Underline},
@@ -487,8 +487,8 @@ MOKZ_TEST(IBusPreeditLayout_Utf8CharIndicesAndHighlight) {
         const PreeditLayout layout = buildPreeditLayout(out);
         EXPECT_EQ(layout.text, std::string("GitHubに登録"));
         EXPECT_EQ(layout.totalChars, 9u);
-        EXPECT_FALSE(layout.showCaret);
-        EXPECT_EQ(layout.cursorChar, 9u);
+        EXPECT_TRUE(layout.showCaret);
+        EXPECT_EQ(layout.cursorChar, 6u);
         EXPECT_EQ(layout.spans.size(), 3u);
         EXPECT_EQ(layout.spans[0].style, mokz::PreeditStyle::Highlight);
         EXPECT_EQ(layout.spans[1].style, mokz::PreeditStyle::Underline);
@@ -852,50 +852,50 @@ MOKZ_TEST(IBusE2E_CandidateNavigationAndDataDirResolution) {
     EXPECT_EQ(spHalf.output.committedText, std::string(" "));
     EXPECT_FALSE(spHalf.output.hasComposition);
 
-    // Issue #19 精緻化: IBus 経路での MS-IME 3 段階遷移
-    // 1回目 Space (フェーズ 2: 候補窓なし・縦棒キャレットなし・文節単位選択)
-    // -> 2回目 Space (フェーズ 3: 候補窓あり・末尾スタート縦棒キャレット＆ 1 文字移動・文節自動追従)
+    // Issue #25: IBus 経路での α ⇄ β ⇄ γ → Δ 遷移および縦棒キャレット（常に選択文節直後 seg.end_char）
     (void)typeIBusAscii(session, "nihongogakushuu");
     const auto conv2 = sendIBusKey(session, kKeySpace);
     EXPECT_TRUE(conv2.consumed);
     EXPECT_EQ(conv2.output.mode, mokz::ImeMode::CONVERT_STAGE2);
     EXPECT_FALSE(conv2.output.candidates.visible);
     EXPECT_TRUE(conv2.output.candidates.items.empty());
-    const PreeditLayout l0 = buildPreeditLayout(conv2.output);
-    EXPECT_FALSE(l0.showCaret);
-    EXPECT_EQ(l0.cursorChar, l0.totalChars);
     EXPECT_EQ(conv2.output.activeSegmentIndex, 0);
+    const PreeditLayout l0 = buildPreeditLayout(conv2.output);
+    EXPECT_TRUE(l0.showCaret);
+    const std::uint32_t seg0Chars =
+        static_cast<std::uint32_t>(mokz::KanaUtils::countUtf8Chars(conv2.output.preeditSegments[0].text));
+    EXPECT_EQ(l0.cursorChar, seg0Chars);
 
-    // 2回目 Space -> フェーズ 3: フェーズ 2 で選択していた文節 0 の候補窓を展開しつつ、
-    // 縦棒キャレット位置のみコンポジション末尾 (totalChars) に立つこと
+    // 2回目 Space -> 状態 γ: 文節 0 の候補窓を展開し、縦棒は文節 0 直後へ同期
     const auto conv3 = sendIBusKey(session, kKeySpace);
     EXPECT_TRUE(conv3.consumed);
     EXPECT_TRUE(conv3.output.candidates.visible);
     EXPECT_EQ(conv3.output.activeSegmentIndex, 0);
     const PreeditLayout l1 = buildPreeditLayout(conv3.output);
     EXPECT_TRUE(l1.showCaret);
-    EXPECT_EQ(l1.cursorChar, l1.totalChars);
+    const std::uint32_t seg0CharsGamma =
+        static_cast<std::uint32_t>(mokz::KanaUtils::countUtf8Chars(conv3.output.preeditSegments[0].text));
+    EXPECT_EQ(l1.cursorChar, seg0CharsGamma);
 
-    // Left を押して文字移動したときに初めてキャレット位置の文節へ追従し、0 まで 1 文字ずつ確実にデクリメントすること
-    const int lastSegIdx = static_cast<int>(conv3.output.preeditSegments.size()) - 1;
-    bool sawLastSegmentOnFirstLeft = false;
-    bool returnedToFirstSegment    = false;
-    for (std::uint32_t expected = l1.totalChars; expected > 0u; --expected) {
-        const auto mv = sendIBusKey(session, kKeyLeft);
-        EXPECT_TRUE(mv.consumed);
-        const PreeditLayout lm = buildPreeditLayout(mv.output);
-        EXPECT_TRUE(lm.showCaret);
-        EXPECT_EQ(lm.cursorChar, expected - 1u);
-        if (expected == l1.totalChars && mv.output.activeSegmentIndex == lastSegIdx) {
-            sawLastSegmentOnFirstLeft = true;
-        }
-        if (mv.output.activeSegmentIndex == 0) {
-            returnedToFirstSegment = true;
-        }
-    }
+    // γ で Right -> 選択候補を反映してポップを閉じ隣文節へフォーカスを移した β へ戻る（γ -> β）
     if (conv3.output.preeditSegments.size() > 1u) {
-        EXPECT_TRUE(sawLastSegmentOnFirstLeft);
-        EXPECT_TRUE(returnedToFirstSegment);
+        const auto mvRight = sendIBusKey(session, kKeyRight);
+        EXPECT_TRUE(mvRight.consumed);
+        EXPECT_FALSE(mvRight.output.candidates.visible);
+        EXPECT_EQ(mvRight.output.activeSegmentIndex, 1);
+        const PreeditLayout lRight = buildPreeditLayout(mvRight.output);
+        EXPECT_TRUE(lRight.showCaret);
+        const std::uint32_t seg01Chars = static_cast<std::uint32_t>(
+            mokz::KanaUtils::countUtf8Chars(mvRight.output.preeditSegments[0].text) +
+            mokz::KanaUtils::countUtf8Chars(mvRight.output.preeditSegments[1].text));
+        EXPECT_EQ(lRight.cursorChar, seg01Chars);
+    } else {
+        // 単一文節時は Enter で γ -> β、再度 Enter で β -> Δ
+        const auto toBeta = sendIBusKey(session, kKeyReturn);
+        EXPECT_TRUE(toBeta.consumed);
+        EXPECT_FALSE(toBeta.output.candidates.visible);
+        EXPECT_TRUE(toBeta.output.hasComposition);
+        EXPECT_TRUE(toBeta.output.committedText.empty());
     }
 
     // Issue #20: IBus 経路での英語文節フォールバック候補注入＆F6..F8 貫通

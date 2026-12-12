@@ -98,6 +98,14 @@ private:
     void updateInputtingSuggestions();
     void syncForcedBoundaries();
     int totalConvertedChars() const noexcept;
+    int focusedSegmentEndChar() const noexcept;
+    void syncCaretToFocusedSegmentEnd() noexcept;
+    void saveGammaBackup();
+    void clearGammaBackup();
+    bool restoreGammaBackup();
+    void applySelectedCandidateToFocused();
+    void enterGammaPopup();
+    void closeGammaPopupToBeta(int segmentDelta);
     int segmentIndexForCursorPos(int cursorPos) const noexcept;
     void syncCursorAfterCandidateChange(int prevTotalConv) noexcept;
     void syncFocusedSegmentFromCursor(bool rebuildCandidates);
@@ -136,6 +144,11 @@ private:
     std::string                 preSingleKanjiWord_;
     std::vector<ViterbiSegment> currentSegments_;
     std::set<int>               forcedBoundaries_;
+    bool                        hasGammaBackup_              = false;
+    bool                        gammaBackupSegmentEdited_    = false;
+    int                         gammaBackupFocusedIndex_     = 0;
+    std::vector<ViterbiSegment> gammaBackupSegments_;
+    std::set<int>               gammaBackupForcedBoundaries_;
     ImeMode                     currentMode_ = ImeMode::INPUTTING;
     std::vector<std::string>    currentSegmentCandidates_;
     std::vector<int>            candidateCharLengths_;

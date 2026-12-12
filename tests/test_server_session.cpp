@@ -468,7 +468,8 @@ MOKZ_TEST(CompositionPreservingImeModeToggleInServer) {
         EXPECT_FALSE(resp.snapshot.hasComposition);
         EXPECT_TRUE(resp.snapshot.preedit.empty());
 
-        // (2) 複数文字（「アッシリア」）-> Space (CONVERT_STAGE2) -> BackSpace -> 「アッシリ」確定・コンポジション終了
+        // (2) Issue #25: 複数文字（「アッシリア」/ 読み "あっしりあ"）-> Space (β) -> BackSpace ->
+        //     α へ戻して選択文節末尾 1 文字を削除（「あっしり」、カーソル位置 4、確定せず未確定継続）
         for (char c : std::string("asshiria")) {
             EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
                                       KeyEventRequest{sid, KeyEvent{KeyCode::PrintableAscii, kModNone, static_cast<std::uint8_t>(c)}},
@@ -481,9 +482,15 @@ MOKZ_TEST(CompositionPreservingImeModeToggleInServer) {
         EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
                                   KeyEventRequest{sid, KeyEvent{KeyCode::BackSpace, kModNone, 0}}, resp));
         EXPECT_TRUE(resp.snapshot.consumed);
-        EXPECT_EQ(resp.snapshot.committedText, "アッシリ");
+        EXPECT_EQ(resp.snapshot.mode, ImeMode::Inputting);
+        EXPECT_TRUE(resp.snapshot.committedText.empty());
+        EXPECT_TRUE(resp.snapshot.hasComposition);
+        EXPECT_EQ(joinPreedit(resp.snapshot), "あっしり");
+        EXPECT_EQ(resp.snapshot.charPos, 4u);
+        // Escape でクリアして次テストへ
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid, KeyEvent{KeyCode::Escape, kModNone, 0}}, resp));
         EXPECT_FALSE(resp.snapshot.hasComposition);
-        EXPECT_TRUE(resp.snapshot.preedit.empty());
 
         // (3) 複数文字（「アッシリア」）-> Tab (CONVERT_STAGE1) -> BackSpace -> 「アッシリ」確定・コンポジション終了
         for (char c : std::string("asshiria")) {

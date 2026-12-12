@@ -92,6 +92,16 @@ struct NodeScoringConfig {
     size_t  trie_prefix_probe_limit            = 8u;    // MARISA-trie predictive_search で有効名詞を確認する最大件数
     int32_t splitter_head_match_char_bonus     = 350;   // 戻り目検証時の日本語先頭一致文字長ボーナス
     int32_t splitter_en_length_bonus_per_char  = 180;   // 戻り目検証時の最長英語名詞優先ボーナス（1文字あたり）
+
+    // -------------------------------------------------------------------------
+    // 7. Issue #25: 状態 γ 別区切り候補探索・上位浮上定数（マジックナンバー禁止）
+    // -------------------------------------------------------------------------
+    int     alt_seg_shrink_max_chars           = 2;     // seg[i].end_char から短縮探索する最大文字数 (-2)
+    int     alt_seg_extend_max_chars           = 4;     // seg[i].end_char から伸長探索する最大文字数 (+4)
+    int32_t alt_seg_max_cost_delta             = 3200;  // デフォルト 1 位パスとの Stage1 コスト差許容上限
+    size_t  alt_seg_top_n_probe                = 6u;    // 代替区切りパス探索時の Stage1 decodeTopN 候補数
+    size_t  alt_seg_promote_start_rank         = 1u;    // 上位浮上開始位置（0-indexed: 1 = 2 位）
+    size_t  alt_seg_promote_max_count          = 3u;    // 上位浮上最大件数（2〜4 位の最大 3 件）
 };
 
 inline constexpr NodeScoringConfig kDefaultNodeScoringConfig{};

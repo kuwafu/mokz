@@ -226,16 +226,9 @@ PreeditLayout buildPreeditLayout(const mokz::SessionOutput& out) {
         return layout;
     }
 
-    // Issue #19 (全フロントエンド統一):
-    // - フェーズ 2 (CONVERT_STAGE2 かつ候補窓非表示): コンポジション文字列全体の末尾 (totalChars) へカーソルを配置する。
-    // - フェーズ 1 (INPUTTING) / フェーズ 3 (CONVERT_STAGE2 かつ候補窓表示):
-    //   MokzSession が返す preeditCursorByte (cursor_char_pos_ 同期済み) を縦棒キャレット文字位置として渡す。
-    if (out.mode == mokz::ImeMode::CONVERT_STAGE2 && !out.candidates.visible) {
-        layout.showCaret  = false;
-        layout.cursorChar = layout.totalChars;
-        return layout;
-    }
-
+    // Issue #25 (全フロントエンド統一):
+    // 状態 α・β・γ のすべてで MokzSession が返す preeditCursorByte
+    // （α は文字編集位置、β/γ は選択文節直後 seg.end_char）を縦棒キャレット文字位置として渡す。
     layout.showCaret = true;
     std::size_t targetByte = static_cast<std::size_t>(
         std::clamp(out.preeditCursorByte, 0, static_cast<int>(layout.text.size())));

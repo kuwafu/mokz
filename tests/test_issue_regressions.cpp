@@ -282,7 +282,8 @@ MOKZ_TEST(Issue3And4_ForcedCommitIndexResetAndConvertedBackSpace) {
     EXPECT_EQ(nextChar.mode, mokz::ImeMode::INPUTTING);
     EXPECT_EQ(joinPreedit(nextChar), std::string("あ"));
 
-    // リセット後、「日本語」変換状態で BackSpace -> 末尾 1 文字削除して「日本」を即確定・コンポジション終了
+    // Issue #25: リセット後、「日本語」変換状態 (β) で BackSpace ->
+    // 全体を α へ戻して選択文節末尾 1 文字を削除（「にほん」、charPos=3）し未確定継続すること
     (void)s.reset();
     for (char c : std::string_view("nihongo")) {
         (void)sendVerified(s, asciiEv(c));
@@ -290,8 +291,11 @@ MOKZ_TEST(Issue3And4_ForcedCommitIndexResetAndConvertedBackSpace) {
     (void)sendVerified(s, specialEv(mokz::KeyCode::Space));
     const auto bs = sendVerified(s, specialEv(mokz::KeyCode::BackSpace));
     EXPECT_TRUE(bs.consumed);
-    EXPECT_EQ(bs.committedText, std::string("日本"));
-    EXPECT_FALSE(bs.hasComposition);
+    EXPECT_EQ(bs.mode, mokz::ImeMode::INPUTTING);
+    EXPECT_TRUE(bs.committedText.empty());
+    EXPECT_TRUE(bs.hasComposition);
+    EXPECT_EQ(joinPreedit(bs), std::string("にほん"));
+    EXPECT_EQ(bs.charPos, 3);
 }
 
 // Issue #12 & #13: Ctrl+Shift での半角カタカナ非遷移と EMPTYCONTEXT でのトグルキー保護仕様

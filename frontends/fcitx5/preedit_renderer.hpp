@@ -72,16 +72,16 @@ public:
             text.append(seg.text, flag);
         }
         const std::string fullPreedit = text.toString();
-        // Issue #19 (全フロントエンド統一):
-        // - フェーズ 2 (CONVERT_STAGE2 かつ候補窓非表示): コンポジション文字列全体の末尾へカーソルを置き、選択文節は強調属性で表現する。
-        // - フェーズ 1 (INPUTTING) / フェーズ 3 (CONVERT_STAGE2 かつ候補窓表示): preeditCursorByte に同期した縦棒キャレットを描画する。
-        if (out.mode == ImeMode::CONVERT_STAGE2 && !out.candidates.visible) {
-            text.setCursor(static_cast<int>(fullPreedit.size()));
-        } else {
-            const int safeCursorByte =
-                std::clamp(out.preeditCursorByte, 0, static_cast<int>(fullPreedit.size()));
-            text.setCursor(safeCursorByte);
+        // Issue #25 (全フロントエンド統一):
+        // 状態 α・β・γ のすべてで MokzSession が返す preeditCursorByte
+        // （α は文字編集位置、β/γ は選択文節直後 seg.end_char）へ縦棒キャレットを配置する。
+        std::size_t safeCursorByte = static_cast<std::size_t>(
+            std::clamp(out.preeditCursorByte, 0, static_cast<int>(fullPreedit.size())));
+        while (safeCursorByte > 0 &&
+               (static_cast<unsigned char>(fullPreedit[safeCursorByte]) & 0xC0u) == 0x80u) {
+            --safeCursorByte;
         }
+        text.setCursor(static_cast<int>(safeCursorByte));
         setClientOrServerPreedit(ic, text);
 
         if (!out.candidates.visible || out.candidates.items.empty()) {

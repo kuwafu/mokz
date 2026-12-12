@@ -30,6 +30,223 @@ public:
         return label == kSingleKanjiTriggerLabel || label == kReconvertJapaneseTriggerLabel;
     }
 
+    struct AltBoundaryCandidate {
+        std::string word;
+        int         charLen   = 0;
+        int32_t     costDelta = 0;
+    };
+
+    // Issue #25: 状態 γ において seg[i].start_char 起点で終端を前後 (-2..+4 文字、最大で次文節末尾まで)
+    // 伸縮させた代替区切りパスを探索し、デフォルト 1 位とのコスト差が閾値以内の自然な別区切り候補を収集する。
+    static void collectAltBoundaryCandidates(
+        const EngineRuntime& runtime,
+        EngineWorkspace& ws,
+        const std::string& currentPreedit,
+        const std::vector<ViterbiSegment>& currentSegments,
+        int focusedSegmentIndex,
+        std::vector<AltBoundaryCandidate>& outAlts)
+    {
+        outAlts.clear();
+        if (!runtime.enginesReady() || currentPreedit.empty() || currentSegments.empty()) return;
+        if (focusedSegmentIndex < 0 || focusedSegmentIndex >= static_cast<int>(currentSegments.size())) {
+            return;
+        }
+
+        const auto& cfg = hp_ime::kDefaultNodeScoringConfig;
+        const int totalChars = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit));
+        if (totalChars < 2) return;
+
+        const auto& activeSeg = currentSegments[static_cast<size_t>(focusedSegmentIndex)];
+        const int start   = std::clamp(activeSeg.startChar, 0, totalChars);
+        const int origEnd = std::clamp(activeSeg.endChar, start, totalChars);
+        const int origLen = origEnd - start;
+        if (origLen <= 0) return;
+
+        const int minEnd = std::max(start + 1, origEnd - cfg.alt_seg_shrink_max_chars);
+        bool nextIsPunct = false;
+        if (focusedSegmentIndex + 1 < static_cast<int>(currentSegments.size())) {
+            const auto& nextSeg = currentSegments[static_cast<size_t>(focusedSegmentIndex + 1)];
+            if (KanaUtils::countUtf8Chars(nextSeg.yomi) == 1) {
+                size_t p = 0;
+                const uint32_t cp = KanaUtils::decodeUtf8(nextSeg.yomi, p);
+                nextIsPunct = KanaUtils::isJapanesePunctuationOrSymbol(cp) || cp == ' ';
+            }
+        }
+        const int nextSegEnd =
+            (!nextIsPunct && focusedSegmentIndex + 1 < static_cast<int>(currentSegments.size()))
+                ? std::clamp(currentSegments[static_cast<size_t>(focusedSegmentIndex + 1)].endChar,
+                             origEnd, totalChars)
+                : origEnd;
+        const int maxEnd = std::min(nextSegEnd, origEnd + cfg.alt_seg_extend_max_chars);
+        if (minEnd >= origEnd && maxEnd <= origEnd) return;
+
+        const int evalEnd   = nextSegEnd;
+        const int windowLen = evalEnd - start;
+        if (windowLen < 2) return;
+
+        const std::string windowYomi = KanaUtils::substrByUtf8Char(currentPreedit, start, windowLen);
+        if (windowYomi.empty()) return;
+
+        // デフォルト区切り（origEnd）および代替区切り（altEnd）の双方を
+        // 「prefix [start, cut) の単一文節」＋「suffix [cut, evalEnd) の非付属語開始パス」に
+        // 分離評価することで、BOS 遷移コストを対称に揃えつつ真の文節境界を厳密に強制する。
+        auto isFuncSegment = [](const hp_ime::WordSegment& s) -> bool {
+            const std::string& surf = s.surface.empty() ? s.yomi : s.surface;
+            const POS pos = PosClassifier::classify(surf, s.yomi);
+            return pos == POS_PARTICLE || pos == POS_AUX ||
+                   (hp_ime::isPureHiragana(surf) &&
+                    s.left_pos_id >= 29u && s.left_pos_id <= 433u);
+        };
+
+        auto extractSingleBunsetsu = [&](const std::vector<hp_ime::WordSegment>& segs,
+                                         int expectedLen,
+                                         std::string& outWord) -> bool {
+            outWord.clear();
+            if (segs.empty() || expectedLen <= 0) return false;
+            int covered = 0;
+            int bunsetsuCount = 0;
+            POS prevPos = POS_NOUN;
+            for (const auto& s : segs) {
+                if (s.start_char != covered) return false;
+                const int sEnd = s.start_char + s.char_length;
+                if (sEnd > expectedLen) return false;
+                const std::string& surf = s.surface.empty() ? s.yomi : s.surface;
+                const POS pos = PosClassifier::classify(surf, s.yomi);
+                const bool isFunc = isFuncSegment(s);
+                if (bunsetsuCount == 0) {
+                    if (isFunc) return false;
+                    bunsetsuCount = 1;
+                    prevPos = pos;
+                } else {
+                    const bool merges =
+                        isFunc ||
+                        (prevPos == POS_PREFIX) ||
+                        (prevPos == POS_VERB && pos == POS_AUX);
+                    if (!merges) {
+                        ++bunsetsuCount;
+                        if (bunsetsuCount > 1) return false;
+                    }
+                    if (prevPos == POS_PREFIX) {
+                        prevPos = pos;
+                    }
+                }
+                outWord += surf;
+                covered = sEnd;
+            }
+            return covered == expectedLen && bunsetsuCount == 1 && !outWord.empty();
+        };
+
+        auto evalBestSuffixCost = [&](const std::string& suffixYomi,
+                                      bool requireNonFuncStart,
+                                      int32_t& outCost) -> bool {
+            if (suffixYomi.empty()) {
+                outCost = 0;
+                return true;
+            }
+            std::vector<std::string> sufCands;
+            std::vector<int32_t>     sufCosts;
+            std::vector<std::vector<hp_ime::WordSegment>> sufSegLists;
+            try {
+                runtime.stage1().decodeTopN(
+                    ws.stage1(), suffixYomi, cfg.alt_seg_top_n_probe, sufCands, &sufCosts,
+                    nullptr, &sufSegLists, nullptr, /*suppress_english=*/false);
+            } catch (...) {
+                return false;
+            }
+            const size_t nPaths = std::min(sufCosts.size(), sufSegLists.size());
+            for (size_t k = 0; k < nPaths; ++k) {
+                if (sufSegLists[k].empty()) continue;
+                if (requireNonFuncStart && isFuncSegment(sufSegLists[k][0])) {
+                    continue;
+                }
+                outCost = sufCosts[k];
+                return true;
+            }
+            return false;
+        };
+
+        // デフォルト区切り（origEnd）における基準コストを算出
+        const std::string origPrefixYomi = KanaUtils::substrByUtf8Char(windowYomi, 0, origLen);
+        const std::string origSuffixYomi =
+            (origLen < windowLen) ? KanaUtils::substrByUtf8Char(windowYomi, origLen, windowLen - origLen)
+                                  : std::string{};
+        int32_t origPrefixCost = 0;
+        {
+            std::vector<std::string> pCands;
+            std::vector<int32_t>     pCosts;
+            try {
+                runtime.stage1().decodeTopN(
+                    ws.stage1(), origPrefixYomi, 1, pCands, &pCosts,
+                    nullptr, nullptr, nullptr, /*suppress_english=*/false);
+            } catch (...) {
+                return;
+            }
+            if (pCosts.empty()) return;
+            origPrefixCost = pCosts[0];
+        }
+        int32_t origSuffixCost = 0;
+        if (!evalBestSuffixCost(origSuffixYomi, /*requireNonFuncStart=*/false, origSuffixCost)) {
+            return;
+        }
+        const int32_t baseCost = origPrefixCost + origSuffixCost;
+
+        std::vector<AltBoundaryCandidate> discovered;
+        for (int altEnd = minEnd; altEnd <= maxEnd; ++altEnd) {
+            if (altEnd == origEnd) continue;
+            const int altLen = altEnd - start;
+            if (altLen <= 0 || altLen > windowLen) continue;
+
+            const std::string prefixYomi = KanaUtils::substrByUtf8Char(windowYomi, 0, altLen);
+            const std::string suffixYomi =
+                (altLen < windowLen) ? KanaUtils::substrByUtf8Char(windowYomi, altLen, windowLen - altLen)
+                                     : std::string{};
+
+            int32_t suffixCost = 0;
+            if (!evalBestSuffixCost(suffixYomi, /*requireNonFuncStart=*/true, suffixCost)) {
+                continue;
+            }
+
+            std::vector<std::string> preCands;
+            std::vector<int32_t>     preCosts;
+            std::vector<std::vector<hp_ime::WordSegment>> preSegLists;
+            try {
+                runtime.stage1().decodeTopN(
+                    ws.stage1(), prefixYomi, cfg.alt_seg_top_n_probe, preCands, &preCosts,
+                    nullptr, &preSegLists, nullptr, /*suppress_english=*/false);
+            } catch (...) {
+                continue;
+            }
+
+            const size_t nPaths = std::min(preCosts.size(), preSegLists.size());
+            for (size_t k = 0; k < nPaths; ++k) {
+                const int32_t delta = (preCosts[k] + suffixCost) - baseCost;
+                if (delta > cfg.alt_seg_max_cost_delta) continue;
+                std::string altWord;
+                if (!extractSingleBunsetsu(preSegLists[k], altLen, altWord)) {
+                    continue;
+                }
+                if (altWord == activeSeg.word) continue;
+                discovered.push_back(AltBoundaryCandidate{std::move(altWord), altLen, delta});
+                break; // この altEnd における最良パスを採用
+            }
+        }
+
+        if (discovered.empty()) return;
+        std::stable_sort(discovered.begin(), discovered.end(), [&](const AltBoundaryCandidate& a,
+                                                                     const AltBoundaryCandidate& b) {
+            if (a.costDelta != b.costDelta) return a.costDelta < b.costDelta;
+            return std::abs(a.charLen - origLen) < std::abs(b.charLen - origLen);
+        });
+
+        std::unordered_set<std::string> seenWords;
+        for (auto& cand : discovered) {
+            if (outAlts.size() >= cfg.alt_seg_promote_max_count) break;
+            if (seenWords.insert(cand.word).second) {
+                outAlts.push_back(std::move(cand));
+            }
+        }
+    }
+
     // Issue #20: 英語判定文節の DualBufferView 生 ASCII 区間から、固定長ワークスペース上で
     // ゼロヒープにローマ字→かな変換文字列を生成する。
     static std::string_view buildForcedKanaForSegmentFixed(
@@ -503,6 +720,33 @@ public:
                 static_cast<size_t>(activeSeg.startChar), static_cast<size_t>(activeSeg.endChar));
             if (!rawSlice.empty()) {
                 pushCandidate(std::string(rawSlice));
+            }
+        }
+
+        // 7.6. Issue #25: 状態 γ の別区切り候補（seg[i].start_char 起点で -2..+4 文字伸縮）を
+        //      デフォルト 1 位直後の 2〜4 位へ上位浮上させる（高優先度記号・複数桁数詞変換時は除外）。
+        if (runtime.enginesReady() && !isPureMultiDigit && !(symView.count > 0 && symView.highPriority) &&
+            !currentPreedit.empty()) {
+            std::vector<AltBoundaryCandidate> altCands;
+            collectAltBoundaryCandidates(
+                runtime, ws, currentPreedit, currentSegments, focusedSegmentIndex, altCands);
+            if (!altCands.empty()) {
+                const auto& cfg = hp_ime::kDefaultNodeScoringConfig;
+                const int totalPreChars = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit));
+                size_t insertPos = std::min(cfg.alt_seg_promote_start_rank, outCandidates.size());
+                for (const auto& alt : altCands) {
+                    if (outCandidates.size() >= kMaxConversionCandidates) break;
+                    if (!seen.insert(alt.word).second) continue;
+                    const bool altIsWhole =
+                        (activeSeg.startChar == 0 && alt.charLen >= totalPreChars);
+                    outCandidates.insert(
+                        outCandidates.begin() + static_cast<std::ptrdiff_t>(insertPos), alt.word);
+                    outCandidateCharLengths.insert(
+                        outCandidateCharLengths.begin() + static_cast<std::ptrdiff_t>(insertPos), alt.charLen);
+                    outIsWhole.insert(
+                        outIsWhole.begin() + static_cast<std::ptrdiff_t>(insertPos), altIsWhole);
+                    ++insertPos;
+                }
             }
         }
 
