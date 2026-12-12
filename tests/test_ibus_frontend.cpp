@@ -670,19 +670,33 @@ MOKZ_TEST(IBusE2E_MixedEnglishAndUxLayer) {
         EXPECT_EQ(joinPreedit(conv.output), std::string("mokzに"));
     }
 
-    // 5. 英語コンテキスト中の記号連結 ('.' / '_' / '/') が壊れず届くこと
+    // 5. 英語コンテキスト中の記号連結 ('.' / '_' / '/') が壊れず届き、Issue #24 で Space は α -> β 遷移すること
     {
         mokz::MokzSession session(rt);
         const auto typed = typeIBusAscii(session, "main.cpp");
         EXPECT_EQ(joinPreedit(typed.output), std::string("main.cpp"));
         const auto sp = sendIBusKey(session, kKeySpace);
         EXPECT_TRUE(sp.consumed);
-        EXPECT_EQ(sp.output.committedText, std::string("main.cpp "));
+        EXPECT_EQ(sp.output.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_TRUE(sp.output.committedText.empty());
+        EXPECT_TRUE(sp.output.hasComposition);
+        EXPECT_EQ(joinPreedit(sp.output), std::string("main.cpp"));
+
+        const auto commit = sendIBusKey(session, kKeyReturn);
+        EXPECT_TRUE(commit.consumed);
+        EXPECT_EQ(commit.output.committedText, std::string("main.cpp"));
     }
     {
         mokz::MokzSession session(rt);
         const auto typed = typeIBusAscii(session, "mokz_core");
         EXPECT_EQ(joinPreedit(typed.output), std::string("mokz_core"));
+    }
+    // 6. Issue #24: IBus 経路でも途中タイポ子音混入で先行ひらがながローマ字へ巻き戻らないこと
+    {
+        mokz::MokzSession session(rt);
+        const auto typed = typeIBusAscii(session, "kyouhagtesuto");
+        EXPECT_EQ(typed.output.mode, mokz::ImeMode::INPUTTING);
+        EXPECT_EQ(joinPreedit(typed.output), std::string("きょうはgてすと"));
     }
 }
 
