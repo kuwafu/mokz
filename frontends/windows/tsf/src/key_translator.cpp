@@ -71,10 +71,13 @@ RawKeyInput mergeTestedShiftIntoKeyDown(const RawKeyInput& tested,
         tested.scanCode == keyDown.scanCode &&
         tested.shiftDown &&
         !tested.ctrlDown && !tested.altDown && !tested.winDown &&
-        !keyDown.ctrlDown && !keyDown.altDown && !keyDown.winDown &&
-        keyDown.vk >= 'A' && keyDown.vk <= 'Z') {
-        out.shiftDown   = true;
-        out.unicodeChar = static_cast<std::uint32_t>(keyDown.vk);
+        !keyDown.ctrlDown && !keyDown.altDown && !keyDown.winDown) {
+        if (keyDown.vk >= 'A' && keyDown.vk <= 'Z') {
+            out.shiftDown   = true;
+            out.unicodeChar = static_cast<std::uint32_t>(keyDown.vk);
+        } else if (keyDown.vk == kVkSpace) {
+            out.shiftDown = true;
+        }
     }
     return out;
 }
@@ -255,7 +258,7 @@ KeyDecision classifyKeyEvent(const LocalMirrorState& mirror,
     }
 
     // 4. 未変換中 (hasComposition == false):
-    //    MokzSession は未変換中に印字可能 ASCII および Space / Shift+Space (Issue #18) を消費するため、
+    //    MokzSession は未変換中に印字可能 ASCII および Space（全角）/ Shift+Space（半角）(Issue #23) を消費するため、
     //    Enter/矢印/BS/Esc/F6..F10 等は IPC なしで即通過させ、
     //    印字可能 ASCII と Space / Shift+Space のみ OnTestKeyDown でローカル Eat -> OnKeyDown で 1 往復 KEY_EVENT を送る。
     if (!mirror.hasComposition) {

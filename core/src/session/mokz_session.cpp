@@ -1574,11 +1574,11 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
             return snapshot(true);
         }
 
-        // Issue #18: 未確定なし（IDLE）状態の Space 処理
-        //   - 単体 Space: 半角スペース (" ") を確定出力
-        //   - Shift + Space: 全角スペース ("\u3000") を確定出力
+        // Issue #23: JSIME（MS-IME）モード未確定なし（IDLE）状態の Space 処理
+        //   - 単体 Space: 全角スペース ("\u3000") を確定出力
+        //   - Shift + Space: 半角スペース (" ") を確定出力
         if (isSpace && !hasCtrl && !hasAlt && currentPreedit_.empty() && romajiConverter_.pending().empty()) {
-            std::string spaceStr = hasShift ? std::string("\xE3\x80\x80") : std::string(" ");
+            std::string spaceStr = hasShift ? std::string(" ") : std::string("\xE3\x80\x80");
             leftContext_.appendCommitted(spaceStr, &runtime_.stage1());
             lastCommitWasAsciiSpace_ = false;
             return snapshot(true, std::move(spaceStr));

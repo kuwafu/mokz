@@ -7,6 +7,7 @@
 #include "mokz/nlp/en_jp_splitter.hpp"
 #include "mokz/nlp/number_converter.hpp"
 #include "mokz/nlp/pos_matrix.hpp"
+#include "mokz/nlp/symbol_dict.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <limits>
@@ -613,6 +614,23 @@ private:
                 counterMerged.push_back(std::move(chunks[i]));
             }
             chunks = std::move(counterMerged);
+        }
+
+        // Issue #23: 強制境界が無い高優先度記号・ギリシア文字読み（"うぷしろん" / "おみくろん" 等）が
+        // 辞書未登録により複数文節へ分断された場合、単一文節へ統合して記号候補展開を確実に行う
+        if (fbVec.empty() && chunks.size() >= 2) {
+            const SymbolDict::LookupView symView = SymbolDict::lookupView(preedit);
+            if (symView.count > 0 && symView.highPriority) {
+                RawSegment mergedSeg{};
+                mergedSeg.startChar = 0;
+                mergedSeg.endChar   = static_cast<int>(numChars);
+                mergedSeg.word      = std::string(symView.items[0]);
+                mergedSeg.yomi      = preedit;
+                mergedSeg.stemYomi  = preedit;
+                mergedSeg.pos       = POS_NOUN;
+                chunks.clear();
+                chunks.push_back(std::move(mergedSeg));
+            }
         }
 
         std::vector<ViterbiSegment> segments;

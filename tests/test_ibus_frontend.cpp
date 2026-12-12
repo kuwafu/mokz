@@ -818,17 +818,17 @@ MOKZ_TEST(IBusE2E_CandidateNavigationAndDataDirResolution) {
     const auto esc1 = sendIBusKey(session, kKeyEscape);
     EXPECT_TRUE(esc1.consumed);
 
-    // Issue #18: IBus 経路での IDLE 単体 Space（" "）と Shift + Space（"\u3000"）の出し分け
+    // Issue #23: IBus 経路での JSIME IDLE 単体 Space（全角 "\u3000"）と Shift + Space（半角 " "）の出し分け
     session.reset();
-    const auto spHalf = sendIBusKey(session, kKeySpace, 0u, 0u);
-    EXPECT_TRUE(spHalf.consumed);
-    EXPECT_EQ(spHalf.output.committedText, std::string(" "));
-    EXPECT_FALSE(spHalf.output.hasComposition);
-
-    const auto spFull = sendIBusKey(session, kKeySpace, 0u, kShiftMask);
+    const auto spFull = sendIBusKey(session, kKeySpace, 0u, 0u);
     EXPECT_TRUE(spFull.consumed);
     EXPECT_EQ(spFull.output.committedText, std::string("\xE3\x80\x80"));
     EXPECT_FALSE(spFull.output.hasComposition);
+
+    const auto spHalf = sendIBusKey(session, kKeySpace, 0u, kShiftMask);
+    EXPECT_TRUE(spHalf.consumed);
+    EXPECT_EQ(spHalf.output.committedText, std::string(" "));
+    EXPECT_FALSE(spHalf.output.hasComposition);
 
     // Issue #19 精緻化: IBus 経路での MS-IME 3 段階遷移
     // 1回目 Space (フェーズ 2: 候補窓なし・縦棒キャレットなし・文節単位選択)

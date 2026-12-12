@@ -2007,9 +2007,9 @@ MOKZ_TEST(Stage1PureJapaneseHyphenAndRapidCommitRegression) {
     std::filesystem::remove_all(tmpDir, ec);
 }
 
-// Issue #18: IDLE 状態の Space（半角 " "）と Shift + Space（全角 "\u3000"）の出し分け
+// Issue #23: JSIME（MS-IME）モード IDLE 状態の Space（全角 "\u3000"）と Shift + Space（半角 " "）の出し分け
 MOKZ_TEST(Issue18IdleHalfwidthAndFullwidthSpace) {
-    const auto synthDir = std::filesystem::temp_directory_path() / "mokz_test_issue18_space";
+    const auto synthDir = std::filesystem::temp_directory_path() / "mokz_test_issue23_space";
     std::error_code ec;
     std::filesystem::remove_all(synthDir, ec);
     EXPECT_TRUE(buildRichSyntheticModels(synthDir));
@@ -2018,22 +2018,22 @@ MOKZ_TEST(Issue18IdleHalfwidthAndFullwidthSpace) {
     EXPECT_TRUE(runtime.init(synthDir, synthDir / "user"));
     mokz::MokzSession session(runtime);
 
-    // 1. IDLE 状態の単体 Space -> 半角スペース (" ") を確定出力
+    // 1. IDLE 状態の単体 Space -> 全角スペース ("\u3000") を確定出力
     const auto plainSpace = specialKey(mokz::KeyCode::Space);
     EXPECT_TRUE(session.wouldConsume(plainSpace));
     auto out = session.handleKeyEvent(plainSpace);
     EXPECT_TRUE(out.consumed);
     EXPECT_FALSE(out.hasComposition);
-    EXPECT_EQ(out.committedText, std::string(" "));
+    EXPECT_EQ(out.committedText, std::string("\xE3\x80\x80"));
     EXPECT_TRUE(joinPreedit(out).empty());
 
-    // 2. IDLE 状態の Shift + Space -> 全角スペース ("\u3000") を確定出力
+    // 2. IDLE 状態の Shift + Space -> 半角スペース (" ") を確定出力
     const auto shiftSpace = specialKey(mokz::KeyCode::Space, mokz::KeyMod_Shift);
     EXPECT_TRUE(session.wouldConsume(shiftSpace));
     out = session.handleKeyEvent(shiftSpace);
     EXPECT_TRUE(out.consumed);
     EXPECT_FALSE(out.hasComposition);
-    EXPECT_EQ(out.committedText, std::string("\xE3\x80\x80"));
+    EXPECT_EQ(out.committedText, std::string(" "));
     EXPECT_TRUE(joinPreedit(out).empty());
 
     // 3. Ctrl + Space / Alt + Space はショートカット透過（非消費）を維持
@@ -2048,6 +2048,15 @@ MOKZ_TEST(Issue18IdleHalfwidthAndFullwidthSpace) {
     out = session.handleKeyEvent(altSpace);
     EXPECT_FALSE(out.consumed);
     EXPECT_TRUE(out.committedText.empty());
+
+    // 4. IDLE スペース確定直後に日本語入力を再開しても通常通りひらがな入力・変換できること
+    for (char c : std::string_view("nihongo")) {
+        (void)session.handleKeyEvent(asciiKey(c));
+    }
+    auto convOut = session.handleKeyEvent(plainSpace);
+    EXPECT_TRUE(convOut.consumed);
+    EXPECT_EQ(convOut.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_TRUE(convOut.hasComposition);
 
     std::filesystem::remove_all(synthDir, ec);
 }

@@ -423,9 +423,9 @@ ipc::Status SessionManager::handleKeyEvent(std::uint64_t connectionId,
             }
             if (ev.code == mokz::KeyCode::Space && !ev.hasCtrl() && !ev.hasAlt()) {
                 if (ev.hasShift()) {
-                    e.pausedLeft += "\xE3\x80\x80";
-                } else {
                     e.pausedLeft.push_back(' ');
+                } else {
+                    e.pausedLeft += "\xE3\x80\x80";
                 }
                 outSnapshot = buildPausedSnapshot(
                     e.pausedLeft + e.pausedRight,

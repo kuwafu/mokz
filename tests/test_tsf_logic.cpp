@@ -101,8 +101,19 @@ MOKZ_TEST(LocalMirrorCacheFastPathMinimizesIpc) {
                   KeyDecision::PassThrough);
         EXPECT_EQ(classifyKeyEvent(off, RawKeyInput{kVkSpace, false, false, false, false, ' '}, outKey),
                   KeyDecision::PassThrough);
+        EXPECT_EQ(classifyKeyEvent(off, RawKeyInput{kVkSpace, true, false, false, false, ' '}, outKey),
+                  KeyDecision::PassThrough);
         EXPECT_EQ(classifyKeyEvent(off, RawKeyInput{kVkReturn, false, false, false, false, 0}, outKey),
                   KeyDecision::PassThrough);
+
+        // Issue #23: Shift+Space で OnTestKeyDown -> OnKeyDown 間に Shift が離された場合も Shift を維持
+        const RawKeyInput testedShiftSpace{kVkSpace, true, false, false, false, ' ', false, 0x39};
+        const RawKeyInput downPlainSpace{kVkSpace, false, false, false, false, ' ', false, 0x39};
+        const RawKeyInput mergedSpace = mergeTestedShiftIntoKeyDown(testedShiftSpace, downPlainSpace);
+        EXPECT_TRUE(mergedSpace.shiftDown);
+        LocalMirrorState idleOn{true, false, ImeMode::Inputting, false};
+        EXPECT_EQ(classifyKeyEvent(idleOn, mergedSpace, outKey), KeyDecision::EatLocallyThenKey);
+        EXPECT_EQ(outKey, (KeyEvent{KeyCode::Space, kModShift, 0}));
     }
 
     // 2. 日本語モード ON・未変換中 (imeOpen == true, hasComposition == false):

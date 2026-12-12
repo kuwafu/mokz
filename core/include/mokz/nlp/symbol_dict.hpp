@@ -7,9 +7,10 @@
 
 namespace mokz {
 
-// 組み込み括弧・記号変換辞書（Issue #11）。
-// キーボード配列外の括弧（『』【】〈〉《》〔〕等）や一般記号（・※〒→等）を
-// 読み（"かっこ", "にじゅうかぎかっこ", "きごう" 等）および記号キー（"「", "」" 等）から
+// 組み込み括弧・記号・ギリシア文字変換辞書（Issue #11 / #23）。
+// キーボード配列外の括弧（『』【】〈〉《》〔〕等）、一般記号（・※〒→等）、
+// およびギリシア文字全 24 文字（大文字・小文字・語末シグマ ς、"ぎりしゃ" 全種展開）を
+// 読み（"かっこ", "にじゅうかぎかっこ", "きごう", "あるふぁ", "ぎりしゃ" 等）および記号キー（"「", "」" 等）から
 // O(log N) 二分探索・ゼロヒープ確保で取得する。
 class SymbolDict {
 public:
@@ -34,7 +35,7 @@ public:
         return true;
     }
 
-    static std::vector<std::string> lookup(std::string_view yomi, size_t maxCount = 32) {
+    static std::vector<std::string> lookup(std::string_view yomi, size_t maxCount = 64) {
         std::vector<std::string> out;
         forEachSymbol(yomi, maxCount, [&](std::string_view s) {
             out.emplace_back(s);

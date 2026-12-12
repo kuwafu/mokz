@@ -679,16 +679,56 @@ MOKZ_TEST(Issue8And9TsfTranslateToServerSessionUiWoFlow) {
         EXPECT_TRUE(mirror.effectiveImeOpen());
 
         // 6. 半角/全角による手動 OFF (SetImeClose) は Enter / Space で勝手に「あ」へ戻らないこと
+        //    かつ Issue #23: Direct（英数）モードでは IDLE の Space / Shift+Space を非消費でアプリへ透過し半角スペースを維持、
+        //    JSIME（日本語 ON）モード IDLE では単体 Space -> 全角 U+3000 / Shift+Space -> 半角 U+0020 を確定出力すること
         EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::CommitAction, reqId++,
                                   CommitActionRequest{sid, CommitActionKind::SetImeClose}, resp));
         EXPECT_FALSE(resp.snapshot.imeOpen);
         mirror.imeOpen = false;
+        {
+            KeyEvent dummyKey;
+            EXPECT_EQ(mokz::tsf::classifyKeyEvent(
+                          mirror, mokz::tsf::RawKeyInput{mokz::tsf::kVkSpace, false, false, false, false, ' ', false, 0},
+                          dummyKey),
+                      mokz::tsf::KeyDecision::PassThrough);
+            EXPECT_EQ(mokz::tsf::classifyKeyEvent(
+                          mirror, mokz::tsf::RawKeyInput{mokz::tsf::kVkSpace, true, false, false, false, ' ', false, 0},
+                          dummyKey),
+                      mokz::tsf::KeyDecision::PassThrough);
+        }
         EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
                                   KeyEventRequest{sid, KeyEvent{KeyCode::Enter, kModNone, 0}}, resp));
         EXPECT_FALSE(resp.snapshot.imeOpen);
+        EXPECT_FALSE(resp.snapshot.consumed);
         EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
                                   KeyEventRequest{sid, KeyEvent{KeyCode::Space, kModNone, 0}}, resp));
         EXPECT_FALSE(resp.snapshot.imeOpen);
+        EXPECT_FALSE(resp.snapshot.consumed);
+        EXPECT_TRUE(resp.snapshot.committedText.empty());
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid, KeyEvent{KeyCode::Space, kModShift, 0}}, resp));
+        EXPECT_FALSE(resp.snapshot.imeOpen);
+        EXPECT_FALSE(resp.snapshot.consumed);
+        EXPECT_TRUE(resp.snapshot.committedText.empty());
+
+        // 日本語モード（JSIME）へ復帰し IDLE 単体 Space -> 全角 U+3000、Shift+Space -> 半角 U+0020
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::CommitAction, reqId++,
+                                  CommitActionRequest{sid, CommitActionKind::SetImeOpen}, resp));
+        EXPECT_TRUE(resp.snapshot.imeOpen);
+        mirror.imeOpen = true;
+        sendTsfKey(mokz::tsf::RawKeyInput{mokz::tsf::kVkSpace, false, false, false, false, ' ', false, 0x39},
+                   mokz::tsf::RawKeyInput{mokz::tsf::kVkSpace, false, false, false, false, ' ', false, 0x39},
+                   mokz::tsf::KeyDecision::EatLocallyThenKey);
+        EXPECT_EQ(resp.snapshot.committedText, std::string("\xE3\x80\x80"));
+        EXPECT_FALSE(resp.snapshot.hasComposition);
+        EXPECT_TRUE(resp.snapshot.imeOpen);
+
+        sendTsfKey(mokz::tsf::RawKeyInput{mokz::tsf::kVkSpace, true, false, false, false, ' ', false, 0x39},
+                   mokz::tsf::RawKeyInput{mokz::tsf::kVkSpace, true, false, false, false, ' ', false, 0x39},
+                   mokz::tsf::KeyDecision::EatLocallyThenKey);
+        EXPECT_EQ(resp.snapshot.committedText, std::string(" "));
+        EXPECT_FALSE(resp.snapshot.hasComposition);
+        EXPECT_TRUE(resp.snapshot.imeOpen);
 
         disp.onConnectionClosed(1);
     }

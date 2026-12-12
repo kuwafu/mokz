@@ -55,14 +55,14 @@ bool buildNumeralSymbolSyntheticModels(const std::filesystem::path& dir) {
     std::filesystem::create_directories(dir, ec);
 
     struct Entry {
-        std::string yomi;
-        std::string surface;
+        std::string_view yomi;
+        std::string_view surface;
         uint16_t lid;
         uint16_t rid;
         int16_t cost;
     };
 
-    std::vector<Entry> entries = {
+    static constexpr Entry entries[] = {
         {"いち", "1", 1, 1, 50},
         {"いち", "一", 1, 1, 300},
         {"いち", "位置", 1, 1, 200},
@@ -108,11 +108,34 @@ bool buildNumeralSymbolSyntheticModels(const std::filesystem::path& dir) {
         {"こめ", "米", 1, 1, 50},
         {"ゆうびん", "郵便", 1, 1, 50},
         {"なかぐろ", "中黒", 1, 1, 50},
+
+        // Issue #23: ギリシア文字読みの通常辞書エントリ（競合語・高コスト語を含む）
+        {"あるふぁ", "アルファ", 1, 1, 50},
+        {"べーた", "ベータ", 1, 1, 50},
+        {"がんま", "ガンマ", 1, 1, 50},
+        {"でるた", "デルタ", 1, 1, 50},
+        {"しぐま", "シグマ", 1, 1, 50},
+        {"おめが", "オメガ", 1, 1, 50},
+        {"ぎりしゃ", "ギリシャ", 1, 1, 50},
+        {"かっぱ", "河童", 1, 1, 40},
+        {"かっぱ", "カッパ", 1, 1, 60},
+        {"にゅー", "ニュー", 1, 1, 40},
+        {"くさい", "臭い", 1, 1, 40},
+        {"ぱい", "パイ", 1, 1, 40},
+        {"ぱい", "π", 1, 1, 8000},
+        {"ろー", "ロー", 1, 1, 40},
+        {"かい", "会", 1, 1, 40},
+        {"かい", "回", 1, 1, 50},
+        {"かい", "χ", 1, 1, 8000},
+        {"きー", "キー", 1, 1, 40},
+        {"う", "卯", 1, 1, 200},
+        {"ぷし", "プシ", 1, 1, 200},
+        {"ろん", "論", 1, 1, 200},
     };
 
     marisa::Keyset keyset;
     for (const auto& e : entries) {
-        keyset.push_back(e.yomi.c_str(), e.yomi.size());
+        keyset.push_back(e.yomi.data(), e.yomi.size());
     }
     marisa::Trie trie;
     trie.build(keyset);
@@ -133,7 +156,7 @@ bool buildNumeralSymbolSyntheticModels(const std::filesystem::path& dir) {
     std::vector<std::vector<Entry>> byKeyId(trie.size());
     for (const auto& e : entries) {
         marisa::Agent agent;
-        agent.set_query(e.yomi.c_str(), e.yomi.size());
+        agent.set_query(e.yomi.data(), e.yomi.size());
         if (!trie.lookup(agent)) return false;
         byKeyId[agent.key().id()].push_back(e);
     }
@@ -200,7 +223,7 @@ bool buildNumeralSymbolSyntheticModels(const std::filesystem::path& dir) {
         lhdr.counts[i]  = 0;
         lhdr.offsets[i] = tablesStart;
     }
-    hp_ime::QuantCodebook cb{};
+    static const hp_ime::QuantCodebook cb{};
     {
         std::ofstream ofs(dir / "kenlm.binary", std::ios::binary | std::ios::trunc);
         ofs.write(reinterpret_cast<const char*>(&lhdr), sizeof(lhdr));
@@ -559,6 +582,249 @@ MOKZ_TEST(RealDictionaryIssues10And11IfInstalled) {
     assertRealTopPage("kigou",           {"記号", "※", "〒", "・"});
     assertRealTopPage("[",               {"「", "『", "【", "〈", "《", "〔"});
     assertRealTopPage("]",               {"」", "』", "】", "〉", "》", "〕"});
+
+    // Issue #23: 実辞書環境でのギリシア文字全 24 文字（大文字・小文字・語末シグマ ς）および "ぎりしゃ" 全種展開
+    static constexpr struct {
+        const char* romaji;
+        const char* lower;
+        const char* upper;
+    } kRealGreekCases[] = {
+        {"arufa",      "α", "Α"},
+        {"be-ta",      "β", "Β"},
+        {"ganma",      "γ", "Γ"},
+        {"deruta",     "δ", "Δ"},
+        {"ipushironn", "ε", "Ε"},
+        {"ze-ta",      "ζ", "Ζ"},
+        {"i-ta",       "η", "Η"},
+        {"shi-ta",     "θ", "Θ"},
+        {"iota",       "ι", "Ι"},
+        {"kappa",      "κ", "Κ"},
+        {"ramuda",     "λ", "Λ"},
+        {"myu-",       "μ", "Μ"},
+        {"nyu-",       "ν", "Ν"},
+        {"kusai",      "ξ", "Ξ"},
+        {"omikuronn",  "ο", "Ο"},
+        {"pai",        "π", "Π"},
+        {"ro-",        "ρ", "Ρ"},
+        {"shiguma",    "σ", "Σ"},
+        {"tau",        "τ", "Τ"},
+        {"upushironn", "υ", "Υ"},
+        {"fai",        "φ", "Φ"},
+        {"kai",        "χ", "Χ"},
+        {"pusai",      "ψ", "Ψ"},
+        {"omega",      "ω", "Ω"},
+    };
+    for (const auto& tc : kRealGreekCases) {
+        assertRealTopPage(tc.romaji, {tc.lower, tc.upper});
+    }
+    assertRealTopPage("shiguma", {"σ", "Σ", "ς"});
+
+    // "ぎりしゃ" で全 49 文字（小文字 24 + 語末シグマ ς + 大文字 24）が重複なく展開されること
+    {
+        session.reset();
+        typeRomaji(session, "girisha");
+        auto out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_EQ(out.preeditSegments.size(), size_t(1));
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+        EXPECT_TRUE(out.candidates.visible);
+        EXPECT_TRUE(hasNoDuplicates(out.candidates.items));
+        EXPECT_TRUE(findIndex(out.candidates.items, "ギリシャ") >= 0);
+        for (const auto& tc : kRealGreekCases) {
+            EXPECT_TRUE(findIndex(out.candidates.items, tc.lower) >= 0);
+            EXPECT_TRUE(findIndex(out.candidates.items, tc.upper) >= 0);
+        }
+        EXPECT_TRUE(findIndex(out.candidates.items, "ς") >= 0);
+    }
+
+    // 競合する一般日本語読み（かい / くさい / かっぱ）で通常日本語が先頭を維持し、ギリシア文字が 1 ページ目に続くこと
+    {
+        session.reset();
+        typeRomaji(session, "kai");
+        auto out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+        EXPECT_TRUE(joinPreedit(out) != std::string("χ"));
+        EXPECT_TRUE(joinPreedit(out) != std::string("Χ"));
+    }
+}
+
+MOKZ_TEST(Issue23GreekAlphabetDictAndConversion) {
+    using mokz::SymbolDict;
+
+    struct GreekSpec {
+        const char* yomi;
+        const char* romaji;
+        const char* lower;
+        const char* upper;
+        bool        highPriority;
+    };
+
+    static constexpr GreekSpec kAll24[] = {
+        {"あるふぁ",   "arufa",      "α", "Α", true},
+        {"べーた",     "be-ta",      "β", "Β", true},
+        {"がんま",     "ganma",      "γ", "Γ", true},
+        {"でるた",     "deruta",     "δ", "Δ", true},
+        {"いぷしろん", "ipushironn", "ε", "Ε", true},
+        {"ぜーた",     "ze-ta",      "ζ", "Ζ", true},
+        {"いーた",     "i-ta",       "η", "Η", true},
+        {"しーた",     "shi-ta",     "θ", "Θ", true},
+        {"いおた",     "iota",       "ι", "Ι", true},
+        {"かっぱ",     "kappa",      "κ", "Κ", false},
+        {"らむだ",     "ramuda",     "λ", "Λ", true},
+        {"みゅー",     "myu-",       "μ", "Μ", true},
+        {"にゅー",     "nyu-",       "ν", "Ν", false},
+        {"くさい",     "kusai",      "ξ", "Ξ", false},
+        {"おみくろん", "omikuronn",  "ο", "Ο", true},
+        {"ぱい",       "pai",        "π", "Π", false},
+        {"ろー",       "ro-",        "ρ", "Ρ", false},
+        {"しぐま",     "shiguma",    "σ", "Σ", true},
+        {"たう",       "tau",        "τ", "Τ", true},
+        {"うぷしろん", "upushironn", "υ", "Υ", true},
+        {"ふぁい",     "fai",        "φ", "Φ", true},
+        {"かい",       "kai",        "χ", "Χ", false},
+        {"ぷさい",     "pusai",      "ψ", "Ψ", true},
+        {"おめが",     "omega",      "ω", "Ω", true},
+    };
+
+    // 1. SymbolDict 静的ルックアップ: 全 24 文字（大文字・小文字・語末シグマ ς）と異表記読み
+    for (const auto& g : kAll24) {
+        const auto view = SymbolDict::lookupView(g.yomi);
+        EXPECT_TRUE(view.count >= 2u);
+        EXPECT_EQ(view.highPriority, g.highPriority);
+        const auto items = SymbolDict::lookup(g.yomi);
+        EXPECT_TRUE(hasNoDuplicates(items));
+        EXPECT_TRUE(findIndex(items, g.lower) >= 0);
+        EXPECT_TRUE(findIndex(items, g.upper) >= 0);
+    }
+
+    // "でるた" -> Δ / δ, "しぐま" -> σ / Σ / ς
+    {
+        const auto deltaItems = SymbolDict::lookup("でるた");
+        EXPECT_EQ(deltaItems.size(), size_t(2));
+        EXPECT_EQ(deltaItems[0], std::string("Δ"));
+        EXPECT_EQ(deltaItems[1], std::string("δ"));
+
+        const auto sigmaItems = SymbolDict::lookup("しぐま");
+        EXPECT_EQ(sigmaItems.size(), size_t(3));
+        EXPECT_EQ(sigmaItems[0], std::string("σ"));
+        EXPECT_EQ(sigmaItems[1], std::string("Σ"));
+        EXPECT_EQ(sigmaItems[2], std::string("ς"));
+    }
+
+    // 異表記読みエイリアス
+    {
+        EXPECT_TRUE(findIndex(SymbolDict::lookup("えぷしろん"), "ε") >= 0);
+        EXPECT_TRUE(findIndex(SymbolDict::lookup("えーた"), "η") >= 0);
+        EXPECT_TRUE(findIndex(SymbolDict::lookup("ぐざい"), "ξ") >= 0);
+        EXPECT_TRUE(findIndex(SymbolDict::lookup("くしー"), "ξ") >= 0);
+        EXPECT_TRUE(findIndex(SymbolDict::lookup("ゆぷしろん"), "υ") >= 0);
+        EXPECT_TRUE(findIndex(SymbolDict::lookup("ふぃー"), "φ") >= 0);
+        EXPECT_TRUE(findIndex(SymbolDict::lookup("きー"), "χ") >= 0);
+        EXPECT_TRUE(findIndex(SymbolDict::lookup("ぷしー"), "ψ") >= 0);
+    }
+
+    // "ぎりしゃ" / "ぎりしゃもじ" / "ぎりしあ" で全 49 文字（24 小文字 + ς + 24 大文字）を一括展開
+    for (const char* bulkYomi : {"ぎりしゃ", "ぎりしゃもじ", "ぎりしあ", "ぎりしあもじ"}) {
+        const auto all = SymbolDict::lookup(bulkYomi);
+        EXPECT_EQ(all.size(), size_t(49));
+        EXPECT_TRUE(hasNoDuplicates(all));
+        for (const auto& g : kAll24) {
+            EXPECT_TRUE(findIndex(all, g.lower) >= 0);
+            EXPECT_TRUE(findIndex(all, g.upper) >= 0);
+        }
+        EXPECT_TRUE(findIndex(all, "ς") >= 0);
+    }
+
+    // 2. Session E2E: 合成辞書上で全 24 文字個別変換（1 ページ目以内）・"ぎりしゃ" 全 49 文字展開・
+    //    辞書未登録の長読み（"うぷしろん"）の非分断統合・競合日本語語（"かい" / "かっぱ" / "くさい"）の順位保持
+    const auto tmpDir = std::filesystem::temp_directory_path() / "mokz_test_issue23_greek";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    EXPECT_TRUE(buildNumeralSymbolSyntheticModels(tmpDir));
+
+    mokz::EngineRuntime runtime;
+    EXPECT_TRUE(runtime.initEnginesOnly(tmpDir));
+    mokz::MokzSession session(runtime);
+
+    for (const auto& g : kAll24) {
+        session.reset();
+        typeRomaji(session, g.romaji);
+        auto out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_EQ(out.preeditSegments.size(), size_t(1));
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+        EXPECT_TRUE(out.candidates.visible);
+        EXPECT_TRUE(hasNoDuplicates(out.candidates.items));
+        const int lowIdx = findIndex(out.candidates.items, g.lower);
+        const int upIdx  = findIndex(out.candidates.items, g.upper);
+        EXPECT_TRUE(lowIdx >= 0 && lowIdx < 9);
+        EXPECT_TRUE(upIdx >= 0 && upIdx < 9);
+    }
+
+    // "しぐま" は σ / Σ / ς すべて 1 ページ目以内
+    {
+        session.reset();
+        typeRomaji(session, "shiguma");
+        (void)session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+        auto out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+        EXPECT_TRUE(out.candidates.visible);
+        EXPECT_TRUE(findIndex(out.candidates.items, "σ") >= 0 && findIndex(out.candidates.items, "σ") < 9);
+        EXPECT_TRUE(findIndex(out.candidates.items, "Σ") >= 0 && findIndex(out.candidates.items, "Σ") < 9);
+        EXPECT_TRUE(findIndex(out.candidates.items, "ς") >= 0 && findIndex(out.candidates.items, "ς") < 9);
+    }
+
+    // "ぎりしゃ" E2E 変換で全 49 文字すべてが候補リストに展開される（32 件上限で途切れない）
+    {
+        session.reset();
+        typeRomaji(session, "girisha");
+        auto out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+        EXPECT_EQ(out.preeditSegments.size(), size_t(1));
+        EXPECT_EQ(joinPreedit(out), std::string("ギリシャ"));
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+        EXPECT_TRUE(out.candidates.visible);
+        EXPECT_TRUE(hasNoDuplicates(out.candidates.items));
+        EXPECT_EQ(out.candidates.items[0], std::string("ギリシャ"));
+        for (const auto& g : kAll24) {
+            EXPECT_TRUE(findIndex(out.candidates.items, g.lower) >= 0);
+            EXPECT_TRUE(findIndex(out.candidates.items, g.upper) >= 0);
+        }
+        EXPECT_TRUE(findIndex(out.candidates.items, "ς") >= 0);
+    }
+
+    // 競合する一般日本語読み（"かい"）: 1位は "会"（日本語優先）でありつつ χ / Χ が 1 ページ目に展開される
+    {
+        session.reset();
+        typeRomaji(session, "kai");
+        auto out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+        EXPECT_EQ(joinPreedit(out), std::string("会"));
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+        EXPECT_EQ(out.candidates.items[0], std::string("会"));
+        const int chiLow = findIndex(out.candidates.items, "χ");
+        const int chiUp  = findIndex(out.candidates.items, "Χ");
+        EXPECT_TRUE(chiLow > 0 && chiLow < 9);
+        EXPECT_TRUE(chiUp > 0 && chiUp < 9);
+    }
+
+    // 入力中サジェスト（INPUTTING）でも "あるふぁ" / "しぐま" / "ぎりしゃ" にギリシア文字が含まれる
+    {
+        session.reset();
+        typeRomaji(session, "arufa");
+        auto snap = session.snapshot();
+        EXPECT_TRUE(findIndex(snap.candidates.items, "α") >= 0);
+        EXPECT_TRUE(findIndex(snap.candidates.items, "Α") >= 0);
+
+        session.reset();
+        typeRomaji(session, "shiguma");
+        snap = session.snapshot();
+        EXPECT_TRUE(findIndex(snap.candidates.items, "σ") >= 0);
+        EXPECT_TRUE(findIndex(snap.candidates.items, "ς") >= 0);
+
+        session.reset();
+        typeRomaji(session, "girisha");
+        snap = session.snapshot();
+        EXPECT_TRUE(findIndex(snap.candidates.items, "α") >= 0);
+    }
+
+    std::filesystem::remove_all(tmpDir, ec);
 }
 
 int main() {

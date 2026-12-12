@@ -197,6 +197,40 @@ constexpr std::string_view kMaru8[] = {"⑧"};
 constexpr std::string_view kMaru9[] = {"⑨"};
 constexpr std::string_view kMaru10[] = {"⑩"};
 
+// Issue #23: ギリシア文字全 24 文字（大文字・小文字・語末シグマ ς）
+constexpr std::string_view kGreekAlpha[]   = {"α", "Α"};
+constexpr std::string_view kGreekBeta[]    = {"β", "Β"};
+constexpr std::string_view kGreekGamma[]   = {"γ", "Γ"};
+constexpr std::string_view kGreekDelta[]   = {"Δ", "δ"};
+constexpr std::string_view kGreekEpsilon[] = {"ε", "Ε"};
+constexpr std::string_view kGreekZeta[]    = {"ζ", "Ζ"};
+constexpr std::string_view kGreekEta[]     = {"η", "Η"};
+constexpr std::string_view kGreekTheta[]   = {"θ", "Θ"};
+constexpr std::string_view kGreekIota[]    = {"ι", "Ι"};
+constexpr std::string_view kGreekKappa[]   = {"κ", "Κ"};
+constexpr std::string_view kGreekLambda[]  = {"λ", "Λ"};
+constexpr std::string_view kGreekMu[]      = {"μ", "Μ"};
+constexpr std::string_view kGreekNu[]      = {"ν", "Ν"};
+constexpr std::string_view kGreekXi[]      = {"ξ", "Ξ"};
+constexpr std::string_view kGreekOmicron[] = {"ο", "Ο"};
+constexpr std::string_view kGreekPi[]      = {"π", "Π"};
+constexpr std::string_view kGreekRho[]     = {"ρ", "Ρ"};
+constexpr std::string_view kGreekSigma[]   = {"σ", "Σ", "ς"};
+constexpr std::string_view kGreekTau[]     = {"τ", "Τ"};
+constexpr std::string_view kGreekUpsilon[] = {"υ", "Υ"};
+constexpr std::string_view kGreekPhi[]     = {"φ", "Φ"};
+constexpr std::string_view kGreekChi[]     = {"χ", "Χ"};
+constexpr std::string_view kGreekPsi[]     = {"ψ", "Ψ"};
+constexpr std::string_view kGreekOmega[]   = {"ω", "Ω"};
+constexpr std::string_view kGreekAll[]     = {
+    "α", "β", "γ", "δ", "ε", "ζ", "η", "θ", "ι", "κ", "λ", "μ",
+    "ν", "ξ", "ο", "π", "ρ", "σ", "ς", "τ", "υ", "φ", "χ", "ψ", "ω",
+    "Α", "Β", "Γ", "Δ", "Ε", "Ζ", "Η", "Θ", "Ι", "Κ", "Λ", "Μ",
+    "Ν", "Ξ", "Ο", "Π", "Ρ", "Σ", "Τ", "Υ", "Φ", "Χ", "Ψ", "Ω"
+};
+static_assert(sizeof(kGreekAll) / sizeof(kGreekAll[0]) == 49u,
+              "kGreekAll must contain all 24 lowercase + final sigma + 24 uppercase Greek letters");
+
 template <size_t N>
 constexpr SymbolEntry makeEntry(std::string_view yomi, const std::string_view (&arr)[N], bool highPriority) {
     return SymbolEntry{yomi, arr, N, highPriority};
@@ -305,6 +339,45 @@ constexpr auto makeSortedEntries() {
         makeEntry("まるはち",   kMaru8,  true),
         makeEntry("まるきゅう", kMaru9,  true),
         makeEntry("まるじゅう", kMaru10, true),
+
+        // Issue #23: ギリシア文字（個別読み全 24 文字 + 異表記読み + 全種展開）
+        makeEntry("あるふぁ",     kGreekAlpha,   true),
+        makeEntry("べーた",       kGreekBeta,    true),
+        makeEntry("がんま",       kGreekGamma,   true),
+        makeEntry("でるた",       kGreekDelta,   true),
+        makeEntry("いぷしろん",   kGreekEpsilon, true),
+        makeEntry("えぷしろん",   kGreekEpsilon, true),
+        makeEntry("ぜーた",       kGreekZeta,    true),
+        makeEntry("いーた",       kGreekEta,     true),
+        makeEntry("えーた",       kGreekEta,     true),
+        makeEntry("しーた",       kGreekTheta,   true),
+        makeEntry("いおた",       kGreekIota,    true),
+        makeEntry("かっぱ",       kGreekKappa,   false),
+        makeEntry("らむだ",       kGreekLambda,  true),
+        makeEntry("らんだ",       kGreekLambda,  false),
+        makeEntry("みゅー",       kGreekMu,      true),
+        makeEntry("にゅー",       kGreekNu,      false),
+        makeEntry("くさい",       kGreekXi,      false),
+        makeEntry("ぐざい",       kGreekXi,      false),
+        makeEntry("くしー",       kGreekXi,      true),
+        makeEntry("おみくろん",   kGreekOmicron, true),
+        makeEntry("ぱい",         kGreekPi,      false),
+        makeEntry("ろー",         kGreekRho,     false),
+        makeEntry("しぐま",       kGreekSigma,   true),
+        makeEntry("たう",         kGreekTau,     true),
+        makeEntry("うぷしろん",   kGreekUpsilon, true),
+        makeEntry("ゆぷしろん",   kGreekUpsilon, true),
+        makeEntry("ふぁい",       kGreekPhi,     true),
+        makeEntry("ふぃー",       kGreekPhi,     false),
+        makeEntry("かい",         kGreekChi,     false),
+        makeEntry("きー",         kGreekChi,     false),
+        makeEntry("ぷさい",       kGreekPsi,     true),
+        makeEntry("ぷしー",       kGreekPsi,     true),
+        makeEntry("おめが",       kGreekOmega,   true),
+        makeEntry("ぎりしゃ",     kGreekAll,     true),
+        makeEntry("ぎりしゃもじ", kGreekAll,     true),
+        makeEntry("ぎりしあ",     kGreekAll,     true),
+        makeEntry("ぎりしあもじ", kGreekAll,     true),
     });
 
     for (size_t i = 1; i < arr.size(); ++i) {
@@ -319,7 +392,17 @@ constexpr auto makeSortedEntries() {
     return arr;
 }
 
+template <size_t N>
+constexpr bool hasStrictlyUniqueSortedKeys(const std::array<SymbolEntry, N>& arr) noexcept {
+    for (size_t i = 1; i < N; ++i) {
+        if (!(arr[i - 1].yomi < arr[i].yomi)) return false;
+    }
+    return true;
+}
+
 constexpr auto kSymbolEntries = makeSortedEntries();
+static_assert(hasStrictlyUniqueSortedKeys(kSymbolEntries),
+              "kSymbolEntries must be strictly sorted without duplicate yomi keys");
 
 } // namespace
 

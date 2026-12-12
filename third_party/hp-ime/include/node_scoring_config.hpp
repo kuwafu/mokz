@@ -170,6 +170,20 @@ inline constexpr bool isSingleCjkKanji(std::string_view s) noexcept {
     return pos == s.size() && isCjkUnifiedIdeograph(cp);
 }
 
+// Issue #23: ギリシア文字（大文字 U+0391..U+03A9 (U+03A2 除く) / 小文字 U+03B1..U+03C9 (語末シグマ ς U+03C2 含む)）
+inline constexpr bool isGreekLetterCodepoint(uint32_t cp) noexcept {
+    return (cp >= 0x0391u && cp <= 0x03A9u && cp != 0x03A2u) ||
+           (cp >= 0x03B1u && cp <= 0x03C9u);
+}
+
+// UTF-8 1コードポイントのギリシア文字か判定
+inline constexpr bool isSingleGreekLetter(std::string_view s) noexcept {
+    if (s.empty()) return false;
+    size_t pos = 0;
+    const uint32_t cp = decodeUtf8Codepoint(s, pos);
+    return pos == s.size() && isGreekLetterCodepoint(cp);
+}
+
 // 半角 '0'..'9' または全角 '０'..'９'
 inline constexpr bool isArabicDigitCodepoint(uint32_t cp) noexcept {
     return (cp >= '0' && cp <= '9') || (cp >= 0xFF10u && cp <= 0xFF19u);
@@ -262,7 +276,7 @@ inline constexpr int32_t computeJapaneseNodePenalty(
     const NodeScoringConfig& cfg = kDefaultNodeScoringConfig,
     NodePenaltyOptions opts = kNormalNodePenaltyOptions
 ) noexcept {
-    if (surface.empty() || isJapanesePunctuationPos(left_pos_id)) {
+    if (surface.empty() || isJapanesePunctuationPos(left_pos_id) || isSingleGreekLetter(surface)) {
         return 0;
     }
 

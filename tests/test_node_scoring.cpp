@@ -377,6 +377,25 @@ MOKZ_TEST(NodeScoringConfigConstantsAndZeroHeapHelpers) {
     static_assert(!hp_ime::isPureArabicDigits("に"));
     static_assert(!hp_ime::isPureArabicDigits(""));
 
+    // Issue #23: ギリシア文字単体判定（大文字・小文字・語末シグマ ς）およびスコアペナルティ免除
+    static_assert(hp_ime::isSingleGreekLetter("α"));
+    static_assert(hp_ime::isSingleGreekLetter("Α"));
+    static_assert(hp_ime::isSingleGreekLetter("Δ"));
+    static_assert(hp_ime::isSingleGreekLetter("δ"));
+    static_assert(hp_ime::isSingleGreekLetter("σ"));
+    static_assert(hp_ime::isSingleGreekLetter("Σ"));
+    static_assert(hp_ime::isSingleGreekLetter("ς"));
+    static_assert(hp_ime::isSingleGreekLetter("ω"));
+    static_assert(hp_ime::isSingleGreekLetter("Ω"));
+    static_assert(!hp_ime::isSingleGreekLetter("漢"));
+    static_assert(!hp_ime::isSingleGreekLetter("a"));
+    static_assert(!hp_ime::isSingleGreekLetter("αβ"));
+    static_assert(hp_ime::computeJapaneseNodePenalty("α", "あるふぁ", 4, 1851, 8000) == 0);
+    static_assert(hp_ime::computeJapaneseNodePenalty("π", "ぱい", 2, 1851, 8000) == 0);
+    static_assert(hp_ime::computeJapaneseNodePenalty("ς", "しぐま", 3, 1851, 8500) == 0);
+    static_assert(hp_ime::computeJapaneseNodePenalty("Δ", "でるた", 3, 1851, 8000) == 0);
+    static_assert(hp_ime::computeJapaneseNodePenalty("Ω", "おめが", 3, 1851, 8000) == 0);
+
     // コンパイル時 constexpr 評価による推論ペナルティ計算のゼロヒープ証明
     static_assert(hp_ime::computeJapaneseNodePenalty("似", "に", 1, 701, 4000) ==
                   cfg.single_kanji_base_penalty + cfg.single_kanji_one_char_yomi_extra);

@@ -411,8 +411,9 @@ public:
 
         auto pushSymbolView = [&]() {
             if (symView.count == 0) return;
-            const size_t limit = std::min<size_t>(symView.count, 32);
-            for (size_t i = 0; i < limit; ++i) {
+            // Issue #23: "ぎりしゃ" (49 件) など 32 件超の記号一括展開が途中欠落しないよう全件投入する
+            // （総件数上限は pushCandidate 内の kMaxConversionCandidates で保護される）
+            for (size_t i = 0; i < symView.count; ++i) {
                 if (symFromStem) {
                     pushCandidate(std::string(symView.items[i]) + suffixWord);
                 } else {

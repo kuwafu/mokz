@@ -3,6 +3,7 @@
 #include "mokz/engine_runtime.hpp"
 #include "mokz/input/dual_input_buffer.hpp"
 #include "mokz/input/romaji_converter.hpp"
+#include "mokz/nlp/symbol_dict.hpp"
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -186,6 +187,16 @@ public:
         if (hasEnDict) {
             const auto exact = runtime.stage1().lookupEnDictExact(fullRaw);
             if (exact.found) {
+                // Issue #23: ローマ字破綻なし・大文字なし・非連続英文で、変換後のかなが
+                // 高優先度記号／ギリシア文字読み（例: "arufa" -> "あるふぁ" -> α/Α）に一致する場合は
+                // 英語即確定にせず Ambiguous としてかな表示・日本語ラティス変換へ流す
+                if (!hasBroken && !hasUpper && !lastCommitWasAsciiSpace && pendingRaw.empty() &&
+                    SymbolDict::lookupView(defaultDisplayText).highPriority) {
+                    res.intent             = InputIntent::Ambiguous;
+                    res.displayText        = defaultDisplayText;
+                    res.canImmediateCommit = false;
+                    return res;
+                }
                 const std::string canon = exact.canonical.empty()
                                               ? fullRaw
                                               : std::string(exact.canonical);
