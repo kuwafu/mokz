@@ -309,39 +309,39 @@ MOKZ_TEST(Stage5UxPreeditSpaceCommitAndSymbolProtection) {
         EXPECT_EQ(session.currentInputIntent(), mokz::InputIntent::LikelyEnglish);
     }
 
-    // 1-b. Space 即コミット: github + Space -> 変換窓を出さず "GitHub " 即確定
+    // 1-b. Issue #24: 状態 α で英字のみ ("GitHub") に Space を押しても半角スペース即確定せず必ず α -> β へ遷移
     {
         auto out = sendChecked(session, specialKey(mokz::KeyCode::Space));
-        EXPECT_EQ(out.committedText, std::string("GitHub "));
-        EXPECT_FALSE(out.hasComposition);
+        EXPECT_TRUE(out.committedText.empty());
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_TRUE(out.hasComposition);
         EXPECT_FALSE(out.candidates.visible);
-        EXPECT_TRUE(session.lastCommitWasAsciiSpace());
+        EXPECT_EQ(joinPreedit(out), std::string("GitHub"));
+        EXPECT_FALSE(session.lastCommitWasAsciiSpace());
+
+        auto commitOut = sendChecked(session, specialKey(mokz::KeyCode::Enter));
+        EXPECT_EQ(commitOut.committedText, std::string("GitHub"));
+        EXPECT_FALSE(commitOut.hasComposition);
     }
 
-    // 1-c. 連続英文入力: I + Space + use + Space + mokz + Space
+    // 1-c. Issue #24: Shift+大文字の一時英数状態 α でも Space は半角スペース確定にせず α -> β 遷移する
     {
         session.reset();
         auto out = sendChecked(session, asciiKey('I', mokz::KeyMod_Shift));
         EXPECT_EQ(joinPreedit(out), std::string("I"));
+        EXPECT_TRUE(out.tempAsciiMode);
         out = sendChecked(session, specialKey(mokz::KeyCode::Space));
-        EXPECT_EQ(out.committedText, std::string("I "));
-        EXPECT_TRUE(session.lastCommitWasAsciiSpace());
-
-        out = typeString(session, "use");
-        EXPECT_EQ(joinPreedit(out), std::string("use"));
-        out = sendChecked(session, specialKey(mokz::KeyCode::Space));
-        EXPECT_EQ(out.committedText, std::string("use "));
+        EXPECT_TRUE(out.committedText.empty());
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_TRUE(out.hasComposition);
+        EXPECT_FALSE(out.tempAsciiMode);
         EXPECT_FALSE(out.candidates.visible);
-
-        out = typeString(session, "mokz");
-        EXPECT_EQ(joinPreedit(out), std::string("mokz"));
-        out = sendChecked(session, specialKey(mokz::KeyCode::Space));
-        EXPECT_EQ(out.committedText, std::string("mokz "));
-        EXPECT_FALSE(out.candidates.visible);
-
-        // Escape で連続英文モード解除
-        (void)sendChecked(session, specialKey(mokz::KeyCode::Escape));
+        EXPECT_EQ(joinPreedit(out), std::string("I"));
         EXPECT_FALSE(session.lastCommitWasAsciiSpace());
+
+        out = sendChecked(session, specialKey(mokz::KeyCode::Enter));
+        EXPECT_EQ(out.committedText, std::string("I"));
+        EXPECT_FALSE(out.hasComposition);
     }
 
     // 1-d. 曖昧語の隔離: node / sudo / make (名詞/CLI) + Space は即コミットされず CONVERT_STAGE2 へ遷移

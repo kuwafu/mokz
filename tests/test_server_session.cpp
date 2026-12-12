@@ -657,7 +657,8 @@ MOKZ_TEST(Issue8And9TsfTranslateToServerSessionUiWoFlow) {
         EXPECT_EQ(resp.snapshot.committedText, "UIをつくる");
         EXPECT_TRUE(resp.snapshot.imeOpen);
 
-        // 5. Space 押下で一時英数を確定＋日本語（「あ」）へ自動復帰し、次打鍵が日本語になること
+        // 5. Issue #24: 一時英数状態 α で Space を押しても半角スペース確定にせず α -> β (ConvertStage2) へ遷移し
+        //    tempAsciiMode 解除＋公開 imeOpen=true（「あ」）へ復帰、Enter で "UI" 確定すること
         sendTsfKey(mokz::tsf::RawKeyInput{'U', true, false, false, false, 'U', false, 0x16},
                    mokz::tsf::RawKeyInput{'U', true, false, false, false, 'U', false, 0x16},
                    mokz::tsf::KeyDecision::EatLocallyThenKey);
@@ -672,7 +673,18 @@ MOKZ_TEST(Issue8And9TsfTranslateToServerSessionUiWoFlow) {
         sendTsfKey(mokz::tsf::RawKeyInput{mokz::tsf::kVkSpace, false, false, false, false, ' ', false, 0},
                    mokz::tsf::RawKeyInput{mokz::tsf::kVkSpace, false, false, false, false, ' ', false, 0},
                    mokz::tsf::KeyDecision::QueryServerTestKey);
-        EXPECT_EQ(resp.snapshot.committedText, "UI ");
+        EXPECT_EQ(resp.snapshot.mode, ImeMode::ConvertStage2);
+        EXPECT_TRUE(resp.snapshot.committedText.empty());
+        EXPECT_TRUE(resp.snapshot.hasComposition);
+        EXPECT_FALSE(resp.snapshot.tempAsciiMode);
+        EXPECT_TRUE(resp.snapshot.imeOpen);
+        EXPECT_TRUE(mirror.effectiveImeOpen());
+        EXPECT_EQ(joinPreedit(resp.snapshot), "UI");
+
+        sendTsfKey(mokz::tsf::RawKeyInput{mokz::tsf::kVkReturn, false, false, false, false, 0, false, 0},
+                   mokz::tsf::RawKeyInput{mokz::tsf::kVkReturn, false, false, false, false, 0, false, 0},
+                   mokz::tsf::KeyDecision::QueryServerTestKey);
+        EXPECT_EQ(resp.snapshot.committedText, "UI");
         EXPECT_FALSE(resp.snapshot.hasComposition);
         EXPECT_FALSE(resp.snapshot.tempAsciiMode);
         EXPECT_TRUE(resp.snapshot.imeOpen);

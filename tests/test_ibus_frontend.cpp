@@ -592,15 +592,23 @@ MOKZ_TEST(IBusE2E_MixedEnglishAndUxLayer) {
         EXPECT_EQ(commit.output.committedText, std::string("GitHubに"));
     }
 
-    // 2. github + Space -> "GitHub " 即確定
+    // 2. Issue #24: github + Space -> 半角スペース即確定せず α -> β (CONVERT_STAGE2) へ遷移し Enter で "GitHub" 確定
     {
         mokz::MokzSession session(rt);
         const auto typed = typeIBusAscii(session, "github");
         EXPECT_EQ(joinPreedit(typed.output), std::string("GitHub"));
         const auto sp = sendIBusKey(session, kKeySpace);
         EXPECT_TRUE(sp.consumed);
-        EXPECT_EQ(sp.output.committedText, std::string("GitHub "));
-        EXPECT_FALSE(sp.output.hasComposition);
+        EXPECT_EQ(sp.output.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_TRUE(sp.output.committedText.empty());
+        EXPECT_TRUE(sp.output.hasComposition);
+        EXPECT_FALSE(sp.output.candidates.visible);
+        EXPECT_EQ(joinPreedit(sp.output), std::string("GitHub"));
+
+        const auto commit = sendIBusKey(session, kKeyReturn);
+        EXPECT_TRUE(commit.consumed);
+        EXPECT_EQ(commit.output.committedText, std::string("GitHub"));
+        EXPECT_FALSE(commit.output.hasComposition);
         EXPECT_FALSE(session.hasComposition());
     }
 

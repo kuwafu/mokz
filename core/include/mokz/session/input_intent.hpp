@@ -2,6 +2,7 @@
 
 #include "mokz/engine_runtime.hpp"
 #include "mokz/input/dual_input_buffer.hpp"
+#include "mokz/input/kana_utils.hpp"
 #include "mokz/input/romaji_converter.hpp"
 #include "mokz/nlp/symbol_dict.hpp"
 #include <cstdint>
@@ -10,19 +11,19 @@
 
 namespace mokz {
 
-// INPUTTING 状態における非破壊の入力意図分類（表示切替・Space 即確定・記号保護に使用）
+// INPUTTING（状態 α）における非破壊の入力意図分類（局所英語プレビュー・記号保護に使用）
 enum class InputIntent : uint8_t {
-    LikelyJapanese   = 0, // 通常ひらがな表示・通常変換
-    Ambiguous        = 1, // Tier 2 英語語彙一致・破綻なし (take/sudo/make/note): ひらがな維持・Space はラティス変換
-    MixedEnJaPreview = 2, // 先頭 [0, k) が en_dict Tier 1 一致 + 残り [k, N) が破綻なし助詞/かな: "GitHubに" プレビュー
-    LikelyEnglish    = 3, // ローマ字破綻 / 大文字 / Tier 1 完全一致 / 連続英文中 / 識別子記号: 英語プレビュー
+    LikelyJapanese   = 0, // 通常ひらがな表示・通常変換（途中子音残し・タイポも局所保持）
+    Ambiguous        = 1, // Tier 2 英語語彙一致・破綻なし (node/sudo/make) や高優先度記号読み (arufa): ひらがな維持
+    MixedEnJaPreview = 2, // 局所英語名詞（文頭・文中）＋前後日本語ひらがな混在プレビュー ("GitHubに" / "きょうLinux" 等)
+    LikelyEnglish    = 3, // 全スパン Tier 1 英語名詞一致 / 英語派生形 / 単独識別子: 英語プレビュー（Space は必ず α -> β）
 };
 
 struct IntentEvaluation {
     InputIntent intent             = InputIntent::LikelyJapanese;
-    bool        canImmediateCommit = false; // Space 押下時に変換窓を出さず commitSurface + " " で即確定できるか
-    std::string displayText;                // 非破壊プレエディット表示文字列
-    std::string commitSurface;              // Space 即確定時の英語表記
+    bool        canImmediateCommit = false; // Issue #24: 状態 α の Space 即確定は完全廃止（常に false）
+    std::string displayText;                // 非破壊プレエディット表示文字列（先行ひらがなを巻き戻さない）
+    std::string commitSurface;              // 英語表記（Enter 確定・補助用途）
 };
 
 class InputIntentEvaluator {
@@ -118,6 +119,79 @@ public:
         return false;
     }
 
+    static bool isPureAsciiAlpha(std::string_view s) noexcept {
+        if (s.empty()) return false;
+        for (char c : s) {
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) return false;
+        }
+        return true;
+    }
+
+    static bool hasAsciiUpper(std::string_view s) noexcept {
+        for (char c : s) {
+            if (c >= 'A' && c <= 'Z') return true;
+        }
+        return false;
+    }
+
+    static bool startsWithJapaneseReturnKana(
+        const EngineRuntime& runtime,
+        std::string_view kanaFromNext,
+        std::string_view tailRaw) noexcept
+    {
+        if (kanaFromNext.empty()) return false;
+        if (runtime.enginesReady() && runtime.stage1().hasEnDict() &&
+            !tailRaw.empty() && runtime.stage1().lookupEnDictExact(tailRaw).found) {
+            return false;
+        }
+        size_t pos = 0;
+        const uint32_t firstCp = KanaUtils::decodeUtf8(kanaFromNext, pos);
+        if (pos == 0) return false;
+        if (KanaUtils::isJapanesePunctuationOrSymbol(firstCp)) {
+            return true;
+        }
+        // ひらがな（ー 含む）で始まり、先頭文字が日本語辞書前方一致すれば有効な日本語戻り目
+        const bool isHira = (firstCp >= 0x3041u && firstCp <= 0x3096u) || firstCp == 0x30FCu;
+        if (!isHira) return false;
+        return !runtime.enginesReady() ||
+               runtime.stage1().hasJapaneseDictPrefix(kanaFromNext.substr(0, pos));
+    }
+
+    static bool convertTailToJapanesePreview(
+        const EngineRuntime& runtime,
+        std::string_view tailRaw,
+        std::string& outKana,
+        std::string& outPending)
+    {
+        outKana.clear();
+        outPending.clear();
+        if (tailRaw.empty()) return false;
+        if (runtime.enginesReady() && runtime.stage1().hasEnDict() &&
+            runtime.stage1().lookupEnDictExact(tailRaw).found) {
+            return false;
+        }
+        if (tailRaw == "n" || tailRaw == "w" || tailRaw == "sh") {
+            outPending.assign(tailRaw.data(), tailRaw.size());
+            return true;
+        }
+        char kanaBuf[128];
+        size_t kanaLen = 0;
+        if (!hp_ime::convertRomajiStrictToKanaFixed(tailRaw, kanaBuf, sizeof(kanaBuf), kanaLen, true) ||
+            kanaLen == 0) {
+            return false;
+        }
+        const std::string_view kanaView(kanaBuf, kanaLen);
+        size_t firstEnd = 0;
+        (void)KanaUtils::decodeUtf8(kanaView, firstEnd);
+        if (firstEnd == 0) return false;
+        if (runtime.enginesReady() &&
+            !runtime.stage1().hasJapaneseDictPrefix(kanaView.substr(0, firstEnd))) {
+            return false;
+        }
+        outKana.assign(kanaBuf, kanaLen);
+        return true;
+    }
+
     static IntentEvaluation evaluate(
         const EngineRuntime& runtime,
         const DualBufferView& dualView,
@@ -126,6 +200,8 @@ public:
         bool tempAsciiMode,
         bool lastCommitWasAsciiSpace)
     {
+        (void)lastCommitWasAsciiSpace;
+
         IntentEvaluation res{};
         res.intent             = InputIntent::LikelyJapanese;
         res.canImmediateCommit = false;
@@ -147,21 +223,10 @@ public:
             return res;
         }
 
-        // 先頭に日本語（raw_start == raw_end の非 ASCII 変換済み文字）が含まれる場合は通常日本語扱い
-        for (size_t i = 0; i < nChars; ++i) {
-            const auto& m = dualView.metaAt(i);
-            if (m.raw_start == m.raw_end) {
-                return res;
-            }
-        }
-
         std::string fullRaw;
         fullRaw.reserve(confirmedRaw.size() + pendingRaw.size());
         fullRaw.append(confirmedRaw);
         fullRaw.append(pendingRaw);
-        if (!isPureAsciiPrintable(fullRaw)) {
-            return res;
-        }
 
         const bool hasEnDict = runtime.enginesReady() && runtime.stage1().hasEnDict();
         const std::string_view pendingAsc = dualView.pendingAscii();
@@ -170,137 +235,190 @@ public:
             static const RomajiConverter kStaticRomajiCheck;
             pendingBroken = !kStaticRomajiCheck.isValidPendingPrefix(pendingAsc);
         }
-        const bool hasBroken = dualView.hasRomajiBrokenInRange(0, nChars) || pendingBroken;
-        bool hasUpper = false;
-        for (char c : fullRaw) {
-            if (c >= 'A' && c <= 'Z') { hasUpper = true; break; }
-        }
-        const bool unenclosedPunct = hasUnenclosedAsciiPunct(fullRaw);
-        const bool isIdent = !unenclosedPunct && isIdentifierLike(fullRaw);
 
-        // en_dict 未ロードかつ英文連続入力でも識別子でもない場合は v1 完全互換（LikelyJapanese）
-        if (!hasEnDict && !lastCommitWasAsciiSpace && !isIdent) {
-            return res;
-        }
-
-        // 1. en_dict 完全一致判定
-        if (hasEnDict) {
-            const auto exact = runtime.stage1().lookupEnDictExact(fullRaw);
-            if (exact.found) {
-                // Issue #23: ローマ字破綻なし・大文字なし・非連続英文で、変換後のかなが
-                // 高優先度記号／ギリシア文字読み（例: "arufa" -> "あるふぁ" -> α/Α）に一致する場合は
-                // 英語即確定にせず Ambiguous としてかな表示・日本語ラティス変換へ流す
-                if (!hasBroken && !hasUpper && !lastCommitWasAsciiSpace && pendingRaw.empty() &&
-                    SymbolDict::lookupView(defaultDisplayText).highPriority) {
-                    res.intent             = InputIntent::Ambiguous;
-                    res.displayText        = defaultDisplayText;
-                    res.canImmediateCommit = false;
-                    return res;
-                }
-                const std::string canon = exact.canonical.empty()
-                                              ? fullRaw
-                                              : std::string(exact.canonical);
-                if (exact.tier == hp_ime::kEnDictTier1Safe) {
-                    res.intent             = InputIntent::LikelyEnglish;
-                    res.displayText        = canon;
-                    res.commitSurface      = canon;
-                    res.canImmediateCommit = true;
-                    return res;
-                }
-                // Tier 2 語 (take, sudo, make, note, piano, potato, NAT 等)
-                if (hasUpper || lastCommitWasAsciiSpace) {
-                    res.intent             = InputIntent::LikelyEnglish;
-                    res.displayText        = canon;
-                    res.commitSurface      = canon;
-                    res.canImmediateCommit = true;
-                    return res;
-                }
-                // ローマ字破綻なし・大文字なしの Tier 2 -> Ambiguous（ひらがな維持・Space はラティス競合）
-                if (!hasBroken) {
-                    res.intent             = InputIntent::Ambiguous;
-                    res.displayText        = defaultDisplayText;
-                    res.canImmediateCommit = false;
-                    return res;
-                }
+        // 先頭から生 ASCII 由来文字のみで、単独識別子（main.cpp / mokz_core / foo.bar 等）の場合は
+        // 英語プレビューを表示する（先行に非 ASCII かなが既にある場合は巻き戻さない）。
+        bool allFromRaw = (nChars > 0 || !pendingRaw.empty());
+        for (size_t i = 0; i < nChars; ++i) {
+            const auto& m = dualView.metaAt(i);
+            if (m.raw_start == m.raw_end) {
+                allFromRaw = false;
+                break;
             }
         }
+        const bool pureAsciiRaw    = isPureAsciiPrintable(fullRaw);
+        const bool unenclosedPunct = pureAsciiRaw && hasUnenclosedAsciiPunct(fullRaw);
+        const bool isIdent         = allFromRaw && pureAsciiRaw && !unenclosedPunct && isIdentifierLike(fullRaw);
 
-        // 2. MixedEnJaPreview: 先頭 [0, k) が en_dict Tier 1 名詞一致（Trie 前方一致途切れ後）+
-        //    残余が英語名詞ではなく破綻ゼロの日本語辞書一致かな（ハードコード助詞不使用）
-        if (hasEnDict && !runtime.stage1().hasAllowedEnDictPrefix(fullRaw)) {
-            const auto pref = runtime.stage1().lookupEnDictLongestPrefix(fullRaw, /*tier1_only=*/true);
-            if (pref.found && pref.match_len >= 4 && pref.match_len < fullRaw.size()) {
-                const std::string_view tailRaw = std::string_view(fullRaw).substr(pref.match_len);
-                const bool tailIsEnNoun = runtime.stage1().lookupEnDictExact(tailRaw).found;
-                if (!tailIsEnNoun) {
-                    // tailRaw を単体 RomajiConverter で非破壊変換し、破綻ゼロかつ日本語辞書に成立するか判定
-                    RomajiConverter tailConv;
-                    std::string tailKana;
-                    bool tailBroken = false;
-                    for (char c : tailRaw) {
-                        auto r = tailConv.feedWithUnits(c);
-                        for (const auto& u : r.units) {
-                            if (u.romajiBroken) { tailBroken = true; break; }
-                            tailKana += u.kana;
-                        }
-                        if (tailBroken) break;
-                    }
-                    if (!tailBroken) {
-                        const std::string& tailPending = tailConv.pending();
-                        const bool validPendingOnly =
-                            tailKana.empty() && (tailPending == "n" || tailPending == "w" || tailPending == "sh");
-                        const bool validKanaPrefix =
-                            !tailKana.empty() && runtime.stage1().hasJapaneseDictPrefix(tailKana);
-                        if (validPendingOnly || validKanaPrefix) {
-                            std::string preview;
-                            if (!pref.canonical.empty()) {
-                                preview.assign(pref.canonical.data(), pref.canonical.size());
-                            } else {
-                                preview.assign(fullRaw.data(), pref.match_len);
-                            }
-                            preview += tailKana;
-                            preview += tailPending;
-
-                            res.intent             = InputIntent::MixedEnJaPreview;
-                            res.displayText        = std::move(preview);
-                            res.canImmediateCommit = false;
-                            return res;
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. 連続英文入力中（直前確定が半角英字＋スペース: "I use mokz " 等）
-        if (lastCommitWasAsciiSpace && !unenclosedPunct) {
-            res.intent             = InputIntent::LikelyEnglish;
-            res.displayText        = fullRaw;
-            res.commitSurface      = fullRaw;
-            res.canImmediateCommit = true;
-            return res;
-        }
-
-        // 4. 明示的識別子（_ や内部 . / : を含む: main.cpp, mokz_core, my_funcwo 等）
         if (isIdent) {
-            res.intent        = InputIntent::LikelyEnglish;
-            res.displayText   = fullRaw;
-            res.commitSurface = fullRaw;
-            // 末尾に日本語戻り目の分割余地（例: my_funcwo）がある場合は即コミットせず Stage1 + BIO Tagger へ流す
-            res.canImmediateCommit = !hasTrailingJapaneseRomajiRoom(runtime, fullRaw);
-            return res;
-        }
-
-        // 5. ローマ字破綻あり（en_dict ロード時のみ有効）または大文字混入
-        if (!unenclosedPunct && ((hasEnDict && hasBroken) || hasUpper)) {
             res.intent             = InputIntent::LikelyEnglish;
             res.displayText        = fullRaw;
             res.commitSurface      = fullRaw;
-            // en_dict 未一致の通常小文字破綻語（githubs / mokzni / arclightde / タイポ等）は
-            // Space でラティス競合・BIO Tagger 変換へ流す（即コミットしない）
             res.canImmediateCommit = false;
             return res;
         }
 
+        if (!hasEnDict) {
+            return res;
+        }
+
+        // Issue #24: 全文ローマ字巻き戻しを完全廃止し、左から右へ局所英語名詞のみを非破壊置換する。
+        // 途中の未確定子音やタイポ（例: きょうk / にっぽんx / てすとtr / きょうはgてすと）で
+        // 先行のひらがなをローマ字へ巻き戻さず、英語名詞＋日本語戻り目（例: きょうLinux / Linuxを）を局所保持する。
+        const std::string_view kanaText = dualView.kanaText();
+        std::string localDisplay;
+        localDisplay.reserve(defaultDisplayText.size() + 16);
+
+        bool matchedAnyEnglish = false;
+        bool wholeEnglish      = false;
+        bool consumedToEnd     = false;
+
+        size_t i           = 0;
+        size_t curKanaByte = 0;
+        while (i < nChars) {
+            const auto& m = dualView.metaAt(i);
+            const bool canStartEnglish =
+                dualView.isValidBoundary(i) &&
+                m.raw_end > m.raw_start &&
+                (m.flags & FLAG_EXPLICIT_ASCII) == 0u &&
+                m.raw_start < fullRaw.size();
+
+            if (canStartEnglish) {
+                const size_t rawStart = m.raw_start;
+                const std::string_view subRaw = std::string_view(fullRaw).substr(rawStart);
+                const char firstRaw = subRaw.empty() ? '\0' : subRaw[0];
+                const bool startsAsciiAlpha =
+                    (firstRaw >= 'a' && firstRaw <= 'z') || (firstRaw >= 'A' && firstRaw <= 'Z');
+
+                if (startsAsciiAlpha && (i == 0 || subRaw.size() >= 4u)) {
+                    const std::string_view kanaSub = kanaText.substr(curKanaByte);
+                    const bool subHasBroken =
+                        dualView.hasRomajiBrokenInRange(i, nChars) || pendingBroken;
+                    const bool subHasUpper = hasAsciiUpper(subRaw);
+
+                    // 1. 局所末尾までの en_dict 完全一致判定
+                    const auto exact = runtime.stage1().lookupEnDictExact(subRaw);
+                    if (exact.found) {
+                        // Issue #23: 破綻なし・大文字なしの高優先度記号／ギリシア文字読み (arufa -> あるふぁ) は保護
+                        const bool protectedSymbol =
+                            !subHasBroken && !subHasUpper && pendingRaw.empty() &&
+                            SymbolDict::lookupView(kanaSub).highPriority;
+                        if (protectedSymbol) {
+                            if (i == 0 && !matchedAnyEnglish) {
+                                res.intent             = InputIntent::Ambiguous;
+                                res.displayText        = defaultDisplayText;
+                                res.canImmediateCommit = false;
+                                return res;
+                            }
+                        } else if (exact.tier == hp_ime::kEnDictTier1Safe) {
+                            const std::string_view canon =
+                                exact.canonical.empty() ? subRaw : exact.canonical;
+                            localDisplay.append(canon.data(), canon.size());
+                            matchedAnyEnglish = true;
+                            if (i == 0) {
+                                wholeEnglish = true;
+                            }
+                            consumedToEnd = true;
+                            break;
+                        } else if (i == 0 && !matchedAnyEnglish && !subHasBroken && !subHasUpper) {
+                            // Tier 2 曖昧語 (node / sudo / make): ひらがな維持・Ambiguous
+                            res.intent             = InputIntent::Ambiguous;
+                            res.displayText        = defaultDisplayText;
+                            res.canImmediateCommit = false;
+                            return res;
+                        }
+                    }
+
+                    // 2. 最長 Tier 1 英語名詞＋日本語戻り目（または Trie 途切れ時の短い ASCII 語尾）
+                    if (subRaw.size() >= 4u) {
+                        const bool hasLongerEnPrefix = runtime.stage1().hasAllowedEnDictPrefix(subRaw);
+                        const auto pref = runtime.stage1().lookupEnDictLongestPrefix(subRaw, /*tier1_only=*/true);
+                        if (pref.found && pref.match_len >= 4u && pref.match_len < subRaw.size()) {
+                            const std::string_view canon =
+                                pref.canonical.empty() ? subRaw.substr(0, pref.match_len) : pref.canonical;
+                            const size_t enEndRaw = rawStart + pref.match_len;
+                            const std::string_view tailRaw = subRaw.substr(pref.match_len);
+
+                            // 2-a. enEndRaw が後続のかな文字境界と綺麗に一致する場合（例: linuxwo -> Linux + を）:
+                            //      複合語前方一致（linuxworld 等）の有無に関わらずモーラ途中分断が起きないため、
+                            //      英語名詞のみ局所置換し後続の日本語ひらがな（およびさらなる英語名詞）を維持する。
+                            size_t nextIdx  = nChars;
+                            size_t nextByte = curKanaByte;
+                            for (size_t k = i; k < nChars; ++k) {
+                                if (k > i && dualView.isValidBoundary(k) &&
+                                    dualView.metaAt(k).raw_start == enEndRaw) {
+                                    nextIdx = k;
+                                    break;
+                                }
+                                (void)KanaUtils::decodeUtf8(kanaText, nextByte);
+                            }
+
+                            if (nextIdx < nChars &&
+                                startsWithJapaneseReturnKana(runtime, kanaText.substr(nextByte), tailRaw)) {
+                                localDisplay.append(canon.data(), canon.size());
+                                matchedAnyEnglish = true;
+                                i                 = nextIdx;
+                                curKanaByte       = nextByte;
+                                continue;
+                            }
+
+                            // 2-b. enEndRaw が確定済み末尾（pendingRaw 境界: githubn / linuxw）に一致、
+                            //      または Trie 前方一致が途切れた後のモーラ途中にある場合
+                            const bool cleanPendingBoundary =
+                                (enEndRaw == confirmedRaw.size()) &&
+                                (tailRaw == "n" || tailRaw == "w" || tailRaw == "sh");
+                            if (cleanPendingBoundary || !hasLongerEnPrefix) {
+                                std::string tailKana;
+                                std::string tailPending;
+                                if (convertTailToJapanesePreview(runtime, tailRaw, tailKana, tailPending)) {
+                                    localDisplay.append(canon.data(), canon.size());
+                                    localDisplay += tailKana;
+                                    localDisplay += tailPending;
+                                    matchedAnyEnglish = true;
+                                    consumedToEnd     = true;
+                                    break;
+                                }
+                            }
+
+                            // 2-c. Trie 途切れ後の英語名詞直後の短い純 ASCII 語尾（例: githubs の複数形 's' 等）は
+                            //      当該英語トークン区間のみ生 ASCII 保持（先行ひらがなは巻き戻さない）
+                            if (!hasLongerEnPrefix && isPureAsciiAlpha(tailRaw) && tailRaw.size() <= 3u) {
+                                localDisplay.append(subRaw.data(), subRaw.size());
+                                matchedAnyEnglish = true;
+                                if (i == 0) {
+                                    wholeEnglish = true;
+                                }
+                                consumedToEnd = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 英語名詞に該当しないかな・未確定子音・記号はそのまま 1 文字ずつ保持
+            const size_t charStart = curKanaByte;
+            (void)KanaUtils::decodeUtf8(kanaText, curKanaByte);
+            localDisplay.append(kanaText.data() + charStart, curKanaByte - charStart);
+            ++i;
+        }
+
+        if (!consumedToEnd && !pendingAsc.empty()) {
+            localDisplay.append(pendingAsc.data(), pendingAsc.size());
+        }
+
+        if (!matchedAnyEnglish) {
+            return res;
+        }
+
+        res.displayText        = std::move(localDisplay);
+        res.canImmediateCommit = false;
+        if (wholeEnglish) {
+            res.intent        = InputIntent::LikelyEnglish;
+            res.commitSurface = res.displayText;
+        } else {
+            res.intent = InputIntent::MixedEnJaPreview;
+        }
         return res;
     }
 };

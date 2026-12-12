@@ -361,29 +361,45 @@ MOKZ_TEST(Stage5AndWindowsTsf_SpaceImmediateCommitNoFlickerAndCaretSync) {
     EXPECT_EQ(snapBeforeSpace.preedit[0].text, std::string("GitHub"));
     EXPECT_EQ(mokz::tsf::computePreeditCaretUtf16Offset(snapBeforeSpace), 6u);
 
-    // 2. 先行スナップショット（候補可視）が inFlight 待機中に Space 即確定 ("GitHub ") が到着したシナリオ
-    snapBeforeSpace.candidates.visible = true;
-    snapBeforeSpace.candidates.items   = {"GitHub"};
-    EXPECT_TRUE(queue.enqueueSnapshot(100, snapBeforeSpace));
-
+    // 2. Issue #24: github + Space は半角スペース即確定にせず α -> β (CONVERT_STAGE2・候補窓非表示) へ遷移
     mokz::SessionOutput spaceOut;
     EXPECT_EQ(sm.handleKeyEvent(1, sid, specialEv(mokz::KeyCode::Space), spaceOut, &imeOpen),
               mokz::ipc::Status::Ok);
     const mokz::ipc::SessionSnapshot snapSpace = mokz::server::toIpcSnapshot(spaceOut, imeOpen);
     EXPECT_TRUE(snapSpace.consumed);
-    EXPECT_EQ(snapSpace.committedText, std::string("GitHub "));
-    EXPECT_FALSE(snapSpace.hasComposition);
+    EXPECT_EQ(snapSpace.mode, mokz::ipc::ImeMode::ConvertStage2);
+    EXPECT_TRUE(snapSpace.committedText.empty());
+    EXPECT_TRUE(snapSpace.hasComposition);
     EXPECT_FALSE(snapSpace.candidates.visible);
+    EXPECT_EQ(snapSpace.preedit.size(), 1u);
+    EXPECT_EQ(snapSpace.preedit[0].text, std::string("GitHub"));
     mirror.updateFromSnapshot(snapSpace);
+    EXPECT_TRUE(mirror.hasComposition);
+    EXPECT_FALSE(mirror.candidateVisible);
+
+    // 3. 先行スナップショット（候補可視）が inFlight 待機中に Enter 確定 ("GitHub") が到着したシナリオ
+    snapBeforeSpace.candidates.visible = true;
+    snapBeforeSpace.candidates.items   = {"GitHub"};
+    EXPECT_TRUE(queue.enqueueSnapshot(100, snapBeforeSpace));
+
+    mokz::SessionOutput enterOut;
+    EXPECT_EQ(sm.handleKeyEvent(1, sid, specialEv(mokz::KeyCode::Enter), enterOut, &imeOpen),
+              mokz::ipc::Status::Ok);
+    const mokz::ipc::SessionSnapshot snapCommit = mokz::server::toIpcSnapshot(enterOut, imeOpen);
+    EXPECT_TRUE(snapCommit.consumed);
+    EXPECT_EQ(snapCommit.committedText, std::string("GitHub"));
+    EXPECT_FALSE(snapCommit.hasComposition);
+    EXPECT_FALSE(snapCommit.candidates.visible);
+    mirror.updateFromSnapshot(snapCommit);
     EXPECT_FALSE(mirror.hasComposition);
     EXPECT_FALSE(mirror.candidateVisible);
 
     // 確定境界はコアレスされず厳密 FIFO で保持され、バッチ最終要素のみが候補窓 UI を更新する
-    EXPECT_FALSE(queue.enqueueSnapshot(100, snapSpace));
+    EXPECT_FALSE(queue.enqueueSnapshot(100, snapCommit));
     const auto batch = queue.drainForContext(100);
     EXPECT_EQ(batch.size(), 2u);
     EXPECT_TRUE(batch[0].snapshot.candidates.visible);
-    EXPECT_EQ(batch[1].snapshot.committedText, std::string("GitHub "));
+    EXPECT_EQ(batch[1].snapshot.committedText, std::string("GitHub"));
     EXPECT_FALSE(batch[1].snapshot.candidates.visible);
 
     // drainEditSessionQueueInEditSession と同一のバッチ最終更新ルールを検証:

@@ -64,6 +64,10 @@ bool buildRichSyntheticModels(const std::filesystem::path& dir) {
         {"てんき", "天気", 1, 1, 110},
         {"です", "です", 4, 4, 60},
         {"の", "の", 2, 2, 50},
+        {"を", "を", 2, 2, 50},
+        {"と", "と", 2, 2, 50},
+        {"に", "に", 2, 2, 50},
+        {"つくる", "作る", 3, 3, 120},
         {"かんじ", "漢字", 1, 1, 100},
         {"かんじ", "感じ", 1, 1, 200},
         {"かんじ", "幹事", 1, 1, 300},
@@ -977,14 +981,21 @@ MOKZ_TEST(ShiftUppercaseTempAsciiAndMixedPreeditConversion) {
     EXPECT_FALSE(out.hasComposition);
     EXPECT_FALSE(out.tempAsciiMode);
 
-    // Space 押下時: 未確定の英字文字列＋スペースを確定し、即座に tempAsciiMode 解除して日本語へ復帰すること
+    // Issue #24: tempAsciiMode 中の Space 押下時も半角スペース確定にせず、必ず α -> β (CONVERT_STAGE2) へ遷移し tempAsciiMode を解除
     out = session.handleKeyEvent(asciiKey('U', mokz::KeyMod_Shift));
     EXPECT_TRUE(out.tempAsciiMode);
     out = session.handleKeyEvent(asciiKey('I', mokz::KeyMod_Shift));
     EXPECT_TRUE(out.tempAsciiMode);
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
     EXPECT_TRUE(out.consumed);
-    EXPECT_EQ(out.committedText, std::string("UI "));
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_TRUE(out.committedText.empty());
+    EXPECT_TRUE(out.hasComposition);
+    EXPECT_FALSE(out.tempAsciiMode);
+    EXPECT_EQ(joinPreedit(out), std::string("UI"));
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Enter));
+    EXPECT_TRUE(out.consumed);
+    EXPECT_EQ(out.committedText, std::string("UI"));
     EXPECT_FALSE(out.hasComposition);
     EXPECT_FALSE(out.tempAsciiMode);
 
@@ -3024,6 +3035,200 @@ MOKZ_TEST(Issue19Phase3PreservesFocusedSegmentWithEndCaret) {
         EXPECT_EQ(out.activeSegmentIndex, 2);
         EXPECT_EQ(out.preeditSegments[2].style, mokz::PreeditStyle::Highlight);
         EXPECT_EQ(out.candidates.items[0], std::string("難しい"));
+    }
+
+    std::filesystem::remove_all(synthDir, ec);
+}
+
+// Issue #24: 未変換状態 α の全文ローマ字巻き戻し完全廃止および Space での確実な β 遷移
+MOKZ_TEST(Issue24StateAlphaNoRollbackAndSpaceToBeta) {
+    const auto synthDir = std::filesystem::temp_directory_path() / "mokz_test_issue24_alpha";
+    std::error_code ec;
+    std::filesystem::remove_all(synthDir, ec);
+    EXPECT_TRUE(buildRichSyntheticModels(synthDir));
+
+    mokz::EngineRuntime runtime;
+    EXPECT_TRUE(runtime.init(synthDir, synthDir / "user"));
+    bool hasEnDict = false;
+    {
+        namespace fs = std::filesystem;
+        fs::path cur = fs::current_path(ec);
+        for (int depth = 0; depth < 6; ++depth) {
+            fs::path enDict = cur / "dict_tools" / "en_dict.bin";
+            if (fs::is_regular_file(enDict, ec)) {
+                hasEnDict = runtime.loadEnDict(enDict);
+                break;
+            }
+            if (!cur.has_parent_path() || cur == cur.parent_path()) break;
+            cur = cur.parent_path();
+        }
+    }
+    EXPECT_TRUE(hasEnDict);
+
+    mokz::MokzSession session(runtime);
+
+    auto sendChecked = [&](const mokz::KeyEvent& ev) {
+        const bool pred = session.wouldConsume(ev);
+        auto out        = session.handleKeyEvent(ev);
+        EXPECT_EQ(pred, out.consumed);
+        return out;
+    };
+
+    auto typeRaw = [&](std::string_view keys) {
+        mokz::SessionOutput last;
+        for (char c : keys) {
+            const uint8_t mod = (c >= 'A' && c <= 'Z') ? mokz::KeyMod_Shift : mokz::KeyMod_None;
+            last = sendChecked(asciiKey(c, mod));
+            EXPECT_TRUE(last.consumed);
+        }
+        return last;
+    };
+
+    // 1. 途中子音残し・タイポ混入時に先行ひらがながローマ字へ巻き戻らないこと
+    {
+        // (a) きょうk
+        session.reset();
+        auto out = typeRaw("kyouk");
+        EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+        EXPECT_EQ(joinPreedit(out), std::string("きょうk"));
+
+        // (b) にっぽんx
+        session.reset();
+        out = typeRaw("nipponnx");
+        EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+        EXPECT_EQ(joinPreedit(out), std::string("にっぽんx"));
+
+        // (c) てすとtr（2文字未確定破綻子音でも先行 "てすと" がローマ字へ戻らない）
+        session.reset();
+        out = typeRaw("tesutotr");
+        EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+        EXPECT_EQ(joinPreedit(out), std::string("てすとtr"));
+        // Enter で未変換文字列をそのまま確定 (α -> Δ)
+        auto commitOut = sendChecked(specialKey(mokz::KeyCode::Enter));
+        EXPECT_EQ(commitOut.committedText, std::string("てすとtr"));
+        EXPECT_FALSE(commitOut.hasComposition);
+
+        // (d) きょうはgてすと（途中破綻子音 'g' を挟んでも前後ひらがなを巻き戻さない）
+        session.reset();
+        out = typeRaw("kyouhagtesuto");
+        EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+        EXPECT_EQ(joinPreedit(out), std::string("きょうはgてすと"));
+        EXPECT_EQ(out.charPos, 8);
+        // Left / Right で 1 文字単位のキャレット移動 (α -> α)
+        out = sendChecked(specialKey(mokz::KeyCode::Left));
+        EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+        EXPECT_EQ(joinPreedit(out), std::string("きょうはgてすと"));
+        EXPECT_EQ(out.charPos, 7);
+        out = sendChecked(specialKey(mokz::KeyCode::Right));
+        EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+        EXPECT_EQ(out.charPos, 8);
+        // Esc で破棄 (α -> IDLE)
+        out = sendChecked(specialKey(mokz::KeyCode::Escape));
+        EXPECT_FALSE(out.hasComposition);
+        EXPECT_TRUE(out.committedText.empty());
+        EXPECT_TRUE(joinPreedit(out).empty());
+    }
+
+    // 2. 英語名詞＋日本語戻り目・先行ひらがな＋英語名詞の局所保持（巻き戻しなし）
+    {
+        // (a) linuxwo -> "Linuxを"（局所英語＋日本語戻り目ひらがな維持）
+        session.reset();
+        auto out = typeRaw("linuxwo");
+        EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+        EXPECT_EQ(joinPreedit(out), std::string("Linuxを"));
+        // Left / Right でも "ぃぬxを" へ崩れず 1 文字単位移動できること
+        out = sendChecked(specialKey(mokz::KeyCode::Left));
+        EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+        EXPECT_EQ(joinPreedit(out), std::string("Linuxを"));
+        EXPECT_EQ(out.charPos, 5);
+        out = sendChecked(specialKey(mokz::KeyCode::Right));
+        EXPECT_EQ(out.charPos, 6);
+        // Enter でそのまま確定
+        auto commitOut = sendChecked(specialKey(mokz::KeyCode::Enter));
+        EXPECT_EQ(commitOut.committedText, std::string("Linuxを"));
+        EXPECT_FALSE(commitOut.hasComposition);
+
+        // (b) windowswo -> "Windowsを"
+        session.reset();
+        out = typeRaw("windowswo");
+        EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+        EXPECT_EQ(joinPreedit(out), std::string("Windowsを"));
+
+        // (c) きょうlinux -> "きょうLinux"（先行 "きょう" を維持したまま局所英語保持）
+        session.reset();
+        out = typeRaw("kyoulinux");
+        EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+        EXPECT_EQ(joinPreedit(out), std::string("きょうLinux"));
+        commitOut = sendChecked(specialKey(mokz::KeyCode::Enter));
+        EXPECT_EQ(commitOut.committedText, std::string("きょうLinux"));
+
+        // (d) きょうlinuxwo -> "きょうLinuxを"
+        session.reset();
+        out = typeRaw("kyoulinuxwo");
+        EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+        EXPECT_EQ(joinPreedit(out), std::string("きょうLinuxを"));
+
+        // (e) linuxtowindows -> "LinuxとWindows"（複数英語名詞＋介在ひらがな）
+        session.reset();
+        out = typeRaw("linuxtowindows");
+        EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+        EXPECT_EQ(joinPreedit(out), std::string("LinuxとWindows"));
+
+        // (f) Shift+大文字起点 "UIwotsukuru" でも en_dict ロード下で "UIをつくる" がローマ字へ戻らない
+        session.reset();
+        out = typeRaw("UIwotsukuru");
+        EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+        EXPECT_FALSE(out.tempAsciiMode);
+        EXPECT_EQ(joinPreedit(out), std::string("UIをつくる"));
+
+        // (g) Issue #23 ギリシア文字読み "arufa" は引き続き "あるふぁ" を維持
+        session.reset();
+        out = typeRaw("arufa");
+        EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+        EXPECT_EQ(joinPreedit(out), std::string("あるふぁ"));
+    }
+
+    // 3. 状態 α の Space 押下時は英字のみ／英字混在であっても必ず α -> β (CONVERT_STAGE2) へ遷移
+    for (const char* rawSeq : {
+             "linux", "windows", "github", "arufa",
+             "linuxwo", "windowswo", "kyoulinux", "kyoulinuxwo",
+             "main.cpp", "mokz_core", "kyouhagtesuto", "tesutotr"}) {
+        session.reset();
+        (void)typeRaw(rawSeq);
+        auto conv = sendChecked(specialKey(mokz::KeyCode::Space));
+        EXPECT_TRUE(conv.consumed);
+        EXPECT_EQ(conv.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_TRUE(conv.hasComposition);
+        EXPECT_TRUE(conv.committedText.empty());
+        EXPECT_FALSE(conv.candidates.visible);
+        EXPECT_FALSE(joinPreedit(conv).empty());
+    }
+
+    // Shift+大文字混在（"きょうLinux" / "UI"）でも Space は半角スペース確定にせず α -> β 遷移
+    {
+        session.reset();
+        auto typed = typeRaw("kyouLinux");
+        EXPECT_EQ(typed.mode, mokz::ImeMode::INPUTTING);
+        EXPECT_EQ(joinPreedit(typed), std::string("きょうLinux"));
+        auto conv = sendChecked(specialKey(mokz::KeyCode::Space));
+        EXPECT_EQ(conv.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_TRUE(conv.hasComposition);
+        EXPECT_TRUE(conv.committedText.empty());
+        EXPECT_FALSE(conv.tempAsciiMode);
+        EXPECT_FALSE(conv.candidates.visible);
+        EXPECT_EQ(joinPreedit(conv), std::string("今日Linux"));
+    }
+
+    // 4. Issue #23 IDLE 時の全角 Space / 半角 Shift+Space が壊れていないこと
+    {
+        session.reset();
+        auto fullSp = sendChecked(specialKey(mokz::KeyCode::Space));
+        EXPECT_FALSE(fullSp.hasComposition);
+        EXPECT_EQ(fullSp.committedText, std::string("\xE3\x80\x80"));
+
+        auto halfSp = sendChecked(specialKey(mokz::KeyCode::Space, mokz::KeyMod_Shift));
+        EXPECT_FALSE(halfSp.hasComposition);
+        EXPECT_EQ(halfSp.committedText, std::string(" "));
     }
 
     std::filesystem::remove_all(synthDir, ec);
