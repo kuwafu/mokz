@@ -322,17 +322,22 @@ std::uint32_t computePreeditCaretUtf16Offset(const ipc::SessionSnapshot& snap) n
         return 0u;
     }
 
-    // Issue #25 (全フロントエンド統一):
-    // 状態 α (INPUTTING)・β (CONVERT_STAGE2・候補窓非表示)・γ (CONVERT_STAGE2・候補窓表示) のすべてで、
-    // サーバーが返す preeditCursorByte（α は文字編集位置、β/γ は現在選択文節の直後 seg.end_char）を
-    // 長さ 0 の縦棒キャレット位置として UTF-16 コードユニット単位へ変換する。
-    std::size_t targetByte = snap.preeditCursorByte;
-    if (targetByte > fullPreedit.size()) {
+    // 全フロントエンド統一:
+    // - 状態 β・γ (CONVERT_STAGE2: 候補窓非表示・表示とも):
+    //   縦棒キャレットは常にコンポジション全体の末尾（一番右端）へ配置し、選択文節は Display Attribute で強調する。
+    // - 状態 α (INPUTTING) 等: サーバーが返す preeditCursorByte（文字編集位置）を UTF-16 コードユニット単位へ変換する。
+    std::size_t targetByte = 0;
+    if (snap.mode == ipc::ImeMode::ConvertStage2) {
         targetByte = fullPreedit.size();
-    }
-    // UTF-8 継続バイトの途中で切らないよう先頭バイトまで戻す
-    while (targetByte > 0 && (static_cast<unsigned char>(fullPreedit[targetByte]) & 0xC0u) == 0x80u) {
-        --targetByte;
+    } else {
+        targetByte = snap.preeditCursorByte;
+        if (targetByte > fullPreedit.size()) {
+            targetByte = fullPreedit.size();
+        }
+        // UTF-8 継続バイトの途中で切らないよう先頭バイトまで戻す
+        while (targetByte > 0 && (static_cast<unsigned char>(fullPreedit[targetByte]) & 0xC0u) == 0x80u) {
+            --targetByte;
+        }
     }
 
     std::uint32_t utf16Units = 0;

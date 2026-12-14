@@ -282,8 +282,8 @@ MOKZ_TEST(Issue3And4_ForcedCommitIndexResetAndConvertedBackSpace) {
     EXPECT_EQ(nextChar.mode, mokz::ImeMode::INPUTTING);
     EXPECT_EQ(joinPreedit(nextChar), std::string("あ"));
 
-    // Issue #25: リセット後、「日本語」変換状態 (β) で BackSpace ->
-    // 全体を α へ戻して選択文節末尾 1 文字を削除（「にほん」、charPos=3）し未確定継続すること
+    // リセット後、「日本語」変換状態 (β) で BackSpace ->
+    // 全体を α へ戻してコンポジション全体末尾 1 文字を削除（「にほん」、charPos=3）し未確定継続すること
     (void)s.reset();
     for (char c : std::string_view("nihongo")) {
         (void)sendVerified(s, asciiEv(c));

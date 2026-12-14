@@ -130,6 +130,10 @@ void mergePausedPartsIntoOutput(const std::string& left,
         if (!right.empty()) {
             out.preeditSegments.push_back(
                 mokz::PreeditSegment{right, mokz::PreeditStyle::Underline});
+            if (out.mode == mokz::ImeMode::CONVERT_STAGE2) {
+                out.charPos           += static_cast<int>(mokz::KanaUtils::countUtf8Chars(right));
+                out.preeditCursorByte += static_cast<int>(right.size());
+            }
         }
         return;
     }

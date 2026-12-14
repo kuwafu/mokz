@@ -226,10 +226,15 @@ PreeditLayout buildPreeditLayout(const mokz::SessionOutput& out) {
         return layout;
     }
 
-    // Issue #25 (全フロントエンド統一):
-    // 状態 α・β・γ のすべてで MokzSession が返す preeditCursorByte
-    // （α は文字編集位置、β/γ は選択文節直後 seg.end_char）を縦棒キャレット文字位置として渡す。
+    // 全フロントエンド統一:
+    // - 状態 β・γ (CONVERT_STAGE2: 候補窓非表示・表示とも):
+    //   縦棒キャレットは常にコンポジション全体の末尾 (layout.totalChars) へ配置し、選択文節は強調属性で表現する。
+    // - 状態 α (INPUTTING) 等: MokzSession が返す preeditCursorByte に同期した縦棒キャレット文字位置を渡す。
     layout.showCaret = true;
+    if (out.mode == mokz::ImeMode::CONVERT_STAGE2) {
+        layout.cursorChar = layout.totalChars;
+        return layout;
+    }
     std::size_t targetByte = static_cast<std::size_t>(
         std::clamp(out.preeditCursorByte, 0, static_cast<int>(layout.text.size())));
     while (targetByte > 0 &&

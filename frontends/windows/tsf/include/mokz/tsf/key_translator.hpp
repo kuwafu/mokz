@@ -217,13 +217,12 @@ struct CompartmentSyncValues {
 
 CompartmentSyncValues computeCompartmentSyncValues(bool imeOpen, bool hasComposition) noexcept;
 
-// Issue #19: TSF SetSelection の長さ 0 (startUtf16 == endUtf16) 位置。
+// TSF SetSelection の長さ 0 (startUtf16 == endUtf16) 位置。
 // Windows の入力欄および Chromium 系ブラウザは非空選択範囲の終端に縦棒キャレットを強制描画するため、
 // 文節の強調（太下線など）は Display Attribute (GUID_PROP_ATTRIBUTE) のみで表現し、
-// SetSelection には全フェーズ（フェーズ 1〜3）で長さ 0 の位置のみを設定する。
-// - フェーズ 1 (INPUTTING): preeditCursorByte に対応する UTF-16 オフセット
-// - フェーズ 2 (CONVERT_STAGE2・候補窓非表示): コンポジション文字列全体の末尾（最後の文節の最後）の UTF-16 オフセット
-// - フェーズ 3 (CONVERT_STAGE2・候補窓表示): preeditCursorByte (cursor_char_pos_ 同期) に対応する UTF-16 オフセット
+// SetSelection には全状態（α・β・γ）で長さ 0 の位置のみを設定する。
+// - 状態 α (INPUTTING): preeditCursorByte に対応する UTF-16 オフセット
+// - 状態 β・γ (CONVERT_STAGE2・候補窓非表示/表示とも): コンポジション文字列全体の末尾（一番右端）の UTF-16 オフセット
 struct PreeditSelectionRange {
     std::uint32_t startUtf16 = 0;
     std::uint32_t endUtf16   = 0;

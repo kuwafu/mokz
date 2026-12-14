@@ -98,8 +98,7 @@ private:
     void updateInputtingSuggestions();
     void syncForcedBoundaries();
     int totalConvertedChars() const noexcept;
-    int focusedSegmentEndChar() const noexcept;
-    void syncCaretToFocusedSegmentEnd() noexcept;
+    void syncCaretToCompositionEnd() noexcept;
     void saveGammaBackup();
     void clearGammaBackup();
     bool restoreGammaBackup();
