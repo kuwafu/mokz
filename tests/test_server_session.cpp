@@ -480,6 +480,30 @@ MOKZ_TEST(CompositionPreservingImeModeToggleInServer) {
         EXPECT_EQ(resp.snapshot.mode, ImeMode::ConvertStage2);
         EXPECT_EQ(joinPreedit(resp.snapshot), "アッシリア");
         EXPECT_EQ(resp.snapshot.preeditCursorByte, static_cast<std::uint32_t>(joinPreedit(resp.snapshot).size()));
+
+        // 状態 γ で Right / Left を押してもポップアップを閉じず γ -> γ を維持（縦棒は全体末尾）
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid, KeyEvent{KeyCode::Space, kModNone, 0}}, resp));
+        EXPECT_TRUE(resp.snapshot.candidates.visible);
+        EXPECT_EQ(resp.snapshot.activeSegmentIndex, 0u);
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid, KeyEvent{KeyCode::Right, kModNone, 0}}, resp));
+        EXPECT_TRUE(resp.snapshot.consumed);
+        EXPECT_TRUE(resp.snapshot.candidates.visible);
+        EXPECT_EQ(resp.snapshot.activeSegmentIndex, 0u);
+        EXPECT_EQ(resp.snapshot.preeditCursorByte, static_cast<std::uint32_t>(joinPreedit(resp.snapshot).size()));
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid, KeyEvent{KeyCode::Left, kModNone, 0}}, resp));
+        EXPECT_TRUE(resp.snapshot.consumed);
+        EXPECT_TRUE(resp.snapshot.candidates.visible);
+        EXPECT_EQ(resp.snapshot.candidates.selectedIndex, 0u);
+        EXPECT_EQ(resp.snapshot.activeSegmentIndex, 0u);
+        EXPECT_EQ(resp.snapshot.preeditCursorByte, static_cast<std::uint32_t>(joinPreedit(resp.snapshot).size()));
+        // Enter で γ -> β 復帰後に BackSpace で α 全体末尾 1 文字削除
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid, KeyEvent{KeyCode::Enter, kModNone, 0}}, resp));
+        EXPECT_FALSE(resp.snapshot.candidates.visible);
+        EXPECT_TRUE(resp.snapshot.committedText.empty());
         EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
                                   KeyEventRequest{sid, KeyEvent{KeyCode::BackSpace, kModNone, 0}}, resp));
         EXPECT_TRUE(resp.snapshot.consumed);

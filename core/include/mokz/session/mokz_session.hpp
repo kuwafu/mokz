@@ -104,6 +104,7 @@ private:
     bool restoreGammaBackup();
     void applySelectedCandidateToFocused();
     void enterGammaPopup();
+    void moveGammaCandidateByColumnOrPage(bool moveRight);
     void closeGammaPopupToBeta(int segmentDelta);
     int segmentIndexForCursorPos(int cursorPos) const noexcept;
     void syncCursorAfterCandidateChange(int prevTotalConv) noexcept;

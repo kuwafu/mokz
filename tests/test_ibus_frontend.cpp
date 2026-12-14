@@ -873,8 +873,32 @@ MOKZ_TEST(IBusE2E_CandidateNavigationAndDataDirResolution) {
     EXPECT_TRUE(l1.showCaret);
     EXPECT_EQ(l1.cursorChar, l1.totalChars);
 
-    // γ で Right -> 選択候補を反映してポップを閉じ隣文節へフォーカスを移した β へ戻る（γ -> β）
-    if (conv3.output.preeditSegments.size() > 1u) {
+    // γ で Right / Left -> 窓を閉じず・文節移動もせず純粋な候補ページ送り (γ -> γ、縦棒は全体末尾を維持)
+    {
+        const auto mvRightGamma = sendIBusKey(session, kKeyRight);
+        EXPECT_TRUE(mvRightGamma.consumed);
+        EXPECT_TRUE(mvRightGamma.output.candidates.visible);
+        EXPECT_EQ(mvRightGamma.output.activeSegmentIndex, 0);
+        const PreeditLayout lGammaR = buildPreeditLayout(mvRightGamma.output);
+        EXPECT_TRUE(lGammaR.showCaret);
+        EXPECT_EQ(lGammaR.cursorChar, lGammaR.totalChars);
+
+        const auto mvLeftGamma = sendIBusKey(session, kKeyLeft);
+        EXPECT_TRUE(mvLeftGamma.consumed);
+        EXPECT_TRUE(mvLeftGamma.output.candidates.visible);
+        EXPECT_EQ(mvLeftGamma.output.activeSegmentIndex, 0);
+        const PreeditLayout lGammaL = buildPreeditLayout(mvLeftGamma.output);
+        EXPECT_TRUE(lGammaL.showCaret);
+        EXPECT_EQ(lGammaL.cursorChar, lGammaL.totalChars);
+    }
+
+    // Enter で γ -> β 復帰してから Right で文節移動（単一文節時は再度 Enter で確定）
+    const auto toBeta = sendIBusKey(session, kKeyReturn);
+    EXPECT_TRUE(toBeta.consumed);
+    EXPECT_FALSE(toBeta.output.candidates.visible);
+    EXPECT_TRUE(toBeta.output.hasComposition);
+    EXPECT_TRUE(toBeta.output.committedText.empty());
+    if (toBeta.output.preeditSegments.size() > 1u) {
         const auto mvRight = sendIBusKey(session, kKeyRight);
         EXPECT_TRUE(mvRight.consumed);
         EXPECT_FALSE(mvRight.output.candidates.visible);
@@ -882,13 +906,6 @@ MOKZ_TEST(IBusE2E_CandidateNavigationAndDataDirResolution) {
         const PreeditLayout lRight = buildPreeditLayout(mvRight.output);
         EXPECT_TRUE(lRight.showCaret);
         EXPECT_EQ(lRight.cursorChar, lRight.totalChars);
-    } else {
-        // 単一文節時は Enter で γ -> β、再度 Enter で β -> Δ
-        const auto toBeta = sendIBusKey(session, kKeyReturn);
-        EXPECT_TRUE(toBeta.consumed);
-        EXPECT_FALSE(toBeta.output.candidates.visible);
-        EXPECT_TRUE(toBeta.output.hasComposition);
-        EXPECT_TRUE(toBeta.output.committedText.empty());
     }
 
     // Issue #20: IBus 経路での英語文節フォールバック候補注入＆F6..F8 貫通

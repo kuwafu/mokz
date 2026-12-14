@@ -847,6 +847,21 @@ void MokzSession::enterGammaPopup() {
     syncCaretToCompositionEnd();
 }
 
+void MokzSession::moveGammaCandidateByColumnOrPage(bool moveRight) {
+    if (!currentSegmentCandidates_.empty()) {
+        const int count = static_cast<int>(currentSegmentCandidates_.size());
+        const int cur   = std::clamp(selectedIndex_, 0, count - 1);
+        const int delta = moveRight ? CANDIDATE_PAGE_SIZE : -CANDIDATE_PAGE_SIZE;
+        selectedIndex_  = std::clamp(cur + delta, 0, count - 1);
+        if (!isActionTriggerIndex(selectedIndex_)) {
+            applySelectedCandidateToFocused();
+        }
+    }
+    showCandidatePopup_ = !currentSegmentCandidates_.empty();
+    charCaretMode_      = showCandidatePopup_;
+    syncCaretToCompositionEnd();
+}
+
 void MokzSession::closeGammaPopupToBeta(int segmentDelta) {
     if (currentSegments_.empty()) {
         showCandidatePopup_  = false;
@@ -1995,17 +2010,7 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
             if (!showCandidatePopup_) {
                 enterGammaPopup();
             }
-            if (!currentSegmentCandidates_.empty()) {
-                const int delta = isPageDown ? CANDIDATE_PAGE_SIZE : -CANDIDATE_PAGE_SIZE;
-                selectedIndex_  = std::clamp(
-                    selectedIndex_ + delta, 0, static_cast<int>(currentSegmentCandidates_.size()) - 1);
-                if (!isActionTriggerIndex(selectedIndex_)) {
-                    applySelectedCandidateToFocused();
-                }
-            }
-            showCandidatePopup_ = !currentSegmentCandidates_.empty();
-            charCaretMode_      = showCandidatePopup_;
-            syncCaretToCompositionEnd();
+            moveGammaCandidateByColumnOrPage(isPageDown);
             return snapshot(true);
         }
 
@@ -2121,15 +2126,19 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
         }
 
         // 左右:
+        // - 状態 γ (showCandidatePopup_): 候補ポップアップを閉じず・文節移動もせず、
+        //   純粋な候補ナビゲーション（複数列グリッド時は列移動＋端ページ送り、1列リスト時はページ送り、γ -> γ）を行う。
         // - 状態 β (!showCandidatePopup_): 選択文節を前後へ移動（β -> β、縦棒はコンポジション全体末尾を維持）。
-        // - 状態 γ (showCandidatePopup_): 現在選択中の候補を文節へ反映したうえで、
-        //   ポップアップを閉じて隣（前・次）の文節にフォーカスを移した状態の β へ戻る（γ -> β）。
         if ((isLeft || isRight) && !hasShift && !hasCtrl && !hasAlt && !currentSegments_.empty()) {
             tempAsciiMode_ = false;
             if (!romajiConverter_.pending().empty()) {
                 charPos_ = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
                 flushPendingAtCursor();
                 reconvertInStage2();
+                return snapshot(true);
+            }
+            if (showCandidatePopup_) {
+                moveGammaCandidateByColumnOrPage(isRight);
                 return snapshot(true);
             }
             closeGammaPopupToBeta(isRight ? 1 : -1);

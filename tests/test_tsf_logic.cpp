@@ -654,11 +654,38 @@ MOKZ_TEST(Issue15CandidateGridLayoutCompactWidthAndSingleKanjiMirror) {
         EXPECT_EQ(dLong.popupWidth, 720);
     }
 
-    // 3. 左右列移動計算 (+9 / -9 と末尾・先頭クランプ)
+    // 3. 左右列移動計算 (+9 / -9 とページ跨ぎ・末尾・先頭クランプ)
     EXPECT_EQ(computeCandidateGridColumnMove(25, 0, true, 9), 9u);
     EXPECT_EQ(computeCandidateGridColumnMove(25, 19, true, 9), 24u);
     EXPECT_EQ(computeCandidateGridColumnMove(25, 10, false, 9), 1u);
     EXPECT_EQ(computeCandidateGridColumnMove(25, 3, false, 9), 0u);
+    // 4列×9行グリッド（1ページ=36件、計50件）での端ページ跨ぎ:
+    // Page 0 右端列 (col 3, row 2 -> idx 29) + Right -> Page 1 左端列 (col 0, row 2 -> idx 38)
+    // Page 1 左端列 (col 0, row 2 -> idx 38) + Left  -> Page 0 右端列 (col 3, row 2 -> idx 29)
+    {
+        const std::uint32_t nextIdx = computeCandidateGridColumnMove(50, 29, true, 9);
+        EXPECT_EQ(nextIdx, 38u);
+        const auto gNext = computeCandidateGridLayout(50, nextIdx, 9, 4, /*forceExpanded=*/true);
+        EXPECT_TRUE(gNext.expanded);
+        EXPECT_EQ(gNext.gridStart, 36u);
+        EXPECT_EQ(gNext.activeCol, 0u);
+        EXPECT_EQ(gNext.activeRow, 2u);
+
+        const std::uint32_t prevIdx = computeCandidateGridColumnMove(50, nextIdx, false, 9);
+        EXPECT_EQ(prevIdx, 29u);
+        const auto gPrev = computeCandidateGridLayout(50, prevIdx, 9, 4, /*forceExpanded=*/true);
+        EXPECT_TRUE(gPrev.expanded);
+        EXPECT_EQ(gPrev.gridStart, 0u);
+        EXPECT_EQ(gPrev.activeCol, 3u);
+        EXPECT_EQ(gPrev.activeRow, 2u);
+
+        // 最終ページ途中列の欠け行 (col 0, row 7 -> idx 43) + Right -> 末尾クランプ (49: col 1, row 4)
+        const std::uint32_t clampedEnd = computeCandidateGridColumnMove(50, 43, true, 9);
+        EXPECT_EQ(clampedEnd, 49u);
+        const auto gEnd = computeCandidateGridLayout(50, clampedEnd, 9, 4, /*forceExpanded=*/true);
+        EXPECT_EQ(gEnd.activeCol, 1u);
+        EXPECT_EQ(gEnd.activeRow, 4u);
+    }
 
     // 4. LocalMirrorState が IPC v1 ワイヤー互換のまま「単漢字...」展開を検知・解除できること
     {
