@@ -396,6 +396,35 @@ MOKZ_TEST(NodeScoringConfigConstantsAndZeroHeapHelpers) {
     static_assert(hp_ime::computeJapaneseNodePenalty("Δ", "でるた", 3, 1851, 8000) == 0);
     static_assert(hp_ime::computeJapaneseNodePenalty("Ω", "おめが", 3, 1851, 8000) == 0);
 
+    // Issue #26: 未入力中黒「・」・語中装飾記号のゼロヒープ判定（記号単体・句読点 POS・入力含有は許可）
+    static_assert(hp_ime::hasUnrequestedEmbeddedSymbol("なん・なんだ", "なんなんだ", 1920));
+    static_assert(hp_ime::hasUnrequestedEmbeddedSymbol("愛・魔性", "あいましょう", 1920));
+    static_assert(hp_ime::hasUnrequestedEmbeddedSymbol("【推しの子】", "おしのこ", 1920));
+    static_assert(!hp_ime::hasUnrequestedEmbeddedSymbol("・", "なかぐろ", 1851));
+    static_assert(!hp_ime::hasUnrequestedEmbeddedSymbol("・・・", "さんてん", 1851));
+    static_assert(!hp_ime::hasUnrequestedEmbeddedSymbol("・", "・", 2644));
+    static_assert(!hp_ime::hasUnrequestedEmbeddedSymbol("なん・なんだ", "なん・なんだ", 1920));
+    static_assert(!hp_ime::hasUnrequestedEmbeddedSymbol("コンピューター", "こんぴゅーたー", 1851));
+    static_assert(!hp_ime::hasUnrequestedEmbeddedSymbol("人々", "ひとびと", 1851));
+    static_assert(!hp_ime::hasUnrequestedEmbeddedSymbol("α", "あるふぁ", 1851));
+
+    // Issue #27: 名字（POS 1923）スコア調整定数・人名後続文脈判定のゼロヒープ検証
+    static_assert(cfg.surname_base_penalty > 0);
+    static_assert(cfg.surname_high_cost_extra_penalty > 0);
+    static_assert(cfg.surname_person_context_recovery > 0);
+    static_assert(hp_ime::isMozcPersonSurnamePos(1923));
+    static_assert(!hp_ime::isMozcPersonSurnamePos(1851));
+    static_assert(hp_ime::isMozcPersonNameFollower("さん", 1999));
+    static_assert(hp_ime::isMozcPersonNameFollower("氏", 2040));
+    static_assert(hp_ime::isMozcPersonNameFollower("太郎", 1922));
+    static_assert(!hp_ime::isMozcPersonNameFollower("はな", 1922));
+    static_assert(hp_ime::computeJapaneseNodePenalty("佐藤", "さとう", 3, 1923, 5263) ==
+                  cfg.surname_base_penalty);
+    static_assert(hp_ime::computeJapaneseNodePenalty("小森霧", "こもりきり", 5, 1923, 9970) ==
+                  cfg.surname_base_penalty + cfg.surname_high_cost_extra_penalty);
+    static_assert(hp_ime::computeJapaneseNodePenalty(
+                      "佐藤", "さとう", 3, 1923, 5263, cfg, hp_ime::kSingleKanjiExpansionPenaltyOptions) == 0);
+
     // コンパイル時 constexpr 評価による推論ペナルティ計算のゼロヒープ証明
     static_assert(hp_ime::computeJapaneseNodePenalty("似", "に", 1, 701, 4000) ==
                   cfg.single_kanji_base_penalty + cfg.single_kanji_one_char_yomi_extra);
@@ -669,7 +698,319 @@ MOKZ_TEST(Issue21RealModelsIfInstalled) {
         EXPECT_EQ(convertWith(backend, "nisennnijyuurokunennni"), std::string("二千二十六年に"));
         EXPECT_EQ(convertWith(backend, "watashinonamae"), std::string("私の名前"));
         EXPECT_EQ(convertWith(backend, "tonarinomisenimukau"), std::string("となりの店に向かう"));
+
+        // Issue #26: 「なんなんだよ」で未入力の中黒「・」が混入せず自然な変換が 1 位になること
+        const std::string nann = convertWith(backend, "nannnandayo");
+        EXPECT_EQ(nann.find("・"), std::string::npos);
+        if (backend == mokz::RerankerBackend::CnnGbdtV2) {
+            EXPECT_EQ(nann, std::string("何なんだよ"));
+        }
+
+        // Issue #27: 一般語彙・連語と競合する読みで名字が過剰優先されず、人名文脈・純粋人名読みは維持されること
+        if (backend == mokz::RerankerBackend::CnnGbdtV2) {
+            EXPECT_EQ(convertWith(backend, "satou"), std::string("砂糖"));
+        }
+        EXPECT_EQ(convertWith(backend, "katoutoshiteiru"), std::string("勝とうとしている"));
+        EXPECT_EQ(convertWith(backend, "satousan"), std::string("佐藤さん"));
+        EXPECT_EQ(convertWith(backend, "tanaka"), std::string("田中"));
+        EXPECT_EQ(convertWith(backend, "tanakatarou"), std::string("田中太郎"));
     }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Issue #26 / #27 合成モデル回帰テスト（未入力中黒排除・名字スコア調整・人名文脈回復・ゼロヒープ）
+// ---------------------------------------------------------------------------
+MOKZ_TEST(Issue26And27_SyntheticNoUnrequestedMiddleDotAndSurnameBalance) {
+    const auto synDir = std::filesystem::temp_directory_path() / "mokz_test_issue26_27_syn";
+    std::error_code ec;
+    std::filesystem::remove_all(synDir, ec);
+    std::filesystem::create_directories(synDir, ec);
+
+    struct Entry {
+        std::string yomi;
+        std::string surf;
+        uint16_t    lpos;
+        uint16_t    rpos;
+        int16_t     cost;
+    };
+    const std::vector<Entry> entries = {
+        // Issue #26: 実辞書と同構造の未入力「・」混入エントリ vs 自然な分解
+        {"なんなんだ", "なん・なんだ", 1920, 1920, 9329},
+        {"なん",       "何",          1906, 1906, 4192},
+        {"なん",       "なん",        1899, 1899, 5475},
+        {"なんだ",     "なんだ",       163,  165, 4608},
+        {"よ",         "よ",           430,  430, 3252},
+        {"よ",         "世",          1851, 1851, 5813},
+        {"よ",         "夜",          1909, 1909, 5058},
+        {"なかぐろ",   "・",          1851, 1851, 5000},
+
+        // Issue #27: 名字 (POS 1923 + 重複 1924) vs 一般語彙・連語・活用表現 vs 純粋人名・人名文脈
+        {"さとう",     "佐藤",        1923, 1923, 5263},
+        {"さとう",     "砂糖",        1851, 1851, 6394},
+        {"さとう",     "佐藤",        1924, 1924, 7355},
+        {"かとう",     "加藤",        1923, 1923, 5383},
+        {"かとう",     "勝とう",       838,   35, 6302},
+        {"かとう",     "加藤",        1924, 1924, 7102},
+        {"と",         "と",           371,  371, 1726},
+        {"し",         "し",           638,  638, 1758},
+        {"て",         "て",           348,  348, 1772},
+        {"いる",       "いる",        1084, 1084, 2486},
+        {"ほしの",     "星野",        1923, 1923, 5669},
+        {"ほしの",     "星野",        1924, 1924, 6647},
+        {"ほし",       "星",          1851, 1851, 5824},
+        {"の",         "の",           374,  374, 1282},
+        {"たなか",     "田中",        1923, 1923, 5257},
+        {"たなか",     "たなか",      1851, 1851, 9500},
+        {"さん",       "さん",        1999, 1999, 3032},
+        {"たろう",     "太郎",        1922, 1922, 5392},
+        {"はな",       "はな",        1922, 1922, 4065},
+        {"はな",       "花",          1851, 1851, 5527},
+        {"うえた",     "植田",        1923, 1923, 7035},
+        {"うえた",     "植田",        1924, 1924, 7698},
+        {"うえ",       "植え",         701,  701, 4800},
+        {"た",         "た",           142,  142, 1583},
+    };
+
+    marisa::Keyset ks;
+    std::map<std::string, std::vector<Entry>> grouped;
+    for (const auto& e : entries) grouped[e.yomi].push_back(e);
+    for (const auto& [y, _] : grouped) ks.push_back(y.c_str(), y.size());
+
+    marisa::Trie trie;
+    trie.build(ks);
+
+    const auto triePath = synDir / "tmp_issue26_27.marisa";
+    trie.save(triePath.string().c_str());
+    std::ifstream tif(triePath, std::ios::binary);
+    std::vector<char> trieBytes((std::istreambuf_iterator<char>(tif)),
+                                std::istreambuf_iterator<char>());
+    tif.close();
+    std::filesystem::remove(triePath, ec);
+
+    std::vector<uint32_t>           tokenOffsets(trie.size() + 1, 0);
+    std::vector<hp_ime::WordToken>  tokens;
+    std::string                     strPool;
+    marisa::Agent                   ag;
+    std::vector<std::vector<Entry>> byId(trie.size());
+    for (const auto& [y, vec] : grouped) {
+        ag.set_query(y.c_str(), y.size());
+        if (trie.lookup(ag)) byId[ag.key().id()] = vec;
+    }
+    for (size_t id = 0; id < trie.size(); ++id) {
+        tokenOffsets[id] = static_cast<uint32_t>(tokens.size());
+        for (const auto& e : byId[id]) {
+            hp_ime::WordToken wt{};
+            wt.string_offset = static_cast<uint32_t>(strPool.size());
+            strPool.append(e.surf);
+            strPool.push_back('\0');
+            wt.left_pos_id  = e.lpos;
+            wt.right_pos_id = e.rpos;
+            wt.cost         = e.cost;
+            wt.flags        = 0;
+            tokens.push_back(wt);
+        }
+    }
+    tokenOffsets[trie.size()] = static_cast<uint32_t>(tokens.size());
+
+    constexpr uint32_t kPosDim = 2672;
+    std::vector<int16_t> posMatrix(static_cast<size_t>(kPosDim) * kPosDim, 1500);
+    for (uint32_t r = 0; r < kPosDim; ++r) {
+        posMatrix[static_cast<size_t>(r) * kPosDim + 0] = 0;
+    }
+    auto setPos = [&](uint16_t r, uint16_t l, int16_t c) {
+        posMatrix[static_cast<size_t>(r) * kPosDim + l] = c;
+    };
+    // Mozc id.def 実測準拠の主要連接コスト
+    setPos(0, 1851, 1066);
+    setPos(0, 1920, 3169);
+    setPos(0, 1923, 2663);
+    setPos(0, 1924, 2790);
+    setPos(0, 1906, 1500);
+    setPos(0, 1899, 1500);
+    setPos(0, 838,  1500);
+    setPos(0, 701,  1500);
+    setPos(1906, 163, 600);
+    setPos(1899, 163, 600);
+    setPos(165,  430, 500);
+    setPos(1851, 374, 800);
+    setPos(701,  142, 400);
+    setPos(35,   371, 600);
+    setPos(1923, 1999, 1236);
+    setPos(1851, 1999, 2576);
+    setPos(1923, 1922, 433);
+    setPos(1851, 1922, 3366);
+
+    hp_ime::DictHeader dh{};
+    std::memcpy(dh.magic, "MYIMEDIC", 8);
+    dh.version                 = 1;
+    dh.marisa_size             = static_cast<uint32_t>(trieBytes.size());
+    dh.marisa_offset           = hp_ime::align64(sizeof(hp_ime::DictHeader));
+    const uint64_t tokOff      = hp_ime::align64(dh.marisa_offset + dh.marisa_size);
+    const uint64_t tokOffBytes = (static_cast<uint64_t>(trie.size()) + 1ULL) * sizeof(uint32_t);
+    dh.token_table_offset      = hp_ime::align64(tokOff + tokOffBytes);
+    dh.token_count             = static_cast<uint32_t>(tokens.size());
+    dh.token_stride            = sizeof(hp_ime::WordToken);
+    dh.string_pool_offset =
+        hp_ime::align64(dh.token_table_offset + tokens.size() * sizeof(hp_ime::WordToken));
+    dh.string_pool_size   = static_cast<uint32_t>(strPool.size());
+    dh.pos_count          = kPosDim;
+    dh.pos_matrix_offset  = hp_ime::align64(dh.string_pool_offset + dh.string_pool_size);
+    const uint64_t totalDictSize = dh.pos_matrix_offset + posMatrix.size() * sizeof(int16_t);
+
+    std::vector<char> dictBuf(totalDictSize, 0);
+    std::memcpy(dictBuf.data(), &dh, sizeof(dh));
+    std::memcpy(dictBuf.data() + dh.marisa_offset, trieBytes.data(), trieBytes.size());
+    std::memcpy(dictBuf.data() + tokOff, tokenOffsets.data(), tokOffBytes);
+    std::memcpy(dictBuf.data() + dh.token_table_offset, tokens.data(),
+                tokens.size() * sizeof(hp_ime::WordToken));
+    std::memcpy(dictBuf.data() + dh.string_pool_offset, strPool.data(), strPool.size());
+    std::memcpy(dictBuf.data() + dh.pos_matrix_offset, posMatrix.data(),
+                posMatrix.size() * sizeof(int16_t));
+    {
+        std::ofstream ofs(synDir / "dict.bin", std::ios::binary | std::ios::trunc);
+        ofs.write(dictBuf.data(), static_cast<std::streamsize>(dictBuf.size()));
+    }
+
+    hp_ime::KenLM4Header lh{};
+    std::memcpy(lh.magic, "MYKENLM4", 8);
+    lh.version = 1;
+    const uint64_t lmOff =
+        hp_ime::align64(sizeof(hp_ime::KenLM4Header) + sizeof(hp_ime::QuantCodebook));
+    for (int i = 0; i < 4; ++i) {
+        lh.counts[i]  = 0;
+        lh.offsets[i] = lmOff;
+    }
+    std::vector<char> lmBuf(lmOff, 0);
+    std::memcpy(lmBuf.data(), &lh, sizeof(lh));
+    {
+        std::ofstream ofs(synDir / "kenlm.binary", std::ios::binary | std::ios::trunc);
+        ofs.write(lmBuf.data(), static_cast<std::streamsize>(lmBuf.size()));
+    }
+
+    constexpr uint32_t kVocab = 16;
+    auto align64Sz = [](size_t v) { return (v + 63) & ~size_t(63); };
+    hp_ime::RerankerHeader rhdr{};
+    std::memcpy(rhdr.magic, "MYGRULM1", 8);
+    rhdr.version         = 1;
+    rhdr.vocab_size      = kVocab;
+    rhdr.embed_dim       = 64;
+    rhdr.hidden_dim      = 128;
+    rhdr.num_layers      = 2;
+    rhdr.char_map_count  = 1;
+    rhdr.char_map_offset = 64;
+    rhdr.weights_offset  = 128;
+    size_t off           = rhdr.weights_offset;
+    auto advance         = [&](size_t len) { off = align64Sz(off + len); };
+    advance(kVocab * 64); advance(kVocab * sizeof(float));
+    advance(384 * 64); advance(384 * sizeof(float)); advance(384 * sizeof(float));
+    advance(384 * 128); advance(384 * sizeof(float)); advance(384 * sizeof(float));
+    advance(384 * 128); advance(384 * sizeof(float)); advance(384 * sizeof(float));
+    advance(384 * 128); advance(384 * sizeof(float)); advance(384 * sizeof(float));
+    advance(64 * 128); advance(64 * sizeof(float)); advance(64 * sizeof(float));
+    advance(kVocab * sizeof(float));
+    std::vector<char> rrBuf(off, 0);
+    std::memcpy(rrBuf.data(), &rhdr, sizeof(rhdr));
+    hp_ime::CharMapEntry cme{0x4ECA, 4, 0};
+    std::memcpy(rrBuf.data() + rhdr.char_map_offset, &cme, sizeof(cme));
+    {
+        std::ofstream ofs(synDir / "reranker.bin", std::ios::binary | std::ios::trunc);
+        ofs.write(rrBuf.data(), static_cast<std::streamsize>(rrBuf.size()));
+    }
+
+    mokz::EngineRuntime rt;
+    EXPECT_TRUE(rt.initEnginesOnly(synDir));
+    if (auto p = findRepoFile("dict_tools/reranker_v2.bin"); !p.empty()) {
+        EXPECT_TRUE(rt.loadRerankerV2(p));
+    }
+    mokz::EngineWorkspace ws;
+
+    auto convertYomi = [&](mokz::RerankerBackend backend, const std::string& yomi) {
+        rt.setRerankerBackend(backend);
+        auto segs = mokz::ViterbiEngine::convertToSegments(rt, ws, yomi);
+        return joinSegments(segs);
+    };
+
+    for (auto backend : {mokz::RerankerBackend::GruV1, mokz::RerankerBackend::CnnGbdtV2}) {
+        if (backend == mokz::RerankerBackend::CnnGbdtV2 && !rt.hasRerankerV2()) continue;
+
+        // 1. Issue #26: 「なんなんだよ」「なんなんだ」で未入力「・」が混入せず「何なんだよ」「何なんだ」が 1 位
+        EXPECT_EQ(convertYomi(backend, "なんなんだよ"), std::string("何なんだよ"));
+        EXPECT_EQ(convertYomi(backend, "なんなんだ"), std::string("何なんだ"));
+
+        rt.setRerankerBackend(backend);
+        auto segsNann = mokz::ViterbiEngine::convertToSegments(rt, ws, "なんなんだよ");
+        std::vector<std::string> dynCands;
+        std::vector<int> dynLens;
+        std::vector<bool> dynWhole;
+        mokz::CandidateBuilder::buildConversionCandidatesDynamic(
+            rt, ws, "なんなんだよ", "nannnandayo", segsNann, 0, false, dynCands, dynLens, dynWhole);
+        for (const auto& c : dynCands) {
+            EXPECT_EQ(c.find("・"), std::string::npos);
+        }
+
+        std::vector<std::string> sugCands;
+        std::vector<bool> sugWhole;
+        mokz::CandidateBuilder::buildInputtingSuggestions(
+            rt, ws, "なんなんだよ", {""}, "nannnandayo", mokz::emptyIntSet(), sugCands, sugWhole);
+        for (const auto& c : sugCands) {
+            EXPECT_EQ(c.find("・"), std::string::npos);
+        }
+
+        // 明示的な「なかぐろ」では引き続き「・」が候補に出現すること
+        auto segsNakaguro = mokz::ViterbiEngine::convertToSegments(rt, ws, "なかぐろ");
+        mokz::CandidateBuilder::buildConversionCandidatesDynamic(
+            rt, ws, "なかぐろ", "nakaguro", segsNakaguro, 0, false, dynCands, dynLens, dynWhole);
+        EXPECT_TRUE(findIndex(dynCands, "・") >= 0);
+
+        // 2. Issue #27: 一般語彙・連語・活用表現が名字より優先されること
+        EXPECT_EQ(convertYomi(backend, "さとう"), std::string("砂糖"));
+        EXPECT_EQ(convertYomi(backend, "かとうとしている"), std::string("勝とうとしている"));
+        EXPECT_EQ(convertYomi(backend, "ほしの"), std::string("星の"));
+        EXPECT_EQ(convertYomi(backend, "うえた"), std::string("植えた"));
+
+        // 競合読みでも名字候補自体は候補一覧に適切に残ること
+        std::vector<std::string> satouRanked;
+        mokz::ViterbiEngine::rankTopCandidates(rt, ws, "さとう", 8, satouRanked);
+        EXPECT_TRUE(findIndex(satouRanked, "佐藤") >= 0);
+
+        // 3. Issue #27: 純粋な人名読み・人名文脈（さん / 下の名）では人名・名字が 1 位に出現すること
+        EXPECT_EQ(convertYomi(backend, "たなか"), std::string("田中"));
+        EXPECT_EQ(convertYomi(backend, "さとうさん"), std::string("佐藤さん"));
+        EXPECT_EQ(convertYomi(backend, "たなかたろう"), std::string("田中太郎"));
+    }
+
+    // 4. exactLookupTokens / predictiveSearch でも未入力「・」トークンが一切混入しないこと
+    {
+        std::vector<hp_ime::ExactTokenEntry> exactNann;
+        rt.stage1().exactLookupTokens("なんなんだ", 16, exactNann);
+        for (const auto& e : exactNann) {
+            EXPECT_EQ(e.surface.find("・"), std::string::npos);
+        }
+        std::vector<hp_ime::PredictiveEntry> predNann;
+        rt.stage1().predictiveSearch({"なんな"}, 16, predNann);
+        for (const auto& p : predNann) {
+            EXPECT_EQ(p.surface.find("・"), std::string::npos);
+        }
+    }
+
+    // 5. 推論固定バッファ API のゼロヒープ保証を #26 / #27 パスでも厳格検証
+    {
+        std::string_view outSurfs[8]{};
+        std::string_view outJp[4]{};
+        (void)rt.stage1().exactLookupTokensFixed(ws.stage1(), "さとう", outSurfs, 8);
+        (void)rt.stage1().decodeTopNJapaneseFixed(ws.stage1(), "なんなんだよ", 4, outJp);
+
+        ScopedZeroAllocCheck zeroAlloc;
+        const size_t cnt = rt.stage1().exactLookupTokensFixed(ws.stage1(), "さとう", outSurfs, 8);
+        const size_t jpCnt = rt.stage1().decodeTopNJapaneseFixed(ws.stage1(), "なんなんだよ", 4, outJp);
+        EXPECT_EQ(zeroAlloc.count(), size_t{0});
+        EXPECT_TRUE(cnt >= 2u);
+        EXPECT_EQ(outSurfs[0], std::string_view("砂糖"));
+        EXPECT_TRUE(jpCnt >= 1u);
+        EXPECT_EQ(outJp[0], std::string_view("何なんだよ"));
+    }
+
+    std::filesystem::remove_all(synDir, ec);
 }
 
 MOKZ_TEST_MAIN()

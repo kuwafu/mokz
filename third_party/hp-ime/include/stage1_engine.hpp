@@ -594,6 +594,9 @@ public:
                     for (uint32_t ti = 0; ti < lim; ++ti) {
                         const WordToken& tok = tokens_[ts + ti];
                         const std::string_view surf(str_pool_ + tok.string_offset);
+                        if (hasUnrequestedEmbeddedSymbol(surf, kana_sv.substr(0, mb), tok.left_pos_id)) {
+                            continue;
+                        }
                         const int32_t pen = computeJapaneseNodePenalty(
                             surf, kana_sv.substr(0, mb), mchars, tok.left_pos_id, tok.cost, cfg);
                         const bool allowed_func = isAllowedAfterEnglishPos(tok.left_pos_id);
@@ -1090,6 +1093,9 @@ public:
                                             const bool is_func_pos = isAllowedAfterEnglishPos(ptok.left_pos_id);
                                             if (!is_func_pos && !fused_is_strong) continue;
                                             const std::string_view psurf(str_pool_ + ptok.string_offset);
+                                            if (hasUnrequestedEmbeddedSymbol(psurf, part_kana, ptok.left_pos_id)) {
+                                                continue;
+                                            }
                                             const int32_t ppen = computeJapaneseNodePenalty(
                                                 psurf, part_kana, part_chars, ptok.left_pos_id, ptok.cost, cfg);
                                             const int32_t non_part_pen =
@@ -1307,23 +1313,32 @@ public:
                     }
                     if (cross) continue;
                 }
-                matched_any = true;
-
                 const size_t kid = agent.key().id();
                 const uint32_t t_start = token_offsets_[kid];
                 const uint32_t t_total = token_offsets_[kid + 1] - t_start;
-                const uint32_t t_limit = std::min<uint32_t>(t_total, static_cast<uint32_t>(kMaxTokensPerSlice));
                 const std::string_view yomi_slice(prefix_ptr, match_bytes);
+                const int char_len = end_char - pos;
 
-                for (uint32_t ti = 0; ti < t_limit; ++ti) {
+                uint32_t accepted = 0;
+                for (uint32_t ti = 0; ti < t_total && accepted < static_cast<uint32_t>(kMaxTokensPerSlice); ++ti) {
                     const uint32_t tok_idx = t_start + ti;
                     const WordToken& tok = tokens_[tok_idx];
-                    const int char_len = end_char - pos;
                     const std::string_view surf(str_pool_ + tok.string_offset);
-                    const int32_t tok_eff_cost = static_cast<int32_t>(tok.cost) +
-                                                 computeJapaneseNodePenalty(
-                                                     surf, yomi_slice, char_len, tok.left_pos_id, tok.cost, cfg);
+                    if (hasUnrequestedEmbeddedSymbol(surf, yomi_slice, tok.left_pos_id)) {
+                        continue;
+                    }
+                    matched_any = true;
+                    const bool is_alias_surname = isSecondarySurnameAlias(t_start, tok_idx, surf, tok.left_pos_id);
+                    const int32_t alias_pen = is_alias_surname
+                                                  ? computeSurnameNodePenalty(tok.left_pos_id, tok.cost, cfg, true)
+                                                  : 0;
+                    const int32_t tok_eff_cost =
+                        static_cast<int32_t>(tok.cost) +
+                        computeJapaneseNodePenalty(
+                            surf, yomi_slice, char_len, tok.left_pos_id, tok.cost, cfg) +
+                        alias_pen;
                     const bool allowed_after_en = isAllowedAfterEnglishPos(tok.left_pos_id);
+                    const bool is_person_follower = isMozcPersonNameFollower(surf, tok.left_pos_id, cfg);
 
                     int32_t best_c1 = kInfCost, best_c2 = kInfCost, best_en_c = kInfCost, best_ja_c = kInfCost;
                     int32_t best_p1 = -1,       best_p2 = -1,       best_en_p = -1,       best_ja_p = -1;
@@ -1343,7 +1358,12 @@ public:
                                 : getPosCost(prev.right_pos_id, tok.left_pos_id);
                         const int32_t en_ret_pen =
                             (prev_is_en && !allowed_after_en) ? cfg.english_after_non_particle_penalty : 0;
-                        const int32_t c = prev.cum_cost + pos_trans + tok_eff_cost + en_ret_pen;
+                        const int32_t person_ctx_bonus =
+                            (!prev_is_en && is_person_follower &&
+                             isMozcPersonSurnamePos(prev.right_pos_id, cfg))
+                                ? -cfg.surname_person_context_recovery
+                                : 0;
+                        const int32_t c = prev.cum_cost + pos_trans + tok_eff_cost + en_ret_pen + person_ctx_bonus;
                         if (prev_is_en) {
                             if (c < best_en_c) { best_en_c = c; best_en_p = p_idx; }
                         } else {
@@ -1369,21 +1389,22 @@ public:
                     };
 
                     push_ja_candidate(best_p1, best_c1);
-                    const bool pushed_p2 = (ti < 3 && best_p2 >= 0 && best_c2 < best_c1 + cfg.second_parent_margin);
+                    const bool pushed_p2 = (accepted < 3 && best_p2 >= 0 && best_c2 < best_c1 + cfg.second_parent_margin);
                     if (pushed_p2) {
                         push_ja_candidate(best_p2, best_c2);
                     }
                     // 英語親・日本語親の双方から助詞等へ伸びる並列競合パス（sudoで vs す度で）を対称に保存
-                    if (ti < 3 && best_en_p >= 0 && best_en_p != best_p1 &&
+                    if (accepted < 3 && best_en_p >= 0 && best_en_p != best_p1 &&
                         !(pushed_p2 && best_en_p == best_p2) &&
                         best_en_c < best_c1 + kMarginCutoff) {
                         push_ja_candidate(best_en_p, best_en_c);
                     }
-                    if (ti < 3 && best_ja_p >= 0 && best_ja_p != best_p1 &&
+                    if (accepted < 3 && best_ja_p >= 0 && best_ja_p != best_p1 &&
                         !(pushed_p2 && best_ja_p == best_p2) &&
                         best_ja_c < best_c1 + kMarginCutoff) {
                         push_ja_candidate(best_ja_p, best_ja_c);
                     }
+                    ++accepted;
                 }
             }
 
@@ -1564,12 +1585,18 @@ public:
                             const std::string_view node_yomi = yomi.substr(
                                 char_offsets[bn.start_char],
                                 char_offsets[bn.end_char] - char_offsets[bn.start_char]);
-                            const int32_t node_pen = computeJapaneseNodePenalty(
+                            int32_t node_pen = computeJapaneseNodePenalty(
                                 surf, node_yomi, char_len, tok.left_pos_id, tok.cost, cfg);
+                            if (isSecondarySurnameAliasForYomi(ws.part_agent, node_yomi, bn.token_idx, surf, tok.left_pos_id)) {
+                                node_pen += computeSurnameNodePenalty(tok.left_pos_id, tok.cost, cfg, true);
+                            }
                             wcost = static_cast<float>(static_cast<int32_t>(tok.cost) + node_pen);
                             if (node_pen > 0) {
                                 ++short_pen_cnt;
                                 cand_node_pen += node_pen;
+                            }
+                            if (isMozcPersonSurnamePos(prev_rid, cfg) && isMozcPersonNameFollower(surf, lid, cfg)) {
+                                cand_node_pen = std::max<int32_t>(0, cand_node_pen - cfg.surname_person_context_recovery);
                             }
                         }
 
@@ -1797,9 +1824,15 @@ public:
                 const char* surf = str_pool_ + tok.string_offset;
                 if (!surf || !*surf) continue;
                 const std::string_view sv(surf);
+                if (hasUnrequestedEmbeddedSymbol(sv, yomi, tok.left_pos_id)) continue;
+                const int32_t alias_pen =
+                    (penalty_opts.penalize_surname && isSecondarySurnameAlias(t_start, ti, sv, tok.left_pos_id))
+                        ? computeSurnameNodePenalty(tok.left_pos_id, tok.cost, cfg, true)
+                        : 0;
                 const int32_t eff_cost = static_cast<int32_t>(tok.cost) +
                                          computeJapaneseNodePenalty(
-                                             sv, yomi, yomi_chars, tok.left_pos_id, tok.cost, cfg, penalty_opts);
+                                             sv, yomi, yomi_chars, tok.left_pos_id, tok.cost, cfg, penalty_opts) +
+                                         alias_pen;
                 ws.exact_tok_buf[ref_cnt++] = {ti, eff_cost};
             }
             if (ref_cnt == 0) return 0;
@@ -1911,32 +1944,45 @@ public:
                         ws.fallback_char_offsets[end_char] != ws.fallback_char_offsets[pos] + match_bytes) {
                         continue;
                     }
-                    matched_any = true;
-
                     const size_t kid       = agent.key().id();
                     const uint32_t t_start = token_offsets_[kid];
                     const uint32_t t_total = token_offsets_[kid + 1] - t_start;
-                    const uint32_t t_limit = std::min<uint32_t>(t_total, static_cast<uint32_t>(kMaxTokensPerSlice));
                     const std::string_view yomi_slice(prefix_ptr, match_bytes);
                     const auto& cfg = kDefaultNodeScoringConfig;
+                    const int char_len = end_char - pos;
 
-                    for (uint32_t ti = 0; ti < t_limit; ++ti) {
+                    uint32_t accepted = 0;
+                    for (uint32_t ti = 0; ti < t_total && accepted < static_cast<uint32_t>(kMaxTokensPerSlice); ++ti) {
                         const uint32_t tok_idx = t_start + ti;
                         const WordToken& tok   = tokens_[tok_idx];
-                        const int char_len     = end_char - pos;
                         const std::string_view surf(str_pool_ + tok.string_offset);
-                        const int32_t tok_eff_cost = static_cast<int32_t>(tok.cost) +
-                                                     computeJapaneseNodePenalty(
-                                                         surf, yomi_slice, char_len, tok.left_pos_id, tok.cost, cfg);
+                        if (hasUnrequestedEmbeddedSymbol(surf, yomi_slice, tok.left_pos_id)) {
+                            continue;
+                        }
+                        matched_any = true;
+                        const int32_t alias_pen =
+                            isSecondarySurnameAlias(t_start, tok_idx, surf, tok.left_pos_id)
+                                ? computeSurnameNodePenalty(tok.left_pos_id, tok.cost, cfg, true)
+                                : 0;
+                        const int32_t tok_eff_cost =
+                            static_cast<int32_t>(tok.cost) +
+                            computeJapaneseNodePenalty(
+                                surf, yomi_slice, char_len, tok.left_pos_id, tok.cost, cfg) +
+                            alias_pen;
+                        const bool is_person_follower = isMozcPersonNameFollower(surf, tok.left_pos_id, cfg);
 
                         int32_t best_c1 = kInfCost, best_c2 = kInfCost;
                         int32_t best_p1 = -1,       best_p2 = -1;
                         for (uint16_t bi = 0; bi < b_cnt; ++bi) {
                             const int32_t p_idx  = static_cast<int32_t>(b_start + bi);
                             const BeamNode& prev = ws.arena[p_idx];
+                            const int32_t person_ctx_bonus =
+                                (is_person_follower && isMozcPersonSurnamePos(prev.right_pos_id, cfg))
+                                    ? -cfg.surname_person_context_recovery
+                                    : 0;
                             const int32_t c = prev.cum_cost +
                                               getPosCost(prev.right_pos_id, tok.left_pos_id) +
-                                              tok_eff_cost;
+                                              tok_eff_cost + person_ctx_bonus;
                             if (c < best_c1) {
                                 best_c2 = best_c1; best_p2 = best_p1;
                                 best_c1 = c;       best_p1 = p_idx;
@@ -1954,7 +2000,7 @@ public:
                                 d1, 0, 0, 0
                             });
                         }
-                        if (ti < 3 && best_p2 >= 0 && best_c2 < best_c1 + cfg.second_parent_margin) {
+                        if (accepted < 3 && best_p2 >= 0 && best_c2 < best_c1 + cfg.second_parent_margin) {
                             const uint8_t d2 = static_cast<uint8_t>(
                                 ws.arena[best_p2].depth < 254 ? ws.arena[best_p2].depth + 1 : 254);
                             push_to_bucket(end_char, BeamNode{
@@ -1963,6 +2009,7 @@ public:
                                 d2, 0, 0, 0
                             });
                         }
+                        ++accepted;
                     }
                 }
 
@@ -2085,9 +2132,15 @@ public:
             const char* surf = str_pool_ + tok.string_offset;
             if (!surf || !*surf) continue;
             const std::string_view sv(surf);
+            if (hasUnrequestedEmbeddedSymbol(sv, yomi, tok.left_pos_id)) continue;
+            const int32_t alias_pen =
+                (penalty_opts.penalize_surname && isSecondarySurnameAlias(t_start, ti, sv, tok.left_pos_id))
+                    ? computeSurnameNodePenalty(tok.left_pos_id, tok.cost, cfg, true)
+                    : 0;
             const int32_t eff_cost = static_cast<int32_t>(tok.cost) +
                                      computeJapaneseNodePenalty(
-                                         sv, yomi, yomi_chars, tok.left_pos_id, tok.cost, cfg, penalty_opts);
+                                         sv, yomi, yomi_chars, tok.left_pos_id, tok.cost, cfg, penalty_opts) +
+                                     alias_pen;
             raw.push_back(ScoredExactEntry{
                 ExactTokenEntry{
                     std::string(sv),
@@ -2153,19 +2206,25 @@ public:
                 const size_t kid = agent.key().id();
                 const uint32_t t_start = token_offsets_[kid];
                 const uint32_t t_end   = token_offsets_[kid + 1];
-                const uint32_t t_limit = std::min<uint32_t>(t_end - t_start, 3u);
                 const int32_t len_pen  = static_cast<int32_t>(key_sv.size() - prefix.size()) *
                                          cfg.predictive_len_penalty_per_byte;
                 const int key_chars = countUtf8Codepoints(key_sv);
-
-                for (uint32_t ti = 0; ti < t_limit; ++ti) {
-                    const WordToken& tok = tokens_[t_start + ti];
+                uint32_t accepted = 0;
+                for (uint32_t ti = 0; ti < (t_end - t_start) && accepted < 3u; ++ti) {
+                    const uint32_t tok_idx = t_start + ti;
+                    const WordToken& tok = tokens_[tok_idx];
                     const std::string_view surf(str_pool_ + tok.string_offset);
-                    if (surf.empty()) continue;
+                    if (surf.empty() || hasUnrequestedEmbeddedSymbol(surf, key_sv, tok.left_pos_id)) continue;
+                    const int32_t alias_pen =
+                        isSecondarySurnameAlias(t_start, tok_idx, surf, tok.left_pos_id)
+                            ? computeSurnameNodePenalty(tok.left_pos_id, tok.cost, cfg, true)
+                            : 0;
                     const int32_t node_pen = computeJapaneseNodePenalty(
-                        surf, key_sv, key_chars, tok.left_pos_id, tok.cost, cfg, kNormalNodePenaltyOptions);
+                        surf, key_sv, key_chars, tok.left_pos_id, tok.cost, cfg, kNormalNodePenaltyOptions) +
+                        alias_pen;
                     const int32_t score = static_cast<int32_t>(tok.cost) + len_pen + node_pen;
                     collected.push_back(PredictiveEntry{std::string(key_sv), std::string(surf), score});
+                    ++accepted;
                 }
             }
         }
@@ -2186,6 +2245,54 @@ public:
     }
 
 private:
+    // Issue #27: 同一読みスライス内で主エントリ（最小コスト）が名字 (POS 1923) である同一表記の
+    // 地域・一般固有名詞重複エントリ (POS 1924 / 1920) をゼロヒープ判定する。
+    // 「東京」「大阪」「吹田」のように地域 (1924..1928) が主エントリである地名は対象外。
+    inline bool isSecondarySurnameAlias(
+        uint32_t t_start,
+        uint32_t tok_idx,
+        std::string_view surf,
+        uint16_t left_pos_id
+    ) const noexcept {
+        const auto& cfg = kDefaultNodeScoringConfig;
+        if (left_pos_id != cfg.mozc_pos_region_general &&
+            left_pos_id != cfg.mozc_pos_proper_noun_general) {
+            return false;
+        }
+        for (uint32_t prev = t_start; prev < tok_idx; ++prev) {
+            const WordToken& ptok = tokens_[prev];
+            if (std::string_view(str_pool_ + ptok.string_offset) == surf) {
+                return isMozcPersonSurnamePos(ptok.left_pos_id, cfg);
+            }
+        }
+        return false;
+    }
+
+    inline bool isSecondarySurnameAliasForYomi(
+        marisa::Agent& ag,
+        std::string_view yomi,
+        uint32_t tok_idx,
+        std::string_view surf,
+        uint16_t left_pos_id
+    ) const noexcept {
+        const auto& cfg = kDefaultNodeScoringConfig;
+        if (left_pos_id != cfg.mozc_pos_region_general &&
+            left_pos_id != cfg.mozc_pos_proper_noun_general) {
+            return false;
+        }
+        try {
+            ag.set_query(yomi.data(), yomi.size());
+            if (!trie_.lookup(ag)) return false;
+            const size_t kid = ag.key().id();
+            const uint32_t t_start = token_offsets_[kid];
+            const uint32_t t_end   = token_offsets_[kid + 1];
+            if (tok_idx < t_start || tok_idx >= t_end) return false;
+            return isSecondarySurnameAlias(t_start, tok_idx, surf, left_pos_id);
+        } catch (...) {
+            return false;
+        }
+    }
+
     EnLookupResult lookupEnDictExactWithAgent(marisa::Agent& ag, std::string_view raw_ascii) const noexcept {
         EnLookupResult res{};
         if (!en_hdr_ || raw_ascii.empty() || raw_ascii.size() > 32u) return res;

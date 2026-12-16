@@ -74,6 +74,21 @@ bool createSyntheticDictForIssues(const std::filesystem::path& dir) {
         {"こう", "高", 1851, 3200},
         {"こう", "公", 1851, 3400},
         {"こう", "校", 1851, 3600},
+        // Issue #26: 未入力中黒「・」混入トークン vs 自然な分解
+        {"なんなんだ", "なん・なんだ", 1920, 9329},
+        {"なん", "何", 1906, 4192},
+        {"なん", "なん", 1899, 5475},
+        {"なんだ", "なんだ", 163, 4608},
+        {"よ", "よ", 430, 3252},
+        {"よ", "世", 1851, 5813},
+        {"よ", "夜", 1909, 5058},
+        // Issue #27: 名字 vs 一般語彙・連語 ＆ 純粋人名・人名文脈
+        {"さとう", "佐藤", 1923, 5263},
+        {"さとう", "砂糖", 1851, 6394},
+        {"さとう", "佐藤", 1924, 7355},
+        {"たなか", "田中", 1923, 5257},
+        {"さん", "さん", 1999, 3032},
+        {"たろう", "太郎", 1922, 5392},
     };
 
     marisa::Keyset ks;
@@ -121,6 +136,13 @@ bool createSyntheticDictForIssues(const std::filesystem::path& dir) {
     for (uint32_t r = 0; r < kPosDim; ++r) {
         posMatrix[static_cast<size_t>(r) * kPosDim + 0] = 0;
     }
+    posMatrix[static_cast<size_t>(0) * kPosDim + 1851]    = 1066;
+    posMatrix[static_cast<size_t>(0) * kPosDim + 1923]    = 2663;
+    posMatrix[static_cast<size_t>(0) * kPosDim + 1924]    = 2790;
+    posMatrix[static_cast<size_t>(1923) * kPosDim + 1999] = 1236;
+    posMatrix[static_cast<size_t>(1851) * kPosDim + 1999] = 2576;
+    posMatrix[static_cast<size_t>(1923) * kPosDim + 1922] = 433;
+    posMatrix[static_cast<size_t>(1851) * kPosDim + 1922] = 3366;
 
     hp_ime::DictHeader dh{};
     std::memcpy(dh.magic, "MYIMEDIC", 8);
@@ -624,6 +646,51 @@ MOKZ_TEST(Issue22_EnglishNounFilterAndTrieBacktrackBoundaryRegression) {
     EXPECT_FALSE(rt.stage1().lookupEnDictExact("from").found);
     EXPECT_FALSE(rt.stage1().lookupEnDictExact("with").found);
     EXPECT_FALSE(rt.stage1().lookupEnDictExact("this").found);
+}
+
+// Issue #26 & #27: セッション E2E での未入力「・」非混入・名字過剰優先抑止・純粋人名維持
+MOKZ_TEST(Issue26And27_SessionNoMiddleDotAndSurnameBalanceRegression) {
+    mokz::EngineRuntime& rt = issueRuntime();
+    mokz::MokzSession    s(rt);
+
+    auto convertWord = [&](std::string_view romaji) {
+        (void)s.reset();
+        for (char c : romaji) {
+            (void)sendVerified(s, asciiEv(c));
+        }
+        return sendVerified(s, specialEv(mokz::KeyCode::Space));
+    };
+
+    // 1. Issue #26: 「なんなんだよ」-> β で「何なんだよ」が 1 位、γ 候補窓にも未入力「・」が一切混入しないこと
+    const auto nannBeta = convertWord("nannnandayo");
+    EXPECT_EQ(nannBeta.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_FALSE(nannBeta.candidates.visible);
+    EXPECT_EQ(joinPreedit(nannBeta), std::string("何なんだよ"));
+    EXPECT_EQ(nannBeta.charPos, 5); // 縦棒キャレットはコンポジション全体末尾
+
+    const auto nannGamma = sendVerified(s, specialEv(mokz::KeyCode::Space));
+    EXPECT_TRUE(nannGamma.candidates.visible);
+    for (const auto& item : nannGamma.candidates.items) {
+        EXPECT_EQ(item.find("・"), std::string::npos);
+    }
+    // γ の Enter は β 復帰（Δ確定にしない）を維持
+    const auto nannBackBeta = sendVerified(s, specialEv(mokz::KeyCode::Enter));
+    EXPECT_TRUE(nannBackBeta.committedText.empty());
+    EXPECT_FALSE(nannBackBeta.candidates.visible);
+    EXPECT_EQ(nannBackBeta.mode, mokz::ImeMode::CONVERT_STAGE2);
+
+    // 2. Issue #27: 競合読み「さとう」は一般語「砂糖」が 1 位かつ γ 候補に「佐藤」が出現
+    const auto satouBeta = convertWord("satou");
+    EXPECT_EQ(joinPreedit(satouBeta), std::string("砂糖"));
+    const auto satouGamma = sendVerified(s, specialEv(mokz::KeyCode::Space));
+    EXPECT_TRUE(satouGamma.candidates.visible);
+    EXPECT_TRUE(std::find(satouGamma.candidates.items.begin(), satouGamma.candidates.items.end(), "佐藤") !=
+                satouGamma.candidates.items.end());
+
+    // 3. Issue #27: 純粋人名読み「たなか」および人名文脈「さとうさん」「たなかたろう」は人名・名字が 1 位
+    EXPECT_EQ(joinPreedit(convertWord("tanaka")), std::string("田中"));
+    EXPECT_EQ(joinPreedit(convertWord("satousan")), std::string("佐藤さん"));
+    EXPECT_EQ(joinPreedit(convertWord("tanakatarou")), std::string("田中太郎"));
 }
 
 MOKZ_TEST_MAIN()

@@ -102,6 +102,23 @@ struct NodeScoringConfig {
     size_t  alt_seg_top_n_probe                = 6u;    // 代替区切りパス探索時の Stage1 decodeTopN 候補数
     size_t  alt_seg_promote_start_rank         = 1u;    // 上位浮上開始位置（0-indexed: 1 = 2 位）
     size_t  alt_seg_promote_max_count          = 3u;    // 上位浮上最大件数（2〜4 位の最大 3 件）
+
+    // -------------------------------------------------------------------------
+    // 8. Issue #26 / #27: 名字（人名・姓）過剰優先抑止 ＆ 人名文脈回復定数
+    // -------------------------------------------------------------------------
+    uint16_t mozc_pos_proper_noun_general      = 1920u; // Mozc id.def: 名詞,固有名詞,一般
+    uint16_t mozc_pos_person_general           = 1921u; // Mozc id.def: 名詞,固有名詞,人名,一般
+    uint16_t mozc_pos_person_given             = 1922u; // Mozc id.def: 名詞,固有名詞,人名,名
+    uint16_t mozc_pos_person_surname           = 1923u; // Mozc id.def: 名詞,固有名詞,人名,姓
+    uint16_t mozc_pos_region_general           = 1924u; // Mozc id.def: 名詞,固有名詞,地域,一般
+    uint16_t mozc_pos_person_suffix_core       = 1999u; // Mozc id.def: 名詞,接尾,人名 (さん/くん/ちゃん/さま 等)
+    uint16_t mozc_pos_person_suffix_ext_start  = 2040u; // Mozc id.def: 名詞,接尾可能,人名 (氏/殿/女史 等)
+    uint16_t mozc_pos_person_suffix_ext_end    = 2041u;
+
+    int32_t surname_base_penalty               = 2400;  // 通常文脈における名字ノード (POS 1923) の下方修正量
+    int32_t surname_high_cost_threshold        = 7500;  // 低頻度・希少名字への追加ペナルティ閾値
+    int32_t surname_high_cost_extra_penalty    = 1400;  // 低頻度・希少名字への追加下方修正量
+    int32_t surname_person_context_recovery    = 2400;  // 人名接尾辞 (さん/くん/氏) や下の名 (1922) 後続時の回復量
 };
 
 inline constexpr NodeScoringConfig kDefaultNodeScoringConfig{};
@@ -111,10 +128,11 @@ struct NodePenaltyOptions {
     bool penalize_single_kanji   = true;
     bool penalize_short_word     = true;
     bool penalize_arabic_numeral = true;
+    bool penalize_surname        = true;
 };
 
-inline constexpr NodePenaltyOptions kNormalNodePenaltyOptions{true, true, true};
-inline constexpr NodePenaltyOptions kSingleKanjiExpansionPenaltyOptions{false, false, false};
+inline constexpr NodePenaltyOptions kNormalNodePenaltyOptions{true, true, true, true};
+inline constexpr NodePenaltyOptions kSingleKanjiExpansionPenaltyOptions{false, false, false, false};
 
 // -----------------------------------------------------------------------------
 // ゼロヒープ・constexpr UTF-8 文字種判定ヘルパー群
@@ -248,6 +266,117 @@ inline constexpr bool isJapanesePunctuationPos(uint16_t left_pos_id) noexcept {
     return left_pos_id >= 2643u && left_pos_id <= 2658u;
 }
 
+// Issue #26: 入力読み（yomi）に含まれていない中黒「・」や装飾・区切り記号を語中へ勝手に混入する
+// 辞書トークン（例: "なんなんだ"->"なん・なんだ", "あいましょう"->"愛・魔性"）をゼロヒープで検出する。
+// - 記号単体／記号列のみで構成されるトークン（"・", "・・・", "「」", "☆", "α" 等）および
+//   句読点 POS (2643..2658) は明示的記号変換として許可する。
+// - 長音符 'ー' (U+30FC) や踊り字 '々' (U+3005)・'ゝ'/'ゞ'/'ヽ'/'ヾ' は日本語表記として許可する。
+inline constexpr bool isUnrequestedEmbeddedSymbolCp(uint32_t cp) noexcept {
+    switch (cp) {
+    case 0x30FBu: // ・ (全角中黒)
+    case 0xFF65u: // ･ (半角中黒)
+    case 0x3001u: // 、
+    case 0x3002u: // 。
+    case 0xFF01u: // ！
+    case 0xFF1Fu: // ？
+    case '!':
+    case '?':
+    case 0x300Cu: // 「
+    case 0x300Du: // 」
+    case 0x300Eu: // 『
+    case 0x300Fu: // 』
+    case 0x3010u: // 【
+    case 0x3011u: // 】
+    case 0x3014u: // 〔
+    case 0x3015u: // 〕
+    case 0xFF08u: // （
+    case 0xFF09u: // ）
+    case 0x2025u: // ‥
+    case 0x2026u: // …
+    case 0x301Cu: // 〜
+    case 0xFF5Eu: // ～
+    case 0x2605u: // ★
+    case 0x2606u: // ☆
+    case 0x266Au: // ♪
+    case 0xFF0Fu: // ／
+    case '/':
+        return true;
+    default:
+        return false;
+    }
+}
+
+inline constexpr bool containsUtf8Codepoint(std::string_view s, uint32_t target_cp) noexcept {
+    for (size_t pos = 0; pos < s.size();) {
+        if (decodeUtf8Codepoint(s, pos) == target_cp) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline constexpr bool hasUnrequestedEmbeddedSymbol(
+    std::string_view surface,
+    std::string_view yomi,
+    uint16_t left_pos_id
+) noexcept {
+    if (surface.empty() || isJapanesePunctuationPos(left_pos_id)) {
+        return false;
+    }
+    bool has_non_symbol = false;
+    bool has_unrequested_symbol = false;
+    for (size_t pos = 0; pos < surface.size();) {
+        const uint32_t cp = decodeUtf8Codepoint(surface, pos);
+        if (isUnrequestedEmbeddedSymbolCp(cp)) {
+            if (!containsUtf8Codepoint(yomi, cp)) {
+                has_unrequested_symbol = true;
+            }
+        } else {
+            has_non_symbol = true;
+        }
+    }
+    return has_non_symbol && has_unrequested_symbol;
+}
+
+// Issue #27: Mozc 名字 (POS 1923) および人名後続文脈 (接尾人名 1999/2040-2041, 下の名 1922) 判定
+inline constexpr bool isMozcPersonSurnamePos(
+    uint16_t left_pos_id,
+    const NodeScoringConfig& cfg = kDefaultNodeScoringConfig
+) noexcept {
+    return left_pos_id == cfg.mozc_pos_person_surname;
+}
+
+inline constexpr bool isMozcPersonNameFollower(
+    std::string_view surface,
+    uint16_t left_pos_id,
+    const NodeScoringConfig& cfg = kDefaultNodeScoringConfig
+) noexcept {
+    if (left_pos_id == cfg.mozc_pos_person_suffix_core ||
+        (left_pos_id >= cfg.mozc_pos_person_suffix_ext_start &&
+         left_pos_id <= cfg.mozc_pos_person_suffix_ext_end)) {
+        return true;
+    }
+    // 下の名 (POS 1922) は漢字・カタカナ表記のみ人名連結回復の対象とする
+    // （平仮名の「はな」(POS 1922) 等による「植えた花」->「植田はな」誤回復を防止）
+    return left_pos_id == cfg.mozc_pos_person_given && !isPureHiragana(surface);
+}
+
+inline constexpr int32_t computeSurnameNodePenalty(
+    uint16_t left_pos_id,
+    int16_t tok_cost,
+    const NodeScoringConfig& cfg = kDefaultNodeScoringConfig,
+    bool is_secondary_surname_alias = false
+) noexcept {
+    if (!isMozcPersonSurnamePos(left_pos_id, cfg) && !is_secondary_surname_alias) {
+        return 0;
+    }
+    int32_t pen = cfg.surname_base_penalty;
+    if (tok_cost >= cfg.surname_high_cost_threshold) {
+        pen += cfg.surname_high_cost_extra_penalty;
+    }
+    return pen;
+}
+
 // 助詞（「に」「は」「が」「を」等）・助動詞（「て」「た」「です」「ます」「ない」等）・
 // サ変活用（「し」「する」等）・高頻度平仮名機能語を保護対象として判定する。
 inline constexpr bool isProtectedHiraganaFunctionToken(
@@ -337,6 +466,12 @@ inline constexpr int32_t computeJapaneseNodePenalty(
                 }
             }
         }
+    }
+
+    // 4. Issue #27: 名字ノード（POS 1923: 名詞,固有名詞,人名,姓）の過剰優先抑止
+    //    ※ 人名接尾辞（さん/くん/氏）や下の名（POS 1922）が後続する人名文脈では Stage1 遷移側で回復する
+    if (opts.penalize_surname && isMozcPersonSurnamePos(left_pos_id, cfg)) {
+        penalty += computeSurnameNodePenalty(left_pos_id, tok_cost, cfg);
     }
 
     return penalty;
