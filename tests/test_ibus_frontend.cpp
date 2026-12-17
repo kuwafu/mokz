@@ -873,39 +873,33 @@ MOKZ_TEST(IBusE2E_CandidateNavigationAndDataDirResolution) {
     EXPECT_TRUE(l1.showCaret);
     EXPECT_EQ(l1.cursorChar, l1.totalChars);
 
-    // γ で Right / Left -> 窓を閉じず・文節移動もせず純粋な候補ページ送り (γ -> γ、縦棒は全体末尾を維持)
-    {
+    // Issue #29: γ (1列リスト) で Right -> Enter を挟まず選択候補を反映してポップを閉じ、
+    // 複数文節時は即座に隣文節へ移行 (γ -> β、縦棒は全体末尾を維持)
+    if (conv3.output.preeditSegments.size() > 1u) {
         const auto mvRightGamma = sendIBusKey(session, kKeyRight);
         EXPECT_TRUE(mvRightGamma.consumed);
-        EXPECT_TRUE(mvRightGamma.output.candidates.visible);
-        EXPECT_EQ(mvRightGamma.output.activeSegmentIndex, 0);
+        EXPECT_FALSE(mvRightGamma.output.candidates.visible);
+        EXPECT_TRUE(mvRightGamma.output.committedText.empty());
+        EXPECT_EQ(mvRightGamma.output.activeSegmentIndex, 1);
         const PreeditLayout lGammaR = buildPreeditLayout(mvRightGamma.output);
         EXPECT_TRUE(lGammaR.showCaret);
         EXPECT_EQ(lGammaR.cursorChar, lGammaR.totalChars);
 
-        const auto mvLeftGamma = sendIBusKey(session, kKeyLeft);
-        EXPECT_TRUE(mvLeftGamma.consumed);
-        EXPECT_TRUE(mvLeftGamma.output.candidates.visible);
-        EXPECT_EQ(mvLeftGamma.output.activeSegmentIndex, 0);
-        const PreeditLayout lGammaL = buildPreeditLayout(mvLeftGamma.output);
-        EXPECT_TRUE(lGammaL.showCaret);
-        EXPECT_EQ(lGammaL.cursorChar, lGammaL.totalChars);
-    }
-
-    // Enter で γ -> β 復帰してから Right で文節移動（単一文節時は再度 Enter で確定）
-    const auto toBeta = sendIBusKey(session, kKeyReturn);
-    EXPECT_TRUE(toBeta.consumed);
-    EXPECT_FALSE(toBeta.output.candidates.visible);
-    EXPECT_TRUE(toBeta.output.hasComposition);
-    EXPECT_TRUE(toBeta.output.committedText.empty());
-    if (toBeta.output.preeditSegments.size() > 1u) {
-        const auto mvRight = sendIBusKey(session, kKeyRight);
-        EXPECT_TRUE(mvRight.consumed);
-        EXPECT_FALSE(mvRight.output.candidates.visible);
-        EXPECT_EQ(mvRight.output.activeSegmentIndex, 1);
-        const PreeditLayout lRight = buildPreeditLayout(mvRight.output);
-        EXPECT_TRUE(lRight.showCaret);
-        EXPECT_EQ(lRight.cursorChar, lRight.totalChars);
+        // 再度 γ に入り Enter で γ -> β 復帰（Δ確定しない）も維持されること
+        const auto reGamma = sendIBusKey(session, kKeySpace);
+        EXPECT_TRUE(reGamma.output.candidates.visible);
+        const auto toBeta = sendIBusKey(session, kKeyReturn);
+        EXPECT_TRUE(toBeta.consumed);
+        EXPECT_FALSE(toBeta.output.candidates.visible);
+        EXPECT_TRUE(toBeta.output.hasComposition);
+        EXPECT_TRUE(toBeta.output.committedText.empty());
+    } else {
+        // 単一文節時は Enter で γ -> β 復帰（Δ確定しない）
+        const auto toBeta = sendIBusKey(session, kKeyReturn);
+        EXPECT_TRUE(toBeta.consumed);
+        EXPECT_FALSE(toBeta.output.candidates.visible);
+        EXPECT_TRUE(toBeta.output.hasComposition);
+        EXPECT_TRUE(toBeta.output.committedText.empty());
     }
 
     // Issue #20: IBus 経路での英語文節フォールバック候補注入＆F6..F8 貫通

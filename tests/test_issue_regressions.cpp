@@ -304,8 +304,9 @@ MOKZ_TEST(Issue3And4_ForcedCommitIndexResetAndConvertedBackSpace) {
     EXPECT_EQ(nextChar.mode, mokz::ImeMode::INPUTTING);
     EXPECT_EQ(joinPreedit(nextChar), std::string("あ"));
 
-    // リセット後、「日本語」変換状態 (β) で BackSpace ->
-    // 全体を α へ戻してコンポジション全体末尾 1 文字を削除（「にほん」、charPos=3）し未確定継続すること
+    // Issue #28: リセット後、「日本語」変換状態 (β) で BackSpace ->
+    // α へ巻き戻さず確定もせず状態 β を保持したまま末尾 1 文字を削除（「日本」、charPos=2）し、
+    // その後の Space で残り文字列「にほん」を再変換・候補展開すること
     (void)s.reset();
     for (char c : std::string_view("nihongo")) {
         (void)sendVerified(s, asciiEv(c));
@@ -313,11 +314,19 @@ MOKZ_TEST(Issue3And4_ForcedCommitIndexResetAndConvertedBackSpace) {
     (void)sendVerified(s, specialEv(mokz::KeyCode::Space));
     const auto bs = sendVerified(s, specialEv(mokz::KeyCode::BackSpace));
     EXPECT_TRUE(bs.consumed);
-    EXPECT_EQ(bs.mode, mokz::ImeMode::INPUTTING);
+    EXPECT_EQ(bs.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_FALSE(bs.candidates.visible);
     EXPECT_TRUE(bs.committedText.empty());
     EXPECT_TRUE(bs.hasComposition);
-    EXPECT_EQ(joinPreedit(bs), std::string("にほん"));
-    EXPECT_EQ(bs.charPos, 3);
+    EXPECT_EQ(joinPreedit(bs), std::string("日本"));
+    EXPECT_EQ(bs.charPos, 2);
+    EXPECT_EQ(bs.preeditCursorByte, static_cast<int>(joinPreedit(bs).size()));
+    const auto reconv = sendVerified(s, specialEv(mokz::KeyCode::Space));
+    EXPECT_TRUE(reconv.consumed);
+    EXPECT_EQ(reconv.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_TRUE(reconv.candidates.visible);
+    EXPECT_TRUE(reconv.committedText.empty());
+    EXPECT_EQ(reconv.preeditCursorByte, static_cast<int>(joinPreedit(reconv).size()));
 }
 
 // Issue #12 & #13: Ctrl+Shift での半角カタカナ非遷移と EMPTYCONTEXT でのトグルキー保護仕様

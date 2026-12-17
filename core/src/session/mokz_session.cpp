@@ -862,6 +862,135 @@ void MokzSession::moveGammaCandidateByColumnOrPage(bool moveRight) {
     syncCaretToCompositionEnd();
 }
 
+bool MokzSession::tryMoveGammaGridColumn(bool moveRight) {
+    // Issue #29: 複数列グリッド表示中（candidate_layout.hpp の computeCandidateGridLayout と完全一致）に限り
+    // グリッド内の左右列移動を行う。1列リスト時および左端列での Left / 右端列での Right は false を返し、
+    // 呼び出し側で選択候補反映＋前／次文節への直接移行 (γ -> β) を行う。
+    if (!isGridColumnNavigationActive()) {
+        return false;
+    }
+    const int count = static_cast<int>(currentSegmentCandidates_.size());
+    const int sel   = std::clamp(selectedIndex_, 0, count - 1);
+
+    const int rowsPerCol = CANDIDATE_PAGE_SIZE;
+    const int gridCap    = rowsPerCol * CANDIDATE_GRID_MAX_COLS;
+    const int gridIndex  = sel / gridCap;
+    const int gridStart  = gridIndex * gridCap;
+    const int gridEnd    = std::min(gridStart + gridCap, count);
+    const int pageCount  = gridEnd - gridStart;
+    const int cols       = std::min(CANDIDATE_GRID_MAX_COLS, (pageCount + rowsPerCol - 1) / rowsPerCol);
+    const int localSel   = sel - gridStart;
+    const int activeCol  = localSel / rowsPerCol;
+
+    if (moveRight) {
+        if (activeCol + 1 >= cols) {
+            return false;
+        }
+        selectedIndex_ = std::min(sel + rowsPerCol, gridEnd - 1);
+    } else {
+        if (activeCol <= 0) {
+            return false;
+        }
+        selectedIndex_ = std::max(sel - rowsPerCol, gridStart);
+    }
+
+    if (!isActionTriggerIndex(selectedIndex_)) {
+        applySelectedCandidateToFocused();
+    }
+    showCandidatePopup_ = !currentSegmentCandidates_.empty();
+    charCaretMode_      = showCandidatePopup_;
+    syncCaretToCompositionEnd();
+    return true;
+}
+
+void MokzSession::deleteTrailingCharInBeta() {
+    // Issue #28: 状態 β（および γ）での BackSpace 時に未変換状態 α へ巻き戻さず、
+    // 確定（Δ）もせず、状態 β を保持したままコンポジション末尾の 1 文字を削除する。
+    // 全文字削除して空になった場合のみ IDLE へ戻る。
+    tempAsciiMode_       = false;
+    showCandidatePopup_  = false;
+    charCaretMode_       = false;
+    singleKanjiExpanded_ = false;
+    preSingleKanjiWord_.clear();
+    clearGammaBackup();
+
+    if (!romajiConverter_.pending().empty()) {
+        romajiConverter_.backspace();
+        if (!rawInput_.empty()) rawInput_.pop_back();
+        if (currentSegments_.empty() && currentPreedit_.empty() && romajiConverter_.pending().empty()) {
+            resetInternal();
+            return;
+        }
+        charPos_ = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
+        syncCaretToCompositionEnd();
+        return;
+    }
+
+    if (currentSegments_.empty()) {
+        const int totalBefore = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
+        if (totalBefore > 0) {
+            KanaUtils::eraseUtf8CharAt(currentPreedit_, totalBefore - 1);
+            dualBuffer_.eraseCharAt(totalBefore - 1);
+            rawInput_.assign(dualBuffer_.rawAscii().data(), dualBuffer_.rawAscii().size());
+        }
+        if (currentPreedit_.empty() && romajiConverter_.pending().empty()) {
+            resetInternal();
+        }
+        return;
+    }
+
+    auto& lastSeg         = currentSegments_.back();
+    const int totalBefore = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
+    const int oldWordLen  = static_cast<int>(KanaUtils::countUtf8Chars(lastSeg.word));
+    const int safeStart   = std::clamp(lastSeg.startChar, 0, totalBefore);
+    const int safeEnd     = std::clamp(lastSeg.endChar, safeStart, totalBefore);
+    const int oldYomiLen  = safeEnd - safeStart;
+
+    if (oldWordLen <= 1) {
+        // 末尾文節が 1 文字のみ: 末尾文節を丸ごと削除し、対応する読み範囲も末尾から削除する
+        for (int idx = totalBefore - 1; idx >= safeStart; --idx) {
+            KanaUtils::eraseUtf8CharAt(currentPreedit_, idx);
+            dualBuffer_.eraseCharAt(idx);
+        }
+        currentSegments_.pop_back();
+    } else {
+        // 末尾文節が 2 文字以上: 先行文節と残余表記を β 状態のまま維持し、末尾 1 文字のみ削除する
+        KanaUtils::eraseUtf8CharAt(lastSeg.word, oldWordLen - 1);
+        if (oldYomiLen > 1 && safeEnd > safeStart) {
+            const int delIdx = safeEnd - 1;
+            KanaUtils::eraseUtf8CharAt(currentPreedit_, delIdx);
+            dualBuffer_.eraseCharAt(delIdx);
+            lastSeg.endChar = delIdx;
+            lastSeg.yomi = KanaUtils::substrByUtf8Char(
+                currentPreedit_, safeStart, lastSeg.endChar - safeStart);
+        }
+        lastSeg.stemYomi = lastSeg.yomi;
+        lastSeg.suffixWord.clear();
+        lastSeg.candidateIndex = 0;
+    }
+
+    rawInput_.assign(dualBuffer_.rawAscii().data(), dualBuffer_.rawAscii().size());
+
+    if (currentSegments_.empty() ||
+        (currentPreedit_.empty() && romajiConverter_.pending().empty())) {
+        resetInternal();
+        return;
+    }
+
+    currentSegmentCandidates_.clear();
+    candidateCharLengths_.clear();
+    currentCandidateIsWhole_.clear();
+    selectedIndex_       = 0;
+    focusedSegmentIndex_ = std::clamp(
+        focusedSegmentIndex_, 0, static_cast<int>(currentSegments_.size()) - 1);
+    syncForcedBoundaries();
+    charPos_         = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
+    betaTailDeleted_ = true;
+    segmentEdited_   = true;
+    currentMode_     = ImeMode::CONVERT_STAGE2;
+    syncCaretToCompositionEnd();
+}
+
 void MokzSession::closeGammaPopupToBeta(int segmentDelta) {
     if (currentSegments_.empty()) {
         showCandidatePopup_  = false;
@@ -975,7 +1104,8 @@ void MokzSession::reconvertInStage2() {
     }
 
     forcedBoundaries_.clear();
-    segmentEdited_ = false;
+    segmentEdited_   = false;
+    betaTailDeleted_ = false;
     const int totalChars = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
     charPos_ = totalChars;
 
@@ -1133,6 +1263,7 @@ void MokzSession::cancelConversionToInputting() {
     segmentEdited_       = false;
     stage1FromPending_   = false;
     singleKanjiExpanded_ = false;
+    betaTailDeleted_     = false;
     charCaretMode_       = false;
     showCandidatePopup_  = false;
     preSingleKanjiWord_.clear();
@@ -1163,7 +1294,8 @@ void MokzSession::resetInternal() {
     tempAsciiMode_           = false;
     lastCommitWasAsciiSpace_ = false;
     stage1FromPending_       = false;
-    singleKanjiExpanded_ = false;
+    singleKanjiExpanded_     = false;
+    betaTailDeleted_         = false;
     preSingleKanjiWord_.clear();
     currentMode_         = ImeMode::INPUTTING;
 }
@@ -1185,6 +1317,7 @@ void MokzSession::enterTempAsciiWithUppercase(char c) {
         segmentEdited_       = false;
         stage1FromPending_   = false;
         singleKanjiExpanded_ = false;
+        betaTailDeleted_     = false;
         charCaretMode_       = false;
         preSingleKanjiWord_.clear();
         showCandidatePopup_  = false;
@@ -1247,6 +1380,7 @@ void MokzSession::startViterbiConversion() {
     segmentEdited_       = false;
     stage1FromPending_   = false;
     singleKanjiExpanded_ = false;
+    betaTailDeleted_     = false;
     charCaretMode_       = false;
     showCandidatePopup_  = false;
     preSingleKanjiWord_.clear();
@@ -1343,9 +1477,12 @@ std::string MokzSession::commitCurrentSelection() {
 
     currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].word = chosen;
     std::string commitStr;
-    for (const auto& seg : currentSegments_) {
+    for (size_t i = 0; i < currentSegments_.size(); ++i) {
+        const auto& seg = currentSegments_[i];
         commitStr += seg.word;
-        learnSegment(seg);
+        if (!betaTailDeleted_ || i + 1 < currentSegments_.size()) {
+            learnSegment(seg);
+        }
     }
     commitStr += trailingFlushed;
     leftContext_.appendCommitted(commitStr, &runtime_.stage1());
@@ -1486,6 +1623,7 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
             currentCandidateIsWhole_.push_back(true);
             selectedIndex_      = 0;
             segmentEdited_      = true;
+            betaTailDeleted_    = false;
             stage1FromPending_  = false;
             showCandidatePopup_ = false;
             charCaretMode_      = false;
@@ -1525,7 +1663,8 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                     seg.stemYomi = seg.yomi;
                 }
             }
-            segmentEdited_ = true;
+            segmentEdited_   = true;
+            betaTailDeleted_ = false;
 
             auto it = std::find(currentSegmentCandidates_.begin(), currentSegmentCandidates_.end(), converted);
             if (it != currentSegmentCandidates_.end()) {
@@ -2015,34 +2154,7 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
         }
 
         if (isBackSpace && !hasShift && !hasCtrl && !hasAlt) {
-            // 状態 β/γ -> α:
-            // コンポジション全体を未変換状態 α へ戻したうえで、選択文節末尾ではなく
-            // コンポジション全体の末尾（一番後ろ）の 1 文字を削除し、縦棒キャレットを末尾へ配置する。
-            tempAsciiMode_ = false;
-            if (!romajiConverter_.pending().empty()) {
-                romajiConverter_.backspace();
-                if (!rawInput_.empty()) rawInput_.pop_back();
-                charPos_ = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
-                cancelConversionToInputting();
-                if (currentPreedit_.empty() && romajiConverter_.pending().empty()) {
-                    resetInternal();
-                }
-                return snapshot(true);
-            }
-
-            const int totalBefore = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
-            if (totalBefore > 0) {
-                const int delIdx = totalBefore - 1;
-                KanaUtils::eraseUtf8CharAt(currentPreedit_, delIdx);
-                dualBuffer_.eraseCharAt(delIdx);
-                rawInput_.assign(dualBuffer_.rawAscii().data(), dualBuffer_.rawAscii().size());
-            }
-            charPos_ = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
-            cancelConversionToInputting();
-            if (currentPreedit_.empty() && romajiConverter_.pending().empty()) {
-                resetInternal();
-                return snapshot(true);
-            }
+            deleteTrailingCharInBeta();
             return snapshot(true);
         }
 
@@ -2067,6 +2179,7 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
             }
             const bool keepPopup = showCandidatePopup_;
             segmentEdited_       = true;
+            betaTailDeleted_     = false;
             singleKanjiExpanded_ = false;
             preSingleKanjiWord_.clear();
             focusedSegmentIndex_ = std::clamp(
@@ -2125,9 +2238,11 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
             return snapshot(true);
         }
 
-        // 左右:
-        // - 状態 γ (showCandidatePopup_): 候補ポップアップを閉じず・文節移動もせず、
-        //   純粋な候補ナビゲーション（複数列グリッド時は列移動＋端ページ送り、1列リスト時はページ送り、γ -> γ）を行う。
+        // Issue #29 (左右):
+        // - 状態 γ (showCandidatePopup_):
+        //   * 複数列グリッド表示中はグリッド内の左右列移動を行い、左端列での Left / 右端列での Right は
+        //     選択候補を反映して Enter を挟まず前／次文節へ直接移行する（γ -> β）。
+        //   * 1 列リスト表示中は即座に選択候補を反映して前／次文節へ直接移行する（γ -> β）。
         // - 状態 β (!showCandidatePopup_): 選択文節を前後へ移動（β -> β、縦棒はコンポジション全体末尾を維持）。
         if ((isLeft || isRight) && !hasShift && !hasCtrl && !hasAlt && !currentSegments_.empty()) {
             tempAsciiMode_ = false;
@@ -2138,7 +2253,18 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                 return snapshot(true);
             }
             if (showCandidatePopup_) {
-                moveGammaCandidateByColumnOrPage(isRight);
+                if (tryMoveGammaGridColumn(isRight)) {
+                    return snapshot(true);
+                }
+                closeGammaPopupToBeta(isRight ? 1 : -1);
+                return snapshot(true);
+            }
+            if (betaTailDeleted_) {
+                focusedSegmentIndex_ = std::clamp(
+                    focusedSegmentIndex_ + (isRight ? 1 : -1),
+                    0,
+                    static_cast<int>(currentSegments_.size()) - 1);
+                syncCaretToCompositionEnd();
                 return snapshot(true);
             }
             closeGammaPopupToBeta(isRight ? 1 : -1);
@@ -2151,6 +2277,16 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                 charPos_ = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
                 flushPendingAtCursor();
                 reconvertInStage2();
+                return snapshot(true);
+            }
+            if (betaTailDeleted_) {
+                // Issue #28: 状態 β での BackSpace 削除後の Space/Down/Tab は、
+                // 残りの文字列に対して再度イベント β（再変換＋候補展開）を発火させる。
+                betaTailDeleted_ = false;
+                reconvertInStage2();
+                if (currentMode_ == ImeMode::CONVERT_STAGE2 && !currentSegments_.empty()) {
+                    enterGammaPopup();
+                }
                 return snapshot(true);
             }
             if (!currentSegmentCandidates_.empty() || !currentSegments_.empty()) {
@@ -2176,6 +2312,14 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                 charPos_ = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
                 flushPendingAtCursor();
                 reconvertInStage2();
+                return snapshot(true);
+            }
+            if (betaTailDeleted_) {
+                betaTailDeleted_ = false;
+                reconvertInStage2();
+                if (currentMode_ == ImeMode::CONVERT_STAGE2 && !currentSegments_.empty()) {
+                    enterGammaPopup();
+                }
                 return snapshot(true);
             }
             if (!currentSegmentCandidates_.empty() || !currentSegments_.empty()) {

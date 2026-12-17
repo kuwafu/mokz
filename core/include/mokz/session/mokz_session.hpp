@@ -22,7 +22,8 @@ namespace mokz {
 // Windows 変換サーバーでは、スレッド毎の EngineWorkspace を外部から注入して共有できる。
 class MokzSession {
 public:
-    static constexpr int CANDIDATE_PAGE_SIZE = 9;
+    static constexpr int CANDIDATE_PAGE_SIZE     = 9;
+    static constexpr int CANDIDATE_GRID_MAX_COLS = 4;
 
     // 専用 EngineWorkspace を内部で確保する（Fcitx5 フロントエンド等）
     explicit MokzSession(EngineRuntime& runtime);
@@ -105,6 +106,8 @@ private:
     void applySelectedCandidateToFocused();
     void enterGammaPopup();
     void moveGammaCandidateByColumnOrPage(bool moveRight);
+    bool tryMoveGammaGridColumn(bool moveRight);
+    void deleteTrailingCharInBeta();
     void closeGammaPopupToBeta(int segmentDelta);
     int segmentIndexForCursorPos(int cursorPos) const noexcept;
     void syncCursorAfterCandidateChange(int prevTotalConv) noexcept;
@@ -133,7 +136,8 @@ private:
     bool tempAsciiMode_           = false;
     bool lastCommitWasAsciiSpace_ = false;
     bool stage1FromPending_       = false;
-    bool singleKanjiExpanded_ = false;
+    bool singleKanjiExpanded_     = false;
+    bool betaTailDeleted_         = false;
     int  charPos_             = 0;
     int  cursor_char_pos_     = 0;
     int  selectedIndex_       = 0;

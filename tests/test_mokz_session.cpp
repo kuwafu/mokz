@@ -62,6 +62,7 @@ bool buildRichSyntheticModels(const std::filesystem::path& dir) {
         {"は", "は", 2, 2, 50},
         {"いい", "良い", 3, 3, 120},
         {"てんき", "天気", 1, 1, 110},
+        {"ぎりしゃ", "ギリシャ", 1, 1, 110},
         {"です", "です", 4, 4, 60},
         {"の", "の", 2, 2, 50},
         {"を", "を", 2, 2, 50},
@@ -500,25 +501,12 @@ MOKZ_TEST(RegressionSakiKaAruNaJaNaAndPunctuationSplit) {
     // 全文候補と単一文節候補の混在が廃止されていること（アクティブ文節候補に「先か？」が混ざらない）
     EXPECT_TRUE(std::find(out.candidates.items.begin(), out.candidates.items.end(), "先か？") ==
                 out.candidates.items.end());
-    // γ で Right / Left -> 窓を閉じず・文節移動もせず純粋な候補ナビゲーション (γ -> γ)
-    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
-    EXPECT_TRUE(out.candidates.visible);
-    EXPECT_EQ(out.activeSegmentIndex, 0);
-    EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
-    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));
-    EXPECT_TRUE(out.candidates.visible);
-    EXPECT_EQ(out.activeSegmentIndex, 0);
-    EXPECT_EQ(out.candidates.selectedIndex, 0);
-    EXPECT_EQ(out.preeditSegments[0].text, std::string("先か"));
-    EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
+    // Issue #29: γ (1列リスト) で Right -> Enter を挟まず選択候補を反映してポップを閉じ、
+    // 隣の文節 1 ("？") へ直接移行 (γ -> β、縦棒はコンポジション全体末尾を維持)
     const std::string chosenSeg0Word = out.preeditSegments[0].text;
-    // Enter でポップを閉じて β 復帰 (γ -> β) -> β の Right / Left で文節移動
-    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Enter));
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
     EXPECT_FALSE(out.candidates.visible);
     EXPECT_TRUE(out.committedText.empty());
-    EXPECT_EQ(out.activeSegmentIndex, 0);
-    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
-    EXPECT_FALSE(out.candidates.visible);
     EXPECT_EQ(out.activeSegmentIndex, 1);
     EXPECT_EQ(out.preeditSegments[0].text, chosenSeg0Word);
     EXPECT_EQ(out.preeditSegments[1].style, mokz::PreeditStyle::Highlight);
@@ -652,26 +640,13 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     EXPECT_EQ(out.charPos, 7);
     EXPECT_EQ(out.preeditCursorByte, 21);
 
-    // γ 中の Right / Left は窓を閉じず文節移動もせず純粋な候補ナビゲーション (γ -> γ)
+    // Issue #29: γ (1列リスト) 中の Right は Enter を挟まず選択候補を反映してポップを閉じ、
+    // 隣の文節 1 へ直接移行 (γ -> β、縦棒はコンポジション全体末尾を維持)
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
-    EXPECT_TRUE(out.candidates.visible);
-    EXPECT_EQ(out.activeSegmentIndex, 0);
-    EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
-    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));
-    EXPECT_TRUE(out.candidates.visible);
-    EXPECT_EQ(out.activeSegmentIndex, 0);
-    EXPECT_EQ(out.candidates.selectedIndex, 0);
-    EXPECT_EQ(out.preeditSegments[0].text, std::string("今日は"));
-    EXPECT_EQ(out.charPos, 7);
-    EXPECT_EQ(out.preeditCursorByte, 21);
-
-    // Enter で γ -> β 復帰してから Right で文節 1、Left で文節 0 へ移動
-    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Enter));
     EXPECT_FALSE(out.candidates.visible);
     EXPECT_TRUE(out.committedText.empty());
-    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
-    EXPECT_FALSE(out.candidates.visible);
     EXPECT_EQ(out.activeSegmentIndex, 1);
+    EXPECT_EQ(out.preeditSegments[0].text, std::string("今日は"));
     EXPECT_EQ(out.charPos, 7);
     EXPECT_EQ(out.preeditCursorByte, 21);
     EXPECT_EQ(out.preeditSegments[1].style, mokz::PreeditStyle::Highlight);
@@ -716,7 +691,7 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     EXPECT_EQ(out.charPos, 2);
     EXPECT_TRUE(out.candidates.visible);
 
-    // 5. β で BackSpace -> 全体を α へ戻してコンポジション全体末尾 1 文字を削除（「で」、charPos=1）し未確定継続
+    // 5. Issue #28: β で BackSpace -> α へ戻らず確定もせず状態 β を保持したまま末尾 1 文字を削除（「で」、charPos=1）
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
     EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
     EXPECT_EQ(out.candidates.selectedIndex, 0);
@@ -724,11 +699,13 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
 
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
     EXPECT_TRUE(out.consumed);
-    EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_FALSE(out.candidates.visible);
     EXPECT_TRUE(out.committedText.empty());
     EXPECT_TRUE(out.hasComposition);
     EXPECT_EQ(joinPreedit(out), std::string("で"));
     EXPECT_EQ(out.charPos, 1);
+    EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
     (void)session.reset();
 
     // 6. Tab / ↓ は予測候補選択（CONVERT_STAGE1）のみ行い、1回目の Space のみが自動文節変換を開始すること
@@ -822,7 +799,7 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     EXPECT_EQ(joinPreedit(out), std::string("ってどこだっけ？A"));
     (void)session.reset();
 
-    //    (b) 状態 β での BackSpace は全体を α へ戻してコンポジション全体末尾 1 文字を削除する（"あっしり"）
+    //    (b) Issue #28: 状態 β での BackSpace は α へ戻さず状態 β を保持したまま末尾 1 文字を削除する（"アッシリ"）
     for (char c : std::string("asshiria")) {
         EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
     }
@@ -832,11 +809,13 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
 
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
     EXPECT_TRUE(out.consumed);
-    EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_FALSE(out.candidates.visible);
     EXPECT_TRUE(out.committedText.empty());
     EXPECT_TRUE(out.hasComposition);
-    EXPECT_EQ(joinPreedit(out), std::string("あっしり"));
+    EXPECT_EQ(joinPreedit(out), std::string("アッシリ"));
     EXPECT_EQ(out.charPos, 4);
+    EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
     (void)session.reset();
 
     for (char c : std::string("asshiria")) {
@@ -853,8 +832,8 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     EXPECT_TRUE(joinPreedit(out).empty());
     EXPECT_FALSE(out.candidates.visible);
 
-    // 複数文節 CONVERT_STAGE2（「今日は良い天気」、文節 0「今日は」選択中）での BackSpace ->
-    // 全体を α に戻してコンポジション全体末尾 1 文字 ('き') を削除し、末尾 (charPos == 8) へ縦棒を置く
+    // Issue #28: 複数文節 CONVERT_STAGE2（「今日は良い天気」、文節 0「今日は」選択中）での BackSpace ->
+    // α へ巻き戻さず状態 β を保持したまま末尾 1 文字を削除（「今日は良い天」/ charPos == 6）し末尾キャレットを維持
     for (char c : std::string("kyouhaiitenki")) {
         EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
     }
@@ -863,11 +842,12 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     EXPECT_EQ(joinPreedit(out), std::string("今日は良い天気"));
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
     EXPECT_TRUE(out.consumed);
-    EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_FALSE(out.candidates.visible);
     EXPECT_TRUE(out.committedText.empty());
     EXPECT_TRUE(out.hasComposition);
-    EXPECT_EQ(joinPreedit(out), std::string("きょうはいいてん"));
-    EXPECT_EQ(out.charPos, 8);
+    EXPECT_EQ(joinPreedit(out), std::string("今日は良い天"));
+    EXPECT_EQ(out.charPos, 6);
     EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
     (void)session.reset();
 
@@ -1680,7 +1660,9 @@ MOKZ_TEST(Issue15GridLeftRightColumnNavigationMatchesLayout) {
         EXPECT_TRUE(session.isGridColumnNavigationActive());
         EXPECT_EQ(session.isGridColumnNavigationActive(), expectedGridExpanded(out));
 
-        // 状態 γ の単漢字グリッド表示中: Right (+9) / Left (-9) で窓を閉じずに列移動＋端ページ送り (γ -> γ)
+        // Issue #29: 状態 γ の単漢字グリッド表示中:
+        // グリッド内では Right (+9) / Left (-9) で列移動し (γ -> γ)、
+        // ページ跨ぎは PageDown / PageUp で行い、左端列での Left / 右端列での Right は選択候補を反映して β へ移行する
         out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
         EXPECT_TRUE(out.consumed);
         EXPECT_TRUE(out.candidates.visible);
@@ -1695,57 +1677,45 @@ MOKZ_TEST(Issue15GridLeftRightColumnNavigationMatchesLayout) {
         EXPECT_EQ(out.candidates.selectedIndex, 18);
         EXPECT_EQ(joinPreedit(out), out.candidates.items[18]);
 
-        // 36件超の場合は 4列目 (col 3, idx 27+row) から Right で次グリッドページ左端列同行 (36+row) へ、
-        // そこから Left で前グリッドページ右端列同行 (27+row) へ戻れること
+        // PageDown / PageUp でグリッドページを跨ぎ、グリッド内列移動が継続できること
         if (total > 38) {
-            out = session.handleKeyEvent(specialKey(mokz::KeyCode::Down));  // 19 (col 2, row 1)
-            out = session.handleKeyEvent(specialKey(mokz::KeyCode::Down));  // 20 (col 2, row 2)
+            out = session.handleKeyEvent(specialKey(mokz::KeyCode::Down));     // 19 (col 2, row 1)
+            out = session.handleKeyEvent(specialKey(mokz::KeyCode::Down));     // 20 (col 2, row 2)
             EXPECT_EQ(out.candidates.selectedIndex, 20);
-            out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right)); // 29 (page 0, col 3, row 2)
+            out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));    // 29 (page 0, col 3, row 2)
+            EXPECT_TRUE(out.candidates.visible);
             EXPECT_EQ(out.candidates.selectedIndex, 29);
-            out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right)); // 38 (page 1, col 0, row 2)
+            out = session.handleKeyEvent(specialKey(mokz::KeyCode::PageDown)); // 38 (page 1, col 0, row 2)
             EXPECT_TRUE(out.candidates.visible);
             EXPECT_TRUE(out.singleKanjiExpanded);
             EXPECT_EQ(out.candidates.selectedIndex, 38);
             EXPECT_EQ(joinPreedit(out), out.candidates.items[38]);
-            out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));  // 29 (page 0, col 3, row 2)
+            out = session.handleKeyEvent(specialKey(mokz::KeyCode::PageUp));   // 29 (page 0, col 3, row 2)
             EXPECT_TRUE(out.candidates.visible);
             EXPECT_TRUE(out.singleKanjiExpanded);
             EXPECT_EQ(out.candidates.selectedIndex, 29);
             EXPECT_EQ(joinPreedit(out), out.candidates.items[29]);
         }
 
-        for (int i = 0; i < 30; ++i) {
-            out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
-        }
-        EXPECT_TRUE(out.candidates.visible);
-        EXPECT_TRUE(out.singleKanjiExpanded);
-        EXPECT_EQ(out.candidates.selectedIndex, total - 1);
-        EXPECT_EQ(joinPreedit(out), out.candidates.items[static_cast<size_t>(total - 1)]);
-
-        const int expectedPrev = std::max(0, (total - 1) - 9);
-        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));
-        EXPECT_TRUE(out.candidates.visible);
-        EXPECT_EQ(out.candidates.selectedIndex, expectedPrev);
-
-        for (int i = 0; i < 30; ++i) {
+        // 左端列 (col 0) まで Left で戻れること
+        while (out.candidates.visible && (out.candidates.selectedIndex % 36) >= 9) {
             out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));
         }
         EXPECT_TRUE(out.candidates.visible);
-        EXPECT_EQ(out.candidates.selectedIndex, 0);
         EXPECT_TRUE(out.singleKanjiExpanded);
-        EXPECT_TRUE(session.isGridColumnNavigationActive());
+        EXPECT_TRUE((out.candidates.selectedIndex % 36) < 9);
+        const std::string chosenLeftEdge = joinPreedit(out);
 
-        // γ で Enter -> 選択候補を反映してポップを閉じ β へ戻る (γ -> β)
-        const std::string chosenKanji = joinPreedit(out);
-        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Enter));
+        // 左端列 (col 0) での Left -> 選択候補を反映してポップを閉じ β へ直接移行 (γ -> β)
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));
         EXPECT_FALSE(out.candidates.visible);
         EXPECT_FALSE(out.singleKanjiExpanded);
         EXPECT_TRUE(out.committedText.empty());
-        EXPECT_EQ(joinPreedit(out), chosenKanji);
+        EXPECT_EQ(joinPreedit(out), chosenLeftEdge);
     }
 
-    // 2. 通常変換 (CONVERT_STAGE2, >9件の "こう"): γ 中の Left/Right で窓を閉じずに 1列ページ送り／複数列グリッド列移動
+    // 2. 通常変換 (CONVERT_STAGE2, >9件の "こう"):
+    //    PageDown で複数列グリッド展開後、グリッド内列移動を行い、右端列 Right / 1列目 Left で β へ直接移行
     {
         session.reset();
         for (char c : std::string("kou")) {
@@ -1766,15 +1736,15 @@ MOKZ_TEST(Issue15GridLeftRightColumnNavigationMatchesLayout) {
         EXPECT_FALSE(session.isGridColumnNavigationActive());
         EXPECT_EQ(session.isGridColumnNavigationActive(), expectedGridExpanded(out));
 
-        // 1列表示中から Right -> 次ページ同行 (index 10) へ進み複数列グリッド展開、窓は開いたまま
-        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
+        // PageDown で 2列目 (index 10) へ進み複数列グリッド展開
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::PageDown));
         EXPECT_TRUE(out.candidates.visible);
         EXPECT_EQ(out.candidates.selectedIndex, 10);
         EXPECT_EQ(joinPreedit(out), out.candidates.items[10]);
         EXPECT_TRUE(session.isGridColumnNavigationActive());
         EXPECT_EQ(session.isGridColumnNavigationActive(), expectedGridExpanded(out));
 
-        // 複数列グリッド中で Right -> 右隣列同行 (19)、Left -> 10 -> 1 -> 0（窓を閉じずに γ -> γ 維持）
+        // 複数列グリッド中で Right -> 右隣列同行 (19)、Left -> 10 -> 1（グリッド内列移動 γ -> γ）
         out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
         EXPECT_TRUE(out.candidates.visible);
         EXPECT_EQ(out.candidates.selectedIndex, 19);
@@ -1790,11 +1760,12 @@ MOKZ_TEST(Issue15GridLeftRightColumnNavigationMatchesLayout) {
         EXPECT_FALSE(session.isGridColumnNavigationActive());
         EXPECT_EQ(session.isGridColumnNavigationActive(), expectedGridExpanded(out));
 
-        // 1列目左端でも Left は窓を閉じず先頭 0 へクランプ (γ -> γ)
+        // 1列表示に戻った状態で Left -> 選択候補を反映してポップを閉じ β へ直接移行 (γ -> β)
+        const std::string chosenKou = joinPreedit(out);
         out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));
-        EXPECT_TRUE(out.candidates.visible);
-        EXPECT_EQ(out.candidates.selectedIndex, 0);
-        EXPECT_EQ(joinPreedit(out), out.candidates.items[0]);
+        EXPECT_FALSE(out.candidates.visible);
+        EXPECT_TRUE(out.committedText.empty());
+        EXPECT_EQ(joinPreedit(out), chosenKou);
     }
 
     // 3. 予測選択 (CONVERT_STAGE1, >9件の 'k'): 2列目以降では Left/Right が列移動（確定せず）、
@@ -2394,27 +2365,13 @@ MOKZ_TEST(Issue19ConvertingCharCaretAndAutoSegmentFollow) {
     EXPECT_EQ(session.cursorCharPos(), 7);
     EXPECT_EQ(out.preeditCursorByte, 21);
 
-    // 状態 γ で Right / Left -> ポップを閉じず文節移動もせず純粋な候補ナビゲーション (γ -> γ)
+    // Issue #29: 状態 γ (1列リスト) で Right -> Enter を挟まず選択候補を反映してポップを閉じ文節 1 へ直接移行 (γ -> β)
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
-    EXPECT_TRUE(out.candidates.visible);
-    EXPECT_TRUE(session.isCharCaretMode());
-    EXPECT_EQ(out.activeSegmentIndex, 0);
-    EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
-    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));
-    EXPECT_TRUE(out.candidates.visible);
-    EXPECT_EQ(out.activeSegmentIndex, 0);
-    EXPECT_EQ(out.candidates.selectedIndex, 0);
-    EXPECT_EQ(out.preeditSegments[0].text, std::string("今日は"));
-    EXPECT_EQ(out.charPos, 7);
-    EXPECT_EQ(out.preeditCursorByte, 21);
-
-    // Enter で γ -> β 復帰してから Right で文節 1 へ移動
-    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Enter));
     EXPECT_FALSE(out.candidates.visible);
     EXPECT_FALSE(session.isCharCaretMode());
-    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
-    EXPECT_FALSE(out.candidates.visible);
+    EXPECT_TRUE(out.committedText.empty());
     EXPECT_EQ(out.activeSegmentIndex, 1);
+    EXPECT_EQ(out.preeditSegments[0].text, std::string("今日は"));
     EXPECT_EQ(out.charPos, 7);
     EXPECT_EQ(out.preeditCursorByte, 21);
     EXPECT_EQ(out.preeditSegments[1].style, mokz::PreeditStyle::Highlight);
@@ -2449,15 +2406,19 @@ MOKZ_TEST(Issue19ConvertingCharCaretAndAutoSegmentFollow) {
         EXPECT_EQ(out.preeditCursorByte, static_cast<int>(leftPre.size()));
     }
 
-    // 状態 β での BackSpace: 全体を α に戻してコンポジション全体末尾 1 文字 ('き') を削除し、
-    // 末尾 (charPos == 8) に縦棒を置く (β -> α)
+    // Issue #28: 状態 β での BackSpace: α へ戻さず状態 β を保持したまま末尾 1 文字 ('気') を削除し、
+    // 縦棒キャレットを全体末尾 (6文字) に維持する (β -> β)
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
     EXPECT_TRUE(out.consumed);
-    EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_FALSE(out.candidates.visible);
     EXPECT_TRUE(out.hasComposition);
     EXPECT_TRUE(out.committedText.empty());
-    EXPECT_EQ(joinPreedit(out), std::string("きょうはいいてん"));
-    EXPECT_EQ(out.charPos, 8);
+    EXPECT_EQ(out.preeditSegments[0].text, std::string("今日は"));
+    EXPECT_EQ(out.preeditSegments[1].text, chosenSeg1Word);
+    EXPECT_EQ(out.preeditSegments[2].text, std::string("天"));
+    EXPECT_EQ(out.charPos, 6);
+    EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
     EXPECT_FALSE(session.isCharCaretMode());
 
     // 状態 β での Enter (全文確定: β -> Δ)
@@ -2472,7 +2433,7 @@ MOKZ_TEST(Issue19ConvertingCharCaretAndAutoSegmentFollow) {
     EXPECT_EQ(out.committedText, std::string("今日は良い天気"));
     EXPECT_FALSE(out.hasComposition);
 
-    // Issue #25: 文節 2 ("天気") を選択した状態で BackSpace -> 全体を α に戻し文節 2 末尾 ('き') を削除 (charPos == 8)
+    // Issue #28: 文節 2 ("天気") を選択した状態で BackSpace -> β 保持のまま末尾 1 文字削除 ("今日は良い天", charPos == 6)
     for (char c : std::string("kyouhaiitenki")) {
         EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
     }
@@ -2482,11 +2443,13 @@ MOKZ_TEST(Issue19ConvertingCharCaretAndAutoSegmentFollow) {
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
     EXPECT_EQ(out.activeSegmentIndex, 2);
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
-    EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_FALSE(out.candidates.visible);
     EXPECT_TRUE(out.committedText.empty());
     EXPECT_TRUE(out.hasComposition);
-    EXPECT_EQ(joinPreedit(out), std::string("きょうはいいてん"));
-    EXPECT_EQ(out.charPos, 8);
+    EXPECT_EQ(joinPreedit(out), std::string("今日は良い天"));
+    EXPECT_EQ(out.charPos, 6);
+    EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
 
     std::filesystem::remove_all(synthDir, ec);
 }
@@ -3039,23 +3002,18 @@ MOKZ_TEST(Issue19Phase3PreservesFocusedSegmentWithEndCaret) {
         EXPECT_EQ(out.charPos, static_cast<int>(mokz::KanaUtils::countUtf8Chars(pre)));
         EXPECT_EQ(out.preeditCursorByte, static_cast<int>(pre.size()));
     }
-    // γ で Right / Left -> 窓を閉じず文節 0 を維持、Enter で β 復帰後に Right で文節 1 ("説明の") へ移動
-    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
-    EXPECT_TRUE(out.candidates.visible);
-    EXPECT_EQ(out.activeSegmentIndex, 0);
-    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));
-    EXPECT_TRUE(out.candidates.visible);
-    EXPECT_EQ(out.activeSegmentIndex, 0);
-    EXPECT_EQ(out.candidates.selectedIndex, 0);
-    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Enter));
-    EXPECT_FALSE(out.candidates.visible);
+    // Issue #29: γ (1列リスト) で Right -> Enter を挟まず選択候補を反映してポップを閉じ文節 1 ("説明の") へ直接移行
+    const std::string chosenSeg0 = out.preeditSegments[0].text;
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
     EXPECT_FALSE(out.candidates.visible);
+    EXPECT_TRUE(out.committedText.empty());
     EXPECT_EQ(out.activeSegmentIndex, 1);
+    EXPECT_EQ(out.preeditSegments[0].text, chosenSeg0);
     EXPECT_EQ(out.preeditSegments[1].style, mokz::PreeditStyle::Highlight);
     {
         const std::string pre = joinPreedit(out);
         EXPECT_EQ(out.charPos, static_cast<int>(mokz::KanaUtils::countUtf8Chars(pre)));
+        EXPECT_EQ(out.preeditCursorByte, static_cast<int>(pre.size()));
     }
 
     // 2. 状態 β で文節 1（中間文節 "説明の"）を選択した状態で Space を押して状態 γ 突入
@@ -3081,14 +3039,10 @@ MOKZ_TEST(Issue19Phase3PreservesFocusedSegmentWithEndCaret) {
         EXPECT_EQ(out.charPos, static_cast<int>(mokz::KanaUtils::countUtf8Chars(pre)));
         EXPECT_EQ(out.preeditCursorByte, static_cast<int>(pre.size()));
 
-        // γ で Left -> 窓を閉じず文節 1 を維持 (γ -> γ)、Enter (γ -> β) 後に Left で文節 0 へ移動
-        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));
-        EXPECT_TRUE(out.candidates.visible);
-        EXPECT_EQ(out.activeSegmentIndex, 1);
-        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Enter));
-        EXPECT_FALSE(out.candidates.visible);
+        // Issue #29: γ (1列リスト) で Left -> Enter を挟まず選択候補を反映してポップを閉じ文節 0 へ直接移行 (γ -> β)
         out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));
         EXPECT_FALSE(out.candidates.visible);
+        EXPECT_TRUE(out.committedText.empty());
         EXPECT_EQ(out.activeSegmentIndex, 0);
         EXPECT_EQ(out.preeditSegments[0].style, mokz::PreeditStyle::Highlight);
         const std::string afterLeft = joinPreedit(out);
@@ -3559,53 +3513,61 @@ MOKZ_TEST(Issue25StateTransitionsCaretBackSpaceAndAltBoundary) {
         EXPECT_EQ(out.activeSegmentIndex, 0);
         expectCaretAtCompositionEnd(out);
 
-        // β で非末尾文節 (seg 0: "きょうは") 選択中の BackSpace ->
-        // 選択文節末尾ではなくコンポジション全体末尾 ('き') を削除し、末尾 (charPos == 8) に縦棒を置いて α へ戻る
+        // Issue #28: β で非末尾文節 (seg 0: "今日は") 選択中の BackSpace ->
+        // α へ巻き戻さず確定もせず状態 β を保持したまま末尾 1 文字 ('気') を削除 ("今日は良い天", charPos == 6)
         out = sendChecked(specialKey(mokz::KeyCode::BackSpace));
-        EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_FALSE(out.candidates.visible);
         EXPECT_TRUE(out.committedText.empty());
         EXPECT_TRUE(out.hasComposition);
-        EXPECT_EQ(joinPreedit(out), std::string("きょうはいいてん"));
-        EXPECT_EQ(out.charPos, 8);
-        EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
-        // 末尾位置から連続 BackSpace・文字入力 ("nki")・再変換が破綻なく継続できること
+        EXPECT_EQ(joinPreedit(out), std::string("今日は良い天"));
+        expectCaretAtCompositionEnd(out);
+        // 連続 BackSpace で末尾 1 文字文節 ('天') が削除されても状態 β を維持 ("今日は良い", charPos == 5)
         out = sendChecked(specialKey(mokz::KeyCode::BackSpace));
-        EXPECT_EQ(joinPreedit(out), std::string("きょうはいいて"));
-        EXPECT_EQ(out.charPos, 7);
-        out = typeRaw("nki");
-        EXPECT_EQ(joinPreedit(out), std::string("きょうはいいてんき"));
-        EXPECT_EQ(out.charPos, 9);
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_FALSE(out.candidates.visible);
+        EXPECT_EQ(joinPreedit(out), std::string("今日は良い"));
+        expectCaretAtCompositionEnd(out);
+        // そのまま Space で残り文字列に対して再度イベント β（再変換・候補展開）が発火すること
         out = sendChecked(specialKey(mokz::KeyCode::Space));
         EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
-        EXPECT_EQ(joinPreedit(out), std::string("今日は良い天気"));
+        EXPECT_TRUE(out.candidates.visible);
+        EXPECT_TRUE(out.committedText.empty());
         expectCaretAtCompositionEnd(out);
 
-        // β で中間文節 (seg 1: "いい") 選択中の BackSpace -> 全体末尾 ('き') を削除し charPos == 8
+        // β で中間文節 (seg 1: "良い") 選択中の BackSpace -> β 保持のまま末尾 1 文字削除
+        session.reset();
+        (void)typeRaw("kyouhaiitenki");
+        out = sendChecked(specialKey(mokz::KeyCode::Space));
         out = sendChecked(specialKey(mokz::KeyCode::Right));
         EXPECT_EQ(out.activeSegmentIndex, 1);
         out = sendChecked(specialKey(mokz::KeyCode::BackSpace));
-        EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
-        EXPECT_EQ(joinPreedit(out), std::string("きょうはいいてん"));
-        EXPECT_EQ(out.charPos, 8);
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_FALSE(out.candidates.visible);
+        EXPECT_EQ(joinPreedit(out), std::string("今日は良い天"));
+        expectCaretAtCompositionEnd(out);
 
         // 状態 γ (候補ポップ表示中、seg 0 選択中) での BackSpace ->
-        // ポップを閉じて α へ戻し、コンポジション全体末尾 1 文字を削除して末尾キャレットを置く
-        out = typeRaw("ki");
+        // ポップを閉じて状態 β を保持したまま末尾 1 文字を削除し、縦棒キャレットを末尾に維持
+        session.reset();
+        (void)typeRaw("kyouhaiitenki");
         out = sendChecked(specialKey(mokz::KeyCode::Space)); // β
         out = sendChecked(specialKey(mokz::KeyCode::Down));  // γ (seg 0)
         EXPECT_TRUE(out.candidates.visible);
         EXPECT_EQ(out.activeSegmentIndex, 0);
         expectCaretAtCompositionEnd(out);
         out = sendChecked(specialKey(mokz::KeyCode::BackSpace));
-        EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_FALSE(out.candidates.visible);
         EXPECT_TRUE(out.committedText.empty());
         EXPECT_TRUE(out.hasComposition);
-        EXPECT_EQ(joinPreedit(out), std::string("きょうはいいてん"));
-        EXPECT_EQ(out.charPos, 8);
-        EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
-        out = typeRaw("ki");
+        EXPECT_EQ(out.preeditSegments[2].text, std::string("天"));
+        expectCaretAtCompositionEnd(out);
+        // 削除後の Space で再変換・候補展開が発火すること
         out = sendChecked(specialKey(mokz::KeyCode::Space));
-        EXPECT_EQ(joinPreedit(out), std::string("今日は良い天気"));
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_TRUE(out.candidates.visible);
+        expectCaretAtCompositionEnd(out);
 
         // β で新規文字入力 -> 現在変換を全文確定 (β -> Δ) + 新規 α 開始
         session.reset();
@@ -3657,33 +3619,17 @@ MOKZ_TEST(Issue25StateTransitionsCaretBackSpaceAndAltBoundary) {
         EXPECT_EQ(out.preeditSegments[0].text, std::string("京は"));
         expectCaretAtCompositionEnd(out);
 
-        // β で Right -> seg 1 ("良い")、Down で γ -> "好い" 選択:
-        // γ 中の Left / Right は窓を閉じず文節移動もしない (γ -> γ)
+        // Issue #29: β で Right -> seg 1 ("良い")、Down で γ -> "好い" 選択:
+        // 1列リスト表示中の γ で Left を押すと Enter を挟まず "好い" を反映して seg 0 へ直接移行 (γ -> β)
         out = sendChecked(specialKey(mokz::KeyCode::Right));
         EXPECT_EQ(out.activeSegmentIndex, 1);
         out = sendChecked(specialKey(mokz::KeyCode::Down));
         EXPECT_TRUE(out.candidates.visible);
         EXPECT_EQ(out.preeditSegments[1].text, std::string("好い"));
-        expectCaretAtCompositionEnd(out);
-        out = sendChecked(specialKey(mokz::KeyCode::Right));
-        EXPECT_TRUE(out.candidates.visible);
-        EXPECT_EQ(out.activeSegmentIndex, 1);
         expectCaretAtCompositionEnd(out);
         out = sendChecked(specialKey(mokz::KeyCode::Left));
-        EXPECT_TRUE(out.candidates.visible);
-        EXPECT_EQ(out.activeSegmentIndex, 1);
-        EXPECT_EQ(out.candidates.selectedIndex, 0);
-        expectCaretAtCompositionEnd(out);
-        // 再度 Down で "好い" を選び、Enter (γ -> β) 後に Left (β -> β) で seg 0 へ移動
-        out = sendChecked(specialKey(mokz::KeyCode::Down));
-        EXPECT_EQ(out.preeditSegments[1].text, std::string("好い"));
-        out = sendChecked(specialKey(mokz::KeyCode::Enter));
         EXPECT_FALSE(out.candidates.visible);
         EXPECT_TRUE(out.committedText.empty());
-        EXPECT_EQ(out.activeSegmentIndex, 1);
-        EXPECT_EQ(out.preeditSegments[1].text, std::string("好い"));
-        out = sendChecked(specialKey(mokz::KeyCode::Left));
-        EXPECT_FALSE(out.candidates.visible);
         EXPECT_EQ(out.activeSegmentIndex, 0);
         EXPECT_EQ(out.preeditSegments[1].text, std::string("好い"));
         expectCaretAtCompositionEnd(out);
@@ -3811,6 +3757,388 @@ MOKZ_TEST(Issue25StateTransitionsCaretBackSpaceAndAltBoundary) {
             out = sendChecked(specialKey(mokz::KeyCode::Enter));
             EXPECT_FALSE(out.hasComposition);
             EXPECT_EQ(out.committedText, std::string("教会"));
+        }
+    }
+
+    std::filesystem::remove_all(synthDir, ec);
+}
+
+// Issue #28: 状態 β での BackSpace 時に α へ巻き戻さず・確定もせず β 保持のまま末尾 1 文字削除し、
+// 空で IDLE・Space 押下で残り文字列に対してイベント β（再変換・候補展開）を発火させる回帰テスト
+MOKZ_TEST(Issue28StateBetaBackSpaceKeepsBetaAndSpaceRevertsRemaining) {
+    const auto synthDir = std::filesystem::temp_directory_path() / "mokz_test_issue28_beta_bs";
+    std::error_code ec;
+    std::filesystem::remove_all(synthDir, ec);
+    EXPECT_TRUE(buildRichSyntheticModels(synthDir));
+
+    mokz::EngineRuntime runtime;
+    EXPECT_TRUE(runtime.init(synthDir, synthDir / "user"));
+    mokz::MokzSession session(runtime);
+
+    auto sendChecked = [&](const mokz::KeyEvent& ev) {
+        const bool pred = session.wouldConsume(ev);
+        auto out = session.handleKeyEvent(ev);
+        EXPECT_EQ(out.consumed, pred);
+        return out;
+    };
+    auto typeRaw = [&](std::string_view s) {
+        mokz::SessionOutput last;
+        for (char c : s) {
+            last = sendChecked(asciiKey(c));
+        }
+        return last;
+    };
+    auto expectCaretAtEnd = [](const mokz::SessionOutput& out) {
+        const std::string full = joinPreedit(out);
+        EXPECT_EQ(out.charPos, static_cast<int>(mokz::KanaUtils::countUtf8Chars(full)));
+        EXPECT_EQ(out.preeditCursorByte, static_cast<int>(full.size()));
+    };
+
+    // 1. 単一文節 ("きょうは" -> "今日は"): β で BackSpace -> β 保持のまま "今日" -> Space で "きょう" を再変換・候補展開
+    {
+        session.reset();
+        (void)typeRaw("kyouha");
+        auto out = sendChecked(specialKey(mokz::KeyCode::Space));
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_FALSE(out.candidates.visible);
+        EXPECT_EQ(joinPreedit(out), std::string("今日は"));
+        expectCaretAtEnd(out);
+
+        out = sendChecked(specialKey(mokz::KeyCode::BackSpace));
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_FALSE(out.candidates.visible);
+        EXPECT_TRUE(out.hasComposition);
+        EXPECT_TRUE(out.committedText.empty());
+        EXPECT_EQ(joinPreedit(out), std::string("今日"));
+        expectCaretAtEnd(out);
+
+        // 削除後に Space -> 残りの文字列 ("きょう") に対して再度イベント β（再変換・候補展開）が発火
+        out = sendChecked(specialKey(mokz::KeyCode::Space));
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_TRUE(out.candidates.visible);
+        EXPECT_TRUE(out.committedText.empty());
+        EXPECT_TRUE(std::find(out.candidates.items.begin(), out.candidates.items.end(), "今日は") ==
+                    out.candidates.items.end());
+        EXPECT_TRUE(std::find(out.candidates.items.begin(), out.candidates.items.end(), "今日") !=
+                    out.candidates.items.end());
+        EXPECT_TRUE(std::find(out.candidates.items.begin(), out.candidates.items.end(), "京") !=
+                    out.candidates.items.end());
+        expectCaretAtEnd(out);
+
+        // γ で Enter -> β 復帰（Δ確定しない）、再度 Enter -> Δ確定
+        const std::string selectedWord = joinPreedit(out);
+        out = sendChecked(specialKey(mokz::KeyCode::Enter));
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_FALSE(out.candidates.visible);
+        EXPECT_TRUE(out.committedText.empty());
+        expectCaretAtEnd(out);
+
+        out = sendChecked(specialKey(mokz::KeyCode::Enter));
+        EXPECT_FALSE(out.hasComposition);
+        EXPECT_EQ(out.committedText, selectedWord);
+    }
+
+    // 2. 連続 BackSpace で全文字削除 -> 空になった時点で IDLE へ戻る
+    {
+        session.reset();
+        (void)typeRaw("kyouha");
+        auto out = sendChecked(specialKey(mokz::KeyCode::Space));
+        EXPECT_EQ(joinPreedit(out), std::string("今日は"));
+
+        out = sendChecked(specialKey(mokz::KeyCode::BackSpace)); // "今日" (β)
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_FALSE(out.candidates.visible);
+        EXPECT_EQ(joinPreedit(out), std::string("今日"));
+        expectCaretAtEnd(out);
+
+        out = sendChecked(specialKey(mokz::KeyCode::BackSpace)); // "今" (β)
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_FALSE(out.candidates.visible);
+        EXPECT_EQ(joinPreedit(out), std::string("今"));
+        expectCaretAtEnd(out);
+
+        out = sendChecked(specialKey(mokz::KeyCode::BackSpace)); // IDLE
+        EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+        EXPECT_FALSE(out.hasComposition);
+        EXPECT_TRUE(out.committedText.empty());
+        EXPECT_TRUE(joinPreedit(out).empty());
+    }
+
+    // 3. 複数文節 ("きょうはいいてんき" -> ["今日は", "良い", "天気"]):
+    //    β で BackSpace を押しても先行文節がひらがなへ巻き戻らず β を維持し、
+    //    末尾文節削除後に Space で残り文字列を再変換・候補展開すること
+    {
+        session.reset();
+        (void)typeRaw("kyouhaiitenki");
+        auto out = sendChecked(specialKey(mokz::KeyCode::Space));
+        EXPECT_EQ(out.preeditSegments.size(), size_t{3});
+        EXPECT_EQ(joinPreedit(out), std::string("今日は良い天気"));
+
+        out = sendChecked(specialKey(mokz::KeyCode::BackSpace));
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_FALSE(out.candidates.visible);
+        EXPECT_TRUE(out.committedText.empty());
+        EXPECT_EQ(out.preeditSegments.size(), size_t{3});
+        EXPECT_EQ(out.preeditSegments[0].text, std::string("今日は"));
+        EXPECT_EQ(out.preeditSegments[1].text, std::string("良い"));
+        EXPECT_EQ(out.preeditSegments[2].text, std::string("天"));
+        expectCaretAtEnd(out);
+
+        out = sendChecked(specialKey(mokz::KeyCode::BackSpace));
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_FALSE(out.candidates.visible);
+        EXPECT_EQ(out.preeditSegments.size(), size_t{2});
+        EXPECT_EQ(out.preeditSegments[0].text, std::string("今日は"));
+        EXPECT_EQ(out.preeditSegments[1].text, std::string("良い"));
+        expectCaretAtEnd(out);
+
+        out = sendChecked(specialKey(mokz::KeyCode::Space));
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_TRUE(out.candidates.visible);
+        EXPECT_TRUE(out.committedText.empty());
+        EXPECT_EQ(out.preeditSegments.size(), size_t{2});
+        expectCaretAtEnd(out);
+    }
+
+    std::filesystem::remove_all(synthDir, ec);
+}
+
+// Issue #29: 状態 γ で Enter を挟まず横矢印キー (Left / Right) で直接前後文節へ移行でき、
+// 複数列グリッド表示中はグリッド内左右列移動を行いつつ左端列 Left / 右端列 Right で前後文節へ移行する回帰テスト
+MOKZ_TEST(Issue29StateGammaHorizontalArrowsDirectSegmentAndGridEdges) {
+    const auto synthDir = std::filesystem::temp_directory_path() / "mokz_test_issue29_gamma_arrows";
+    std::error_code ec;
+    std::filesystem::remove_all(synthDir, ec);
+    EXPECT_TRUE(buildRichSyntheticModels(synthDir));
+
+    mokz::EngineRuntime runtime;
+    EXPECT_TRUE(runtime.init(synthDir, synthDir / "user"));
+    mokz::MokzSession session(runtime);
+
+    auto sendChecked = [&](const mokz::KeyEvent& ev) {
+        const bool pred = session.wouldConsume(ev);
+        auto out = session.handleKeyEvent(ev);
+        EXPECT_EQ(out.consumed, pred);
+        return out;
+    };
+    auto typeRaw = [&](std::string_view s) {
+        mokz::SessionOutput last;
+        for (char c : s) {
+            last = sendChecked(asciiKey(c));
+        }
+        return last;
+    };
+    auto expectCaretAtEnd = [](const mokz::SessionOutput& out) {
+        const std::string full = joinPreedit(out);
+        EXPECT_EQ(out.charPos, static_cast<int>(mokz::KanaUtils::countUtf8Chars(full)));
+        EXPECT_EQ(out.preeditCursorByte, static_cast<int>(full.size()));
+    };
+
+    // 1. 1列リスト表示中の γ: Enter を挟まず Right / Left で選択候補を反映し即座に次／前文節へ移行
+    {
+        session.reset();
+        (void)typeRaw("kyouhaiitenki");
+        auto out = sendChecked(specialKey(mokz::KeyCode::Space)); // β: ["今日は", "良い", "天気"]
+        EXPECT_EQ(out.preeditSegments.size(), size_t{3});
+        EXPECT_EQ(out.activeSegmentIndex, 0);
+
+        out = sendChecked(specialKey(mokz::KeyCode::Down)); // γ: seg 0 -> "京は"
+        EXPECT_TRUE(out.candidates.visible);
+        EXPECT_FALSE(session.isGridColumnNavigationActive());
+        EXPECT_EQ(out.preeditSegments[0].text, std::string("京は"));
+
+        // Enter を挟まず Right -> seg 0 に "京は" を反映して即座に seg 1 ("良い") へ移行 (γ -> β)
+        out = sendChecked(specialKey(mokz::KeyCode::Right));
+        EXPECT_FALSE(out.candidates.visible);
+        EXPECT_TRUE(out.committedText.empty());
+        EXPECT_EQ(out.activeSegmentIndex, 1);
+        EXPECT_EQ(out.preeditSegments[0].text, std::string("京は"));
+        EXPECT_EQ(out.preeditSegments[1].style, mokz::PreeditStyle::Highlight);
+        expectCaretAtEnd(out);
+
+        // seg 1 で γ -> 次候補選択後、Enter を挟まず Right -> seg 2 ("天気") へ直接移行
+        out = sendChecked(specialKey(mokz::KeyCode::Down));
+        EXPECT_TRUE(out.candidates.visible);
+        const std::string chosenSeg1 = out.preeditSegments[1].text;
+        EXPECT_TRUE(chosenSeg1 != "良い");
+        out = sendChecked(specialKey(mokz::KeyCode::Right));
+        EXPECT_FALSE(out.candidates.visible);
+        EXPECT_EQ(out.activeSegmentIndex, 2);
+        EXPECT_EQ(out.preeditSegments[1].text, chosenSeg1);
+        expectCaretAtEnd(out);
+
+        // seg 2 で γ -> Left で Enter を挟まず seg 1 へ直接移行
+        out = sendChecked(specialKey(mokz::KeyCode::Down));
+        EXPECT_TRUE(out.candidates.visible);
+        const std::string chosenSeg2 = out.preeditSegments[2].text;
+        out = sendChecked(specialKey(mokz::KeyCode::Left));
+        EXPECT_FALSE(out.candidates.visible);
+        EXPECT_EQ(out.activeSegmentIndex, 1);
+        EXPECT_EQ(out.preeditSegments[2].text, chosenSeg2);
+        expectCaretAtEnd(out);
+    }
+
+    // 2. 複数列グリッド表示中（通常多候補グリッド: ["今日は", "ぎりしゃ" (49件超), "天気"]）:
+    //    グリッド内では列移動し、右端列の Right で次文節へ、左端からの Left で前文節へ直接移行
+    {
+        session.reset();
+        (void)typeRaw("kyouhagirishatenki");
+        auto out = sendChecked(specialKey(mokz::KeyCode::Space)); // β
+        int symSegIdx = -1;
+        for (size_t i = 0; i < out.preeditSegments.size(); ++i) {
+            if (out.preeditSegments[i].text == "ギリシャ" || out.preeditSegments[i].text == "ぎりしゃ" ||
+                out.preeditSegments[i].text == "α") {
+                symSegIdx = static_cast<int>(i);
+                break;
+            }
+        }
+        EXPECT_TRUE(symSegIdx > 0 && symSegIdx + 1 < static_cast<int>(out.preeditSegments.size()));
+
+        if (symSegIdx > 0 && symSegIdx + 1 < static_cast<int>(out.preeditSegments.size())) {
+            for (int step = 0; step < 8 && out.activeSegmentIndex < symSegIdx; ++step) {
+                out = sendChecked(specialKey(mokz::KeyCode::Right));
+            }
+            EXPECT_EQ(out.activeSegmentIndex, symSegIdx);
+
+            // Space -> γ (1列目), PageDown -> 2列目 (index 10) で複数列グリッド展開
+            out = sendChecked(specialKey(mokz::KeyCode::Space));
+            EXPECT_TRUE(out.candidates.visible);
+            const int total = static_cast<int>(out.candidates.items.size());
+            EXPECT_TRUE(total >= 36);
+            out = sendChecked(specialKey(mokz::KeyCode::PageDown));
+            EXPECT_TRUE(session.isGridColumnNavigationActive());
+            EXPECT_EQ(out.candidates.selectedIndex, 10);
+
+            // グリッド内 Right -> col 2 (index 19) -> col 3 (index 28, 右端列, γ 維持)
+            out = sendChecked(specialKey(mokz::KeyCode::Right));
+            EXPECT_TRUE(out.candidates.visible);
+            EXPECT_EQ(out.activeSegmentIndex, symSegIdx);
+            EXPECT_EQ(out.candidates.selectedIndex, 19);
+
+            out = sendChecked(specialKey(mokz::KeyCode::Right));
+            EXPECT_TRUE(out.candidates.visible);
+            EXPECT_EQ(out.activeSegmentIndex, symSegIdx);
+            EXPECT_EQ(out.candidates.selectedIndex, 28);
+
+            // 右端列 (col 3) での Right -> 選択候補を反映して次文節 (symSegIdx + 1) へ直接移行
+            const std::string chosenRight = out.preeditSegments[static_cast<size_t>(symSegIdx)].text;
+            out = sendChecked(specialKey(mokz::KeyCode::Right));
+            EXPECT_FALSE(out.candidates.visible);
+            EXPECT_TRUE(out.committedText.empty());
+            EXPECT_EQ(out.activeSegmentIndex, symSegIdx + 1);
+            EXPECT_EQ(out.preeditSegments[static_cast<size_t>(symSegIdx)].text, chosenRight);
+            expectCaretAtEnd(out);
+
+            // symSegIdx へ戻り、グリッド内 Left (col 1 -> col 0) のあと左端 Left で前文節 (symSegIdx - 1) へ直接移行
+            out = sendChecked(specialKey(mokz::KeyCode::Left));
+            EXPECT_EQ(out.activeSegmentIndex, symSegIdx);
+            out = sendChecked(specialKey(mokz::KeyCode::Space));
+            out = sendChecked(specialKey(mokz::KeyCode::PageDown)); // index 10+ (col 1)
+            EXPECT_TRUE(session.isGridColumnNavigationActive());
+            const int col1Idx = out.candidates.selectedIndex;
+            out = sendChecked(specialKey(mokz::KeyCode::Left));     // col 0
+            EXPECT_TRUE(out.candidates.visible);
+            EXPECT_EQ(out.activeSegmentIndex, symSegIdx);
+            EXPECT_EQ(out.candidates.selectedIndex, col1Idx - 9);
+            const std::string chosenLeft = out.preeditSegments[static_cast<size_t>(symSegIdx)].text;
+            out = sendChecked(specialKey(mokz::KeyCode::Left));     // 前文節へ直接移行
+            EXPECT_FALSE(out.candidates.visible);
+            EXPECT_TRUE(out.committedText.empty());
+            EXPECT_EQ(out.activeSegmentIndex, symSegIdx - 1);
+            EXPECT_EQ(out.preeditSegments[static_cast<size_t>(symSegIdx)].text, chosenLeft);
+            expectCaretAtEnd(out);
+        }
+    }
+
+    // 3. 単漢字複数列グリッド表示中 (["今日は", "候0", "天気"]):
+    //    単漢字展開グリッド内で左右列移動しつつ、左端列 (col 0) の Left で前文節へ、
+    //    右端列の Right で次文節へ直接移行すること
+    {
+        session.reset();
+        (void)typeRaw("kyouhakoutenki");
+        auto out = sendChecked(specialKey(mokz::KeyCode::Space)); // β
+        int kouSegIdx = -1;
+        for (size_t i = 0; i < out.preeditSegments.size(); ++i) {
+            if (out.preeditSegments[i].text == "候0") {
+                kouSegIdx = static_cast<int>(i);
+                break;
+            }
+        }
+        EXPECT_TRUE(kouSegIdx > 0 && kouSegIdx + 1 < static_cast<int>(out.preeditSegments.size()));
+
+        if (kouSegIdx > 0 && kouSegIdx + 1 < static_cast<int>(out.preeditSegments.size())) {
+            for (int step = 0; step < 8 && out.activeSegmentIndex < kouSegIdx; ++step) {
+                out = sendChecked(specialKey(mokz::KeyCode::Right));
+            }
+            EXPECT_EQ(out.activeSegmentIndex, kouSegIdx);
+
+            auto openSingleKanjiGrid = [&]() -> mokz::SessionOutput {
+                auto g = sendChecked(specialKey(mokz::KeyCode::Space)); // γ
+                int triggerIdx = -1;
+                for (size_t i = 0; i < g.candidates.items.size(); ++i) {
+                    if (g.candidates.items[i] == mokz::CandidateBuilder::kSingleKanjiTriggerLabel) {
+                        triggerIdx = static_cast<int>(i);
+                        break;
+                    }
+                }
+                EXPECT_TRUE(triggerIdx >= 0);
+                if (triggerIdx >= 0) {
+                    g = session.selectCandidate(triggerIdx);
+                }
+                return g;
+            };
+
+            // (a) col 0 -> col 1 -> col 0 -> 左端列 Left で前文節 (kouSegIdx - 1) へ直接移行
+            out = openSingleKanjiGrid();
+            EXPECT_TRUE(out.singleKanjiExpanded);
+            EXPECT_TRUE(session.isGridColumnNavigationActive());
+            EXPECT_EQ(out.candidates.selectedIndex, 0);
+
+            out = sendChecked(specialKey(mokz::KeyCode::Right));
+            EXPECT_TRUE(out.candidates.visible);
+            EXPECT_TRUE(out.singleKanjiExpanded);
+            EXPECT_EQ(out.candidates.selectedIndex, 9);
+            EXPECT_EQ(out.activeSegmentIndex, kouSegIdx);
+
+            out = sendChecked(specialKey(mokz::KeyCode::Left));
+            EXPECT_TRUE(out.candidates.visible);
+            EXPECT_TRUE(out.singleKanjiExpanded);
+            EXPECT_EQ(out.candidates.selectedIndex, 0);
+            EXPECT_EQ(out.activeSegmentIndex, kouSegIdx);
+
+            const std::string chosenLeftSingle = out.candidates.items[0];
+            out = sendChecked(specialKey(mokz::KeyCode::Left));
+            EXPECT_FALSE(out.candidates.visible);
+            EXPECT_FALSE(out.singleKanjiExpanded);
+            EXPECT_TRUE(out.committedText.empty());
+            EXPECT_EQ(out.activeSegmentIndex, kouSegIdx - 1);
+            EXPECT_EQ(out.preeditSegments[static_cast<size_t>(kouSegIdx)].text, chosenLeftSingle);
+            expectCaretAtEnd(out);
+
+            // (b) 右端列まで Right で進み、右端列での Right で次文節 (kouSegIdx + 1) へ直接移行
+            out = sendChecked(specialKey(mokz::KeyCode::Right)); // kouSegIdx へ戻る
+            EXPECT_EQ(out.activeSegmentIndex, kouSegIdx);
+            out = openSingleKanjiGrid();
+            EXPECT_TRUE(out.singleKanjiExpanded);
+            const int total     = static_cast<int>(out.candidates.items.size());
+            const int pageCount = std::min(total, 36);
+            const int cols      = std::min(4, (pageCount + 8) / 9);
+            EXPECT_TRUE(cols >= 2);
+            for (int c = 1; c < cols; ++c) {
+                out = sendChecked(specialKey(mokz::KeyCode::Right));
+                EXPECT_TRUE(out.candidates.visible);
+                EXPECT_TRUE(out.singleKanjiExpanded);
+                EXPECT_EQ(out.activeSegmentIndex, kouSegIdx);
+                EXPECT_EQ(out.candidates.selectedIndex, c * 9);
+            }
+            const std::string chosenRightSingle = out.preeditSegments[static_cast<size_t>(kouSegIdx)].text;
+            out = sendChecked(specialKey(mokz::KeyCode::Right));
+            EXPECT_FALSE(out.candidates.visible);
+            EXPECT_FALSE(out.singleKanjiExpanded);
+            EXPECT_TRUE(out.committedText.empty());
+            EXPECT_EQ(out.activeSegmentIndex, kouSegIdx + 1);
+            EXPECT_EQ(out.preeditSegments[static_cast<size_t>(kouSegIdx)].text, chosenRightSingle);
+            expectCaretAtEnd(out);
         }
     }
 
