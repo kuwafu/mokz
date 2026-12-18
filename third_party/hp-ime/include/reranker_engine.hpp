@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <new>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -37,10 +38,15 @@ struct RerankerWorkspace {
 
 class RerankerEngine {
 public:
-    static constexpr size_t kEmbedDim     = RerankerWorkspace::kEmbedDim;
-    static constexpr size_t kHiddenDim    = RerankerWorkspace::kHiddenDim;
-    static constexpr size_t kGateDim      = 384; // 3 * 128 (r, z, n gates)
-    static constexpr size_t kMaxTrieNodes = RerankerWorkspace::kMaxTrieNodes;
+    static constexpr size_t   kEmbedDim           = RerankerWorkspace::kEmbedDim;
+    static constexpr size_t   kHiddenDim          = RerankerWorkspace::kHiddenDim;
+    static constexpr size_t   kGateDim            = 384; // 3 * 128 (r, z, n gates)
+    static constexpr size_t   kMaxTrieNodes       = RerankerWorkspace::kMaxTrieNodes;
+    static constexpr uint32_t kFormatVersion      = 1u;
+    static constexpr uint32_t kExpectedNumLayers  = 2u;
+    static constexpr uint32_t kMinVocabSize       = 4u;
+    static constexpr uint32_t kMaxVocabSize       = 65536u;
+    static constexpr uint32_t kMaxCharMapCount    = 1048576u;
 
     using TrieNode = RerankerWorkspace::TrieNode;
 
@@ -76,13 +82,20 @@ public:
         size_t& out_evaluated_nodes
     ) const noexcept;
 
-    // 後方互換オーバーロード（ヒープ上に一時ワークスペースを確保して評価）
+    // 後方互換オーバーロード（nothrow 確保で noexcept 内の bad_alloc terminate を防止）
     void scoreCandidatesTrie(
         const std::vector<std::string>& candidates,
         float* out_scores,
         size_t& out_evaluated_nodes
     ) const noexcept {
-        auto ws = std::make_unique<RerankerWorkspace>();
+        std::unique_ptr<RerankerWorkspace> ws(new (std::nothrow) RerankerWorkspace());
+        if (!ws) {
+            out_evaluated_nodes = 0;
+            if (out_scores) {
+                for (size_t i = 0; i < candidates.size(); ++i) out_scores[i] = 0.0f;
+            }
+            return;
+        }
         scoreCandidatesTrie(*ws, candidates, out_scores, out_evaluated_nodes);
     }
 
@@ -99,17 +112,26 @@ public:
         const int32_t* stage1_costs = nullptr,
         float lm_weight = 140.0f
     ) const noexcept {
-        auto ws = std::make_unique<RerankerWorkspace>();
+        std::unique_ptr<RerankerWorkspace> ws(new (std::nothrow) RerankerWorkspace());
+        if (!ws) return;
         rerankTopN(*ws, candidates, stage1_costs, lm_weight);
     }
 
 private:
+    void scoreCandidatesSpan(
+        RerankerWorkspace& ws,
+        const std::string* candidates,
+        size_t candidate_count,
+        float* out_scores,
+        size_t& out_evaluated_nodes
+    ) const noexcept;
     uint16_t lookupCharId(uint32_t cp) const noexcept;
     float scoreNextToken(const float* p_vec, uint16_t target_id) const noexcept;
     void resetPointers() noexcept;
 
     MappedFile mapped_file_;
 
+    RerankerHeader        hdr_storage_{};
     const RerankerHeader* hdr_      = nullptr;
     const CharMapEntry*   char_map_ = nullptr;
 

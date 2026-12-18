@@ -1,4 +1,5 @@
 #include "../include/mapped_file.hpp"
+#include <limits>
 #include <string>
 
 #if defined(_WIN32)
@@ -23,16 +24,21 @@ namespace {
 std::filesystem::path utf8ToPath(std::string_view utf8_path) noexcept {
     try {
 #if defined(_WIN32)
-        if (utf8_path.empty()) return {};
+        if (utf8_path.empty() || utf8_path.data() == nullptr) return {};
+        // M-4: MultiByteToWideChar の int 長さオーバーフロー（負値化）を防止
+        if (utf8_path.size() > static_cast<size_t>((std::numeric_limits<int>::max)())) {
+            return {};
+        }
+        const int src_len = static_cast<int>(utf8_path.size());
         int wide_len = ::MultiByteToWideChar(
             CP_UTF8, MB_ERR_INVALID_CHARS,
-            utf8_path.data(), static_cast<int>(utf8_path.size()),
+            utf8_path.data(), src_len,
             nullptr, 0);
         if (wide_len <= 0) return {};
         std::wstring wide(static_cast<size_t>(wide_len), L'\0');
         int written = ::MultiByteToWideChar(
             CP_UTF8, MB_ERR_INVALID_CHARS,
-            utf8_path.data(), static_cast<int>(utf8_path.size()),
+            utf8_path.data(), src_len,
             wide.data(), wide_len);
         if (written != wide_len) return {};
         return std::filesystem::path(std::move(wide));
@@ -143,7 +149,7 @@ bool MappedFile::open(const std::filesystem::path& path, bool prefetch) noexcept
     }
     return true;
 #else
-    int fd = ::open(path.c_str(), O_RDONLY);
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
 
     struct stat st {};

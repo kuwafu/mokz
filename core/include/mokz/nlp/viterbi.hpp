@@ -9,6 +9,7 @@
 #include "mokz/nlp/pos_matrix.hpp"
 #include "mokz/nlp/symbol_dict.hpp"
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <numeric>
@@ -38,7 +39,28 @@ struct ViterbiSegment {
 
 class ViterbiEngine {
 public:
-    static constexpr int INF_COST = 100000000;
+    static constexpr int   INF_COST                = 100000000;
+    static constexpr float kNonFiniteScoreFallback = -1e30f;
+
+    // P-4: 非有限値（NaN / ±Inf）と signed int32 オーバーフローを防ぐ飽和スコア合成
+    static inline int32_t saturateCombineGruCost(int32_t stage1Cost, float lmScore, float gruWeight) noexcept {
+        int32_t lmTerm = 0;
+        if (std::isfinite(lmScore) && std::isfinite(gruWeight)) {
+            const double scaled = static_cast<double>(lmScore) * static_cast<double>(gruWeight);
+            if (std::isfinite(scaled)) {
+                const double lo = -static_cast<double>(INF_COST);
+                const double hi = static_cast<double>(INF_COST);
+                lmTerm = static_cast<int32_t>(std::clamp(scaled, lo, hi));
+            }
+        }
+        const int64_t combined = static_cast<int64_t>(stage1Cost) - static_cast<int64_t>(lmTerm);
+        return static_cast<int32_t>(
+            std::clamp<int64_t>(combined, -static_cast<int64_t>(INF_COST), static_cast<int64_t>(INF_COST)));
+    }
+
+    static inline float sanitizeRankScore(float score) noexcept {
+        return std::isfinite(score) ? score : kNonFiniteScoreFallback;
+    }
 
     static std::vector<ViterbiSegment> convertToSegments(
         const EngineRuntime& runtime,
@@ -274,8 +296,12 @@ public:
                 ws.stage1().cand_feature_count, leftCtx, scores.data());
             const size_t penLimit = std::min(cands.size(), hp_ime::kMaxRankCandidates);
             for (size_t i = 0; i < penLimit; ++i) {
-                scores[i] -= static_cast<float>(ws.stage1().cand_node_penalties[i]) *
-                             scoringCfg.reranker_v2_penalty_scale;
+                const float pen = static_cast<float>(ws.stage1().cand_node_penalties[i]) *
+                                  scoringCfg.reranker_v2_penalty_scale;
+                scores[i] = sanitizeRankScore(sanitizeRankScore(scores[i]) - (std::isfinite(pen) ? pen : 0.0f));
+            }
+            for (size_t i = penLimit; i < cands.size(); ++i) {
+                scores[i] = sanitizeRankScore(scores[i]);
             }
             std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
                 return scores[a] > scores[b];
@@ -285,8 +311,8 @@ public:
             runtime.reranker().scoreCandidatesTrie(ws.reranker(), cands, scores.data(), evalNodes);
             const float gruWeight = scoringCfg.gru_v1_lm_weight;
             std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-                const int32_t sa = (a < costs.size() ? costs[a] : 0) - static_cast<int32_t>(scores[a] * gruWeight);
-                const int32_t sb = (b < costs.size() ? costs[b] : 0) - static_cast<int32_t>(scores[b] * gruWeight);
+                const int32_t sa = saturateCombineGruCost(a < costs.size() ? costs[a] : 0, scores[a], gruWeight);
+                const int32_t sb = saturateCombineGruCost(b < costs.size() ? costs[b] : 0, scores[b], gruWeight);
                 return sa < sb;
             });
         }
@@ -405,12 +431,16 @@ private:
                 ws.stage1().cand_feature_count, leftCtx, scores.data());
             const size_t penLimit = std::min(cands.size(), hp_ime::kMaxRankCandidates);
             for (size_t i = 0; i < penLimit; ++i) {
-                scores[i] -= static_cast<float>(ws.stage1().cand_node_penalties[i]) *
-                             scoringCfg.reranker_v2_penalty_scale;
+                const float pen = static_cast<float>(ws.stage1().cand_node_penalties[i]) *
+                                  scoringCfg.reranker_v2_penalty_scale;
+                scores[i] = sanitizeRankScore(sanitizeRankScore(scores[i]) - (std::isfinite(pen) ? pen : 0.0f));
+            }
+            for (size_t i = penLimit; i < cands.size(); ++i) {
+                scores[i] = sanitizeRankScore(scores[i]);
             }
             float bestGbdt = -std::numeric_limits<float>::infinity();
             for (size_t i = 0; i < cands.size(); ++i) {
-                if (scores[i] > bestGbdt) {
+                if (std::isfinite(scores[i]) && scores[i] > bestGbdt) {
                     bestGbdt = scores[i];
                     bestIdx  = i;
                 }
@@ -422,8 +452,7 @@ private:
             const float gruWeight = scoringCfg.gru_v1_lm_weight;
             int32_t bestScore = std::numeric_limits<int32_t>::max();
             for (size_t i = 0; i < cands.size(); ++i) {
-                const int32_t lmTerm   = static_cast<int32_t>(scores[i] * gruWeight);
-                const int32_t combined = (i < costs.size()) ? (costs[i] - lmTerm) : (-lmTerm);
+                const int32_t combined = saturateCombineGruCost(i < costs.size() ? costs[i] : 0, scores[i], gruWeight);
                 if (combined < bestScore) {
                     bestScore = combined;
                     bestIdx   = i;

@@ -197,24 +197,24 @@ public:
 
     void save(const std::filesystem::path& path) const {
         try {
-            std::filesystem::path tempPath = path;
-            tempPath += ".tmp";
-            {
-                std::ofstream ofs(tempPath, std::ios::binary | std::ios::trunc);
-                if (!ofs) return;
-                const uint32_t magic = FILE_MAGIC;
-                ofs.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
-                ofs.write(reinterpret_cast<const char*>(&currentTick_), sizeof(currentTick_));
-                const uint32_t count = static_cast<uint32_t>(records_.size());
-                ofs.write(reinterpret_cast<const char*>(&count), sizeof(count));
-                if (count > 0) {
-                    ofs.write(reinterpret_cast<const char*>(records_.data()),
-                              static_cast<std::streamsize>(count * sizeof(HistoryRecord)));
-                }
-                ofs.flush();
-                if (!ofs.good()) return;
+            const uint32_t magic = FILE_MAGIC;
+            const uint32_t count = static_cast<uint32_t>(records_.size());
+            const size_t totalBytes =
+                sizeof(magic) + sizeof(currentTick_) + sizeof(count) +
+                static_cast<size_t>(count) * sizeof(HistoryRecord);
+            std::vector<char> buf(totalBytes);
+            size_t pos = 0;
+            std::memcpy(buf.data() + pos, &magic, sizeof(magic));
+            pos += sizeof(magic);
+            std::memcpy(buf.data() + pos, &currentTick_, sizeof(currentTick_));
+            pos += sizeof(currentTick_);
+            std::memcpy(buf.data() + pos, &count, sizeof(count));
+            pos += sizeof(count);
+            if (count > 0) {
+                std::memcpy(buf.data() + pos, records_.data(),
+                            static_cast<size_t>(count) * sizeof(HistoryRecord));
             }
-            platform::atomicReplaceFile(tempPath, path);
+            (void)platform::writePrivateFileAtomically(path, buf.data(), buf.size());
         } catch (...) {}
     }
 

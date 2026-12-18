@@ -1,17 +1,48 @@
 #include "mokz/platform/storage_paths.hpp"
 
+#include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_map>
 
 namespace mokz::platform {
 
 namespace {
 
-int& lockDepth() noexcept {
-    static thread_local int depth = 0;
-    return depth;
+constexpr mode_t kPrivateDirMode  = 0700;
+constexpr mode_t kPrivateFileMode = 0600;
+
+std::unordered_map<std::filesystem::path::string_type, int>& lockDepthMap() noexcept {
+    static thread_local std::unordered_map<std::filesystem::path::string_type, int> depths;
+    return depths;
+}
+
+bool writeAllFd(int fd, const void* data, size_t size) noexcept {
+    const auto* p = static_cast<const char*>(data);
+    size_t writtenTotal = 0;
+    while (writtenTotal < size) {
+        const ssize_t n = ::write(fd, p + writtenTotal, size - writtenTotal);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        writtenTotal += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+void fsyncDirectoryNoexcept(const std::filesystem::path& dir) noexcept {
+    const std::filesystem::path target = dir.empty() ? std::filesystem::path(".") : dir;
+    const int dirFd = ::open(target.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirFd >= 0) {
+        while (::fsync(dirFd) != 0 && errno == EINTR) {}
+        ::close(dirFd);
+    }
 }
 
 } // namespace
@@ -30,48 +61,192 @@ std::filesystem::path defaultSystemDataDir() {
     return std::filesystem::path("/usr/share/fcitx5/mokz");
 }
 
+bool ensurePrivateDirectory(const std::filesystem::path& dir) noexcept {
+    if (dir.empty()) return false;
+    try {
+        std::filesystem::path cleanDir = dir.lexically_normal();
+        if (cleanDir.filename().empty() && cleanDir.has_parent_path() && cleanDir != cleanDir.root_path()) {
+            cleanDir = cleanDir.parent_path();
+        }
+        std::error_code ec;
+        if (cleanDir.has_parent_path() && !cleanDir.parent_path().empty() && cleanDir.parent_path() != cleanDir) {
+            std::filesystem::create_directories(cleanDir.parent_path(), ec);
+        }
+        if (::mkdir(cleanDir.c_str(), kPrivateDirMode) != 0 && errno != EEXIST) {
+            return false;
+        }
+        const int dfd = ::open(cleanDir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (dfd < 0) {
+            return false;
+        }
+        const bool chmodOk = (::fchmod(dfd, kPrivateDirMode) == 0);
+        ::close(dfd);
+        return chmodOk;
+    } catch (...) {
+        return false;
+    }
+}
+
 bool atomicReplaceFile(const std::filesystem::path& srcTemp,
                        const std::filesystem::path& dstTarget) noexcept {
-    std::error_code ec;
-    std::filesystem::rename(srcTemp, dstTarget, ec);
-    return !ec;
+    if (srcTemp.empty() || dstTarget.empty()) return false;
+    const int fd = ::open(srcTemp.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return false;
+    struct stat st {};
+    const bool isReg = (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode));
+    if (!isReg) {
+        ::close(fd);
+        return false;
+    }
+    int syncRes = 0;
+    do {
+        syncRes = ::fsync(fd);
+    } while (syncRes != 0 && errno == EINTR);
+    ::close(fd);
+    if (syncRes != 0) return false;
+
+    if (::rename(srcTemp.c_str(), dstTarget.c_str()) != 0) {
+        return false;
+    }
+    fsyncDirectoryNoexcept(dstTarget.parent_path());
+    return true;
+}
+
+bool writePrivateFileAtomically(const std::filesystem::path& dstTarget,
+                                const void* data,
+                                size_t size) noexcept {
+    if (dstTarget.empty() || (size > 0 && data == nullptr)) return false;
+    try {
+        if (dstTarget.has_parent_path() && !ensurePrivateDirectory(dstTarget.parent_path())) {
+            return false;
+        }
+        std::filesystem::path tmpPath = dstTarget;
+        tmpPath += ".tmp";
+
+        const int fd = ::open(tmpPath.c_str(),
+                              O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW,
+                              kPrivateFileMode);
+        if (fd < 0) return false;
+
+        struct stat st {};
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || ::fchmod(fd, kPrivateFileMode) != 0) {
+            ::close(fd);
+            return false;
+        }
+
+        const bool wroteOk = (size == 0) || writeAllFd(fd, data, size);
+        int syncRes = 0;
+        if (wroteOk) {
+            do {
+                syncRes = ::fsync(fd);
+            } while (syncRes != 0 && errno == EINTR);
+        }
+        const int closeRes = ::close(fd);
+        if (!wroteOk || syncRes != 0 || closeRes != 0) {
+            ::unlink(tmpPath.c_str());
+            return false;
+        }
+
+        if (::rename(tmpPath.c_str(), dstTarget.c_str()) != 0) {
+            ::unlink(tmpPath.c_str());
+            return false;
+        }
+        fsyncDirectoryNoexcept(dstTarget.parent_path());
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool appendPrivateFile(const std::filesystem::path& targetPath,
+                       const void* data,
+                       size_t size) noexcept {
+    if (targetPath.empty() || (size > 0 && data == nullptr)) return false;
+    try {
+        if (targetPath.has_parent_path() && !ensurePrivateDirectory(targetPath.parent_path())) {
+            return false;
+        }
+        const int fd = ::open(targetPath.c_str(),
+                              O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW,
+                              kPrivateFileMode);
+        if (fd < 0) return false;
+
+        struct stat st {};
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || ::fchmod(fd, kPrivateFileMode) != 0) {
+            ::close(fd);
+            return false;
+        }
+
+        const bool wroteOk = (size == 0) || writeAllFd(fd, data, size);
+        const int closeRes = ::close(fd);
+        return wroteOk && closeRes == 0;
+    } catch (...) {
+        return false;
+    }
 }
 
 ScopedFileLock::ScopedFileLock(const std::filesystem::path& lockPath)
     : fd_(-1), acquired_(false), counted_(false) {
     if (lockPath.empty()) return;
 
-    std::error_code ec;
-    if (lockPath.has_parent_path()) {
-        std::filesystem::create_directories(lockPath.parent_path(), ec);
-    }
-
-    int& depth = lockDepth();
-    if (depth == 0) {
-        fd_ = ::open(lockPath.c_str(), O_CREAT | O_RDWR, 0644);
-        if (fd_ >= 0) {
-            if (::flock(fd_, LOCK_EX) == 0) {
-                acquired_ = true;
-            } else {
-                ::close(fd_);
-                fd_ = -1;
-            }
+    try {
+        if (lockPath.has_parent_path() && !ensurePrivateDirectory(lockPath.parent_path())) {
+            return;
         }
+        lockKey_ = lockPath.lexically_normal().native();
+    } catch (...) {
+        return;
     }
 
-    if (acquired_ || depth > 0) {
+    auto& depths = lockDepthMap();
+    auto it = depths.find(lockKey_);
+    if (it != depths.end() && it->second > 0) {
+        ++it->second;
         counted_ = true;
-        ++depth;
+        return;
+    }
+
+    fd_ = ::open(lockPath.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, kPrivateFileMode);
+    if (fd_ < 0) return;
+
+    struct stat st {};
+    if (::fstat(fd_, &st) != 0 || !S_ISREG(st.st_mode) || ::fchmod(fd_, kPrivateFileMode) != 0) {
+        ::close(fd_);
+        fd_ = -1;
+        return;
+    }
+
+    int flockRes = 0;
+    do {
+        flockRes = ::flock(fd_, LOCK_EX);
+    } while (flockRes != 0 && errno == EINTR);
+
+    if (flockRes == 0) {
+        acquired_        = true;
+        counted_         = true;
+        depths[lockKey_] = 1;
+    } else {
+        ::close(fd_);
+        fd_ = -1;
     }
 }
 
 ScopedFileLock::~ScopedFileLock() {
     if (counted_) {
-        int& depth = lockDepth();
-        if (depth > 0) --depth;
-        if (acquired_ && depth == 0 && fd_ >= 0) {
+        auto& depths = lockDepthMap();
+        auto it = depths.find(lockKey_);
+        int remaining = 0;
+        if (it != depths.end()) {
+            if (it->second > 0) --it->second;
+            remaining = it->second;
+            if (remaining == 0) {
+                depths.erase(it);
+            }
+        }
+        if (acquired_ && remaining == 0 && fd_ >= 0) {
             ::flock(fd_, LOCK_UN);
             ::close(fd_);
+            fd_ = -1;
         }
     }
 }

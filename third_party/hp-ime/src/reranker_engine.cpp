@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <utility>
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -142,62 +143,139 @@ bool RerankerEngine::initFromMemory(const void* data, size_t size) {
     if (!data || size < sizeof(RerankerHeader)) return false;
 
     const char* base = static_cast<const char*>(data);
-    const auto* hdr  = reinterpret_cast<const RerankerHeader*>(base);
-    if (std::memcmp(hdr->magic, "MYGRULM1", 8) != 0) return false;
-    if (hdr->vocab_size < 4 || hdr->embed_dim != kEmbedDim || hdr->hidden_dim != kHiddenDim) {
+    RerankerHeader hdr{};
+    std::memcpy(&hdr, base, sizeof(hdr));
+    if (std::memcmp(hdr.magic, "MYGRULM1", 8) != 0) return false;
+    if (hdr.version != kFormatVersion || hdr.num_layers != kExpectedNumLayers) {
+        return false;
+    }
+    if (hdr.vocab_size < kMinVocabSize || hdr.vocab_size > kMaxVocabSize ||
+        hdr.embed_dim != kEmbedDim || hdr.hidden_dim != kHiddenDim) {
+        return false;
+    }
+    if (hdr.char_map_count > kMaxCharMapCount) {
         return false;
     }
 
-    const size_t char_map_bytes = static_cast<size_t>(hdr->char_map_count) * sizeof(CharMapEntry);
-    if (hdr->char_map_offset > size || char_map_bytes > size - hdr->char_map_offset) {
+    // 32-bit size_t 乗算オーバーフロー対策（除算ベース検証）
+    if (static_cast<size_t>(hdr.char_map_count) > (std::numeric_limits<size_t>::max)() / sizeof(CharMapEntry)) {
         return false;
     }
-    if (hdr->weights_offset > size) {
+    const size_t char_map_bytes = static_cast<size_t>(hdr.char_map_count) * sizeof(CharMapEntry);
+    if (static_cast<size_t>(hdr.char_map_offset) > size ||
+        char_map_bytes > size - static_cast<size_t>(hdr.char_map_offset)) {
+        return false;
+    }
+    if ((hdr.char_map_offset & (alignof(CharMapEntry) - 1u)) != 0u ||
+        (hdr.weights_offset & 63u) != 0u ||
+        static_cast<size_t>(hdr.weights_offset) > size) {
         return false;
     }
 
-    size_t off = hdr->weights_offset;
+    auto isPtrAligned = [](const void* p, size_t align) noexcept -> bool {
+        return (reinterpret_cast<uintptr_t>(p) & (align - 1u)) == 0u;
+    };
+    auto allFinite = [](const float* p, size_t n) noexcept -> bool {
+        for (size_t i = 0; i < n; ++i) {
+            if (!std::isfinite(p[i])) return false;
+        }
+        return true;
+    };
+
+    const char* cm_ptr = base + hdr.char_map_offset;
+    if (!isPtrAligned(cm_ptr, alignof(CharMapEntry)) ||
+        !isPtrAligned(base + hdr.weights_offset, alignof(float))) {
+        return false;
+    }
+
+    size_t off = hdr.weights_offset;
     bool bounds_ok = true;
-    auto next_block = [&](size_t byte_len) -> const void* {
-        if (!bounds_ok || off > size || byte_len > size - off) {
+    auto next_block = [&](size_t byte_len, size_t required_align) -> const void* {
+        if (!bounds_ok) return nullptr;
+        if (off > (std::numeric_limits<size_t>::max)() - 63u) {
+            bounds_ok = false;
+            return nullptr;
+        }
+        off = align64(off);
+        if (off > size || byte_len > size - off) {
             bounds_ok = false;
             return nullptr;
         }
         const void* ptr = base + off;
-        off = align64(off + byte_len);
+        if (!isPtrAligned(ptr, required_align)) {
+            bounds_ok = false;
+            return nullptr;
+        }
+        off += byte_len;
         return ptr;
     };
 
-    const size_t V = hdr->vocab_size;
-    hdr_      = hdr;
-    char_map_ = reinterpret_cast<const CharMapEntry*>(base + hdr->char_map_offset);
+    const size_t V = hdr.vocab_size;
+    if (V > (std::numeric_limits<size_t>::max)() / kEmbedDim ||
+        V > (std::numeric_limits<size_t>::max)() / sizeof(float)) {
+        return false;
+    }
 
-    q_emb_  = static_cast<const int8_t*>(next_block(V * 64));
-    s_emb_  = static_cast<const float*>(next_block(V * sizeof(float)));
+    const auto* q_emb  = static_cast<const int8_t*>(next_block(V * kEmbedDim, alignof(int8_t)));
+    const auto* s_emb  = static_cast<const float*>(next_block(V * sizeof(float), alignof(float)));
 
-    q_ih0_  = static_cast<const int8_t*>(next_block(384 * 64));
-    s_ih0_  = static_cast<const float*>(next_block(384 * sizeof(float)));
-    b_ih0_  = static_cast<const float*>(next_block(384 * sizeof(float)));
-    q_hh0_  = static_cast<const int8_t*>(next_block(384 * 128));
-    s_hh0_  = static_cast<const float*>(next_block(384 * sizeof(float)));
-    b_hh0_  = static_cast<const float*>(next_block(384 * sizeof(float)));
+    const auto* q_ih0  = static_cast<const int8_t*>(next_block(kGateDim * kEmbedDim, alignof(int8_t)));
+    const auto* s_ih0  = static_cast<const float*>(next_block(kGateDim * sizeof(float), alignof(float)));
+    const auto* b_ih0  = static_cast<const float*>(next_block(kGateDim * sizeof(float), alignof(float)));
+    const auto* q_hh0  = static_cast<const int8_t*>(next_block(kGateDim * kHiddenDim, alignof(int8_t)));
+    const auto* s_hh0  = static_cast<const float*>(next_block(kGateDim * sizeof(float), alignof(float)));
+    const auto* b_hh0  = static_cast<const float*>(next_block(kGateDim * sizeof(float), alignof(float)));
 
-    q_ih1_  = static_cast<const int8_t*>(next_block(384 * 128));
-    s_ih1_  = static_cast<const float*>(next_block(384 * sizeof(float)));
-    b_ih1_  = static_cast<const float*>(next_block(384 * sizeof(float)));
-    q_hh1_  = static_cast<const int8_t*>(next_block(384 * 128));
-    s_hh1_  = static_cast<const float*>(next_block(384 * sizeof(float)));
-    b_hh1_  = static_cast<const float*>(next_block(384 * sizeof(float)));
+    const auto* q_ih1  = static_cast<const int8_t*>(next_block(kGateDim * kHiddenDim, alignof(int8_t)));
+    const auto* s_ih1  = static_cast<const float*>(next_block(kGateDim * sizeof(float), alignof(float)));
+    const auto* b_ih1  = static_cast<const float*>(next_block(kGateDim * sizeof(float), alignof(float)));
+    const auto* q_hh1  = static_cast<const int8_t*>(next_block(kGateDim * kHiddenDim, alignof(int8_t)));
+    const auto* s_hh1  = static_cast<const float*>(next_block(kGateDim * sizeof(float), alignof(float)));
+    const auto* b_hh1  = static_cast<const float*>(next_block(kGateDim * sizeof(float), alignof(float)));
 
-    q_proj_ = static_cast<const int8_t*>(next_block(64 * 128));
-    s_proj_ = static_cast<const float*>(next_block(64 * sizeof(float)));
-    b_proj_ = static_cast<const float*>(next_block(64 * sizeof(float)));
-    b_char_ = static_cast<const float*>(next_block(V * sizeof(float)));
+    const auto* q_proj = static_cast<const int8_t*>(next_block(kEmbedDim * kHiddenDim, alignof(int8_t)));
+    const auto* s_proj = static_cast<const float*>(next_block(kEmbedDim * sizeof(float), alignof(float)));
+    const auto* b_proj = static_cast<const float*>(next_block(kEmbedDim * sizeof(float), alignof(float)));
+    const auto* b_char = static_cast<const float*>(next_block(V * sizeof(float), alignof(float)));
 
     if (!bounds_ok) {
         resetPointers();
         return false;
     }
+
+    // P-4: 全スケール・バイアスの NaN / ±Inf をロード時に拒否
+    if (!allFinite(s_emb, V) ||
+        !allFinite(s_ih0, kGateDim) || !allFinite(b_ih0, kGateDim) ||
+        !allFinite(s_hh0, kGateDim) || !allFinite(b_hh0, kGateDim) ||
+        !allFinite(s_ih1, kGateDim) || !allFinite(b_ih1, kGateDim) ||
+        !allFinite(s_hh1, kGateDim) || !allFinite(b_hh1, kGateDim) ||
+        !allFinite(s_proj, kEmbedDim) || !allFinite(b_proj, kEmbedDim) ||
+        !allFinite(b_char, V)) {
+        resetPointers();
+        return false;
+    }
+
+    hdr_storage_ = hdr;
+    hdr_         = &hdr_storage_;
+    char_map_    = reinterpret_cast<const CharMapEntry*>(cm_ptr);
+    q_emb_       = q_emb;
+    s_emb_       = s_emb;
+    q_ih0_       = q_ih0;
+    s_ih0_       = s_ih0;
+    b_ih0_       = b_ih0;
+    q_hh0_       = q_hh0;
+    s_hh0_       = s_hh0;
+    b_hh0_       = b_hh0;
+    q_ih1_       = q_ih1;
+    s_ih1_       = s_ih1;
+    b_ih1_       = b_ih1;
+    q_hh1_       = q_hh1;
+    s_hh1_       = s_hh1;
+    b_hh1_       = b_hh1;
+    q_proj_      = q_proj;
+    s_proj_      = s_proj;
+    b_proj_      = b_proj;
+    b_char_      = b_char;
 
     // Runtime CPU Dispatch (起動時1回のみ判定)
     gru_step_fn_   = detail::gru_step_scalar;
@@ -245,8 +323,18 @@ void RerankerEngine::scoreCandidatesTrie(
     float* out_scores,
     size_t& out_evaluated_nodes
 ) const noexcept {
+    scoreCandidatesSpan(ws, candidates.data(), candidates.size(), out_scores, out_evaluated_nodes);
+}
+
+void RerankerEngine::scoreCandidatesSpan(
+    RerankerWorkspace& ws,
+    const std::string* candidates,
+    size_t candidate_count,
+    float* out_scores,
+    size_t& out_evaluated_nodes
+) const noexcept {
     out_evaluated_nodes = 0;
-    if (candidates.empty() || !isInitialized() || !out_scores) return;
+    if (!candidates || candidate_count == 0 || !isInitialized() || !out_scores) return;
 
     auto& trie_arena = ws.trie_arena;
     auto& p_cache    = ws.p_cache;
@@ -275,7 +363,7 @@ void RerankerEngine::scoreCandidatesTrie(
     }
 
     // 各候補文字列を UTF-8 -> Unicode Codepoint -> Char ID 列に変換し、Trie 上を遷移
-    for (size_t c_idx = 0; c_idx < candidates.size(); ++c_idx) {
+    for (size_t c_idx = 0; c_idx < candidate_count; ++c_idx) {
         const std::string_view sv = candidates[c_idx];
         int16_t cur_node = 0;
 
@@ -348,7 +436,8 @@ void RerankerEngine::scoreCandidatesTrie(
         const float eos_lp      = scoreNextToken(p_cache[cur_node], 2);
         const float total_lp    = trie_arena[cur_node].cum_logprob + eos_lp;
         const float norm_factor = std::pow(static_cast<float>(trie_arena[cur_node].depth + 1), 0.7f);
-        out_scores[c_idx]       = total_lp / norm_factor;
+        const float raw_score   = total_lp / norm_factor;
+        out_scores[c_idx]       = std::isfinite(raw_score) ? raw_score : 0.0f;
     }
 }
 
@@ -362,11 +451,12 @@ void RerankerEngine::rerankTopN(
     const size_t n = std::min(candidates.size(), kMaxRankN);
     if (n <= 1 || !isInitialized()) return;
 
-    std::vector<std::string> top_slice(candidates.begin(), candidates.begin() + static_cast<std::ptrdiff_t>(n));
+    // M-2: noexcept 内でヒープ確保・文字列コピーを一切行わず先頭 n 件を直接採点・インプレース並べ替え
     float lm_scores[kMaxRankN] = {0.0f};
     size_t eval_nodes = 0;
-    scoreCandidatesTrie(ws, top_slice, lm_scores, eval_nodes);
+    scoreCandidatesSpan(ws, candidates.data(), n, lm_scores, eval_nodes);
 
+    const float safe_weight = std::isfinite(lm_weight) ? lm_weight : 0.0f;
     struct RankedItem {
         float combined_score; // 大きいほど良い
         size_t orig_idx;
@@ -375,7 +465,9 @@ void RerankerEngine::rerankTopN(
     for (size_t i = 0; i < n; ++i) {
         const float s1_prior = stage1_costs ? (-0.001f * static_cast<float>(stage1_costs[i]))
                                             : (-0.35f * static_cast<float>(i));
-        items[i] = {s1_prior + lm_weight * lm_scores[i], i};
+        const float lm_term  = std::isfinite(lm_scores[i]) ? (safe_weight * lm_scores[i]) : 0.0f;
+        const float combined = s1_prior + lm_term;
+        items[i] = {std::isfinite(combined) ? combined : s1_prior, i};
     }
 
     // n <= 16 のため単純挿入ソートの方が高速かつ配列境界警告ゼロ
@@ -389,15 +481,26 @@ void RerankerEngine::rerankTopN(
         items[j] = key;
     }
 
-    std::vector<std::string> sorted;
-    sorted.reserve(candidates.size());
+    // インプレース巡回置換（std::string の move は noexcept・ゼロヒープ確保）
+    bool placed[kMaxRankN] = {};
     for (size_t i = 0; i < n; ++i) {
-        sorted.push_back(std::move(top_slice[items[i].orig_idx]));
+        if (placed[i] || items[i].orig_idx == i) {
+            placed[i] = true;
+            continue;
+        }
+        std::string saved = std::move(candidates[i]);
+        size_t cur = i;
+        for (;;) {
+            const size_t src = items[cur].orig_idx;
+            placed[cur] = true;
+            if (src == i) {
+                candidates[cur] = std::move(saved);
+                break;
+            }
+            candidates[cur] = std::move(candidates[src]);
+            cur = src;
+        }
     }
-    for (size_t i = n; i < candidates.size(); ++i) {
-        sorted.push_back(std::move(candidates[i]));
-    }
-    candidates = std::move(sorted);
 }
 
 } // namespace hp_ime

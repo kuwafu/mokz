@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -20,12 +21,26 @@ std::filesystem::path defaultUserDataDir();
 // Windows: 実行ファイル隣接の data ディレクトリ
 std::filesystem::path defaultSystemDataDir();
 
+// ユーザー専用ディレクトリを安全に作成する（POSIX は 0700 + O_NOFOLLOW でシンボリックリンク追従を防止）
+bool ensurePrivateDirectory(const std::filesystem::path& dir) noexcept;
+
 // 一時ファイルをターゲットへアトミック置換する
-// Linux: rename(2) / Windows: MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+// Linux: fsync(src) -> rename(2) -> fsync(parentDir)
+// Windows: MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
 bool atomicReplaceFile(const std::filesystem::path& srcTemp,
                        const std::filesystem::path& dstTarget) noexcept;
 
-// プロセス間・スレッド再入対応の排他ファイルロック
+// 秘密データ（履歴等）を 0600 + O_CLOEXEC | O_NOFOLLOW + fsync() で原子的書き込み置換する
+bool writePrivateFileAtomically(const std::filesystem::path& dstTarget,
+                                const void* data,
+                                size_t size) noexcept;
+
+// 秘密データ（履歴追記ログ）を 0600 + O_CLOEXEC | O_NOFOLLOW で安全に追記する
+bool appendPrivateFile(const std::filesystem::path& targetPath,
+                       const void* data,
+                       size_t size) noexcept;
+
+// プロセス間・パス別スレッド再入対応の排他ファイルロック
 class ScopedFileLock {
 public:
     explicit ScopedFileLock(const std::filesystem::path& lockPath);
@@ -42,6 +57,7 @@ private:
 #else
     int fd_ = -1;
 #endif
+    std::filesystem::path::string_type lockKey_;
     bool acquired_ = false;
     bool counted_  = false;
 };

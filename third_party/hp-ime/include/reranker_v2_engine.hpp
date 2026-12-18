@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -41,13 +42,18 @@ struct RerankerV2Workspace {
 // 純粋 C++20・外部 ML ライブラリ依存ゼロ・ゼロコピー mmap・完全 const スレッド安全。
 class RerankerV2Engine {
 public:
-    static constexpr size_t kEmbDim    = 32;
-    static constexpr size_t kC1aOut    = 16;
-    static constexpr size_t kC1bOut    = 16;
-    static constexpr size_t kC1Total   = kC1aOut + kC1bOut; // 32
-    static constexpr size_t kC2Out     = 32;
-    static constexpr size_t kFc1Out    = 16;
-    static constexpr size_t kCnnOutDim = kRerankerV2CnnOutDim; // 5
+    static constexpr size_t   kEmbDim          = 32;
+    static constexpr size_t   kC1aOut          = 16;
+    static constexpr size_t   kC1bOut          = 16;
+    static constexpr size_t   kC1Total         = kC1aOut + kC1bOut; // 32
+    static constexpr size_t   kC2Out           = 32;
+    static constexpr size_t   kFc1Out          = 16;
+    static constexpr size_t   kCnnOutDim       = kRerankerV2CnnOutDim; // 5
+    static constexpr uint32_t kMinVocabSize    = 4u;
+    static constexpr uint32_t kMaxVocabSize    = 8192u;
+    static constexpr uint32_t kMaxTotalNodes   = 1048576u;
+    static constexpr float    kQuantMinAbs     = 1e-8f;
+    static constexpr float    kQuantScale      = 1024.0f;
 
     RerankerV2Engine() = default;
     ~RerankerV2Engine() = default;
@@ -82,58 +88,87 @@ public:
         if (!data || size < sizeof(RerankerV2Header)) return false;
 
         const char* base = static_cast<const char*>(data);
-        const auto* hdr  = reinterpret_cast<const RerankerV2Header*>(base);
-        if (std::memcmp(hdr->magic, "MYRNKV2\0", 8) != 0) return false;
-        if (hdr->version != kRerankerV2FormatVersion) return false;
-        if (hdr->gbdt_feature_dim != kGbdtFeatureDim) return false;
-        if (hdr->vocab_size < 4 || hdr->vocab_size > 8192) return false;
-        if (hdr->emb_dim != kEmbDim || hdr->c1a_out != kC1aOut || hdr->c1b_out != kC1bOut ||
-            hdr->c2_out != kC2Out || hdr->fc1_out != kFc1Out || hdr->cnn_out_dim != kCnnOutDim) {
+        RerankerV2Header hdr{};
+        std::memcpy(&hdr, base, sizeof(hdr));
+        if (std::memcmp(hdr.magic, "MYRNKV2\0", 8) != 0) return false;
+        if (hdr.version != kRerankerV2FormatVersion) return false;
+        if (hdr.gbdt_feature_dim != kGbdtFeatureDim) return false;
+        if (hdr.vocab_size < kMinVocabSize || hdr.vocab_size > kMaxVocabSize) return false;
+        if (hdr.emb_dim != kEmbDim || hdr.c1a_out != kC1aOut || hdr.c1b_out != kC1bOut ||
+            hdr.c2_out != kC2Out || hdr.fc1_out != kFc1Out || hdr.cnn_out_dim != kCnnOutDim) {
+            return false;
+        }
+        if (hdr.total_nodes > kMaxTotalNodes || !std::isfinite(hdr.gbdt_base_score)) {
             return false;
         }
 
         auto inBounds = [size](size_t off, size_t len) noexcept -> bool {
             return off <= size && len <= size - off;
         };
+        auto safeMulSize = [](size_t a, size_t b, size_t& out) noexcept -> bool {
+            if (a != 0u && b > (std::numeric_limits<size_t>::max)() / a) return false;
+            out = a * b;
+            return true;
+        };
+        auto isPtrAligned = [](const void* p, size_t align) noexcept -> bool {
+            return (reinterpret_cast<uintptr_t>(p) & (align - 1u)) == 0u;
+        };
+        auto allFinite = [](const float* p, size_t n) noexcept -> bool {
+            for (size_t i = 0; i < n; ++i) {
+                if (!std::isfinite(p[i])) return false;
+            }
+            return true;
+        };
 
-        // 1. char_map
-        if ((hdr->char_map_offset & 63u) != 0u) return false;
-        const size_t char_map_bytes = static_cast<size_t>(hdr->char_map_count) * sizeof(RerankerV2CharEntry);
-        if (!inBounds(hdr->char_map_offset, char_map_bytes)) return false;
+        // 1. char_map（32-bit size_t 乗算オーバーフロー・アラインメント検証）
+        if ((hdr.char_map_offset & 63u) != 0u) return false;
+        size_t char_map_bytes = 0;
+        if (!safeMulSize(static_cast<size_t>(hdr.char_map_count), sizeof(RerankerV2CharEntry), char_map_bytes) ||
+            !inBounds(hdr.char_map_offset, char_map_bytes)) {
+            return false;
+        }
+        const char* cm_ptr = base + hdr.char_map_offset;
+        if (!isPtrAligned(cm_ptr, alignof(RerankerV2CharEntry))) return false;
+        const auto* char_map = reinterpret_cast<const RerankerV2CharEntry*>(cm_ptr);
+        for (uint32_t i = 0; i < hdr.char_map_count; ++i) {
+            if (char_map[i].char_id >= hdr.vocab_size) return false;
+        }
 
         // 2. cnn_blob
-        if ((hdr->cnn_blob_offset & 63u) != 0u) return false;
-        size_t off = hdr->cnn_blob_offset;
-        auto take = [&](size_t bytes) noexcept -> const char* {
+        if ((hdr.cnn_blob_offset & 63u) != 0u || hdr.cnn_blob_offset > size) return false;
+        size_t off = hdr.cnn_blob_offset;
+        auto take = [&](size_t bytes, size_t required_align) noexcept -> const char* {
+            if (off > (std::numeric_limits<size_t>::max)() - 63u) return nullptr;
             off = align64RnkV2(off);
             if (!inBounds(off, bytes)) return nullptr;
             const char* p = base + off;
+            if (!isPtrAligned(p, required_align)) return nullptr;
             off += bytes;
             return p;
         };
 
-        const size_t V = hdr->vocab_size;
-        const auto* emb_q = reinterpret_cast<const int8_t*>(take(V * kEmbDim * sizeof(int8_t)));
-        const auto* emb_s = reinterpret_cast<const float*>(take(V * sizeof(float)));
+        const size_t V = hdr.vocab_size;
+        const auto* emb_q = reinterpret_cast<const int8_t*>(take(V * kEmbDim * sizeof(int8_t), alignof(int8_t)));
+        const auto* emb_s = reinterpret_cast<const float*>(take(V * sizeof(float), alignof(float)));
 
-        const auto* c1a_q = reinterpret_cast<const int8_t*>(take(kC1aOut * 3 * kEmbDim * sizeof(int8_t)));
-        const auto* c1a_s = reinterpret_cast<const float*>(take(kC1aOut * sizeof(float)));
-        const auto* c1a_b = reinterpret_cast<const float*>(take(kC1aOut * sizeof(float)));
+        const auto* c1a_q = reinterpret_cast<const int8_t*>(take(kC1aOut * 3 * kEmbDim * sizeof(int8_t), alignof(int8_t)));
+        const auto* c1a_s = reinterpret_cast<const float*>(take(kC1aOut * sizeof(float), alignof(float)));
+        const auto* c1a_b = reinterpret_cast<const float*>(take(kC1aOut * sizeof(float), alignof(float)));
 
-        const auto* c1b_q = reinterpret_cast<const int8_t*>(take(kC1bOut * 5 * kEmbDim * sizeof(int8_t)));
-        const auto* c1b_s = reinterpret_cast<const float*>(take(kC1bOut * sizeof(float)));
-        const auto* c1b_b = reinterpret_cast<const float*>(take(kC1bOut * sizeof(float)));
+        const auto* c1b_q = reinterpret_cast<const int8_t*>(take(kC1bOut * 5 * kEmbDim * sizeof(int8_t), alignof(int8_t)));
+        const auto* c1b_s = reinterpret_cast<const float*>(take(kC1bOut * sizeof(float), alignof(float)));
+        const auto* c1b_b = reinterpret_cast<const float*>(take(kC1bOut * sizeof(float), alignof(float)));
 
-        const auto* c2_q  = reinterpret_cast<const int8_t*>(take(kC2Out * 3 * kC1Total * sizeof(int8_t)));
-        const auto* c2_s  = reinterpret_cast<const float*>(take(kC2Out * sizeof(float)));
-        const auto* c2_b  = reinterpret_cast<const float*>(take(kC2Out * sizeof(float)));
+        const auto* c2_q  = reinterpret_cast<const int8_t*>(take(kC2Out * 3 * kC1Total * sizeof(int8_t), alignof(int8_t)));
+        const auto* c2_s  = reinterpret_cast<const float*>(take(kC2Out * sizeof(float), alignof(float)));
+        const auto* c2_b  = reinterpret_cast<const float*>(take(kC2Out * sizeof(float), alignof(float)));
 
-        const auto* fc1_q = reinterpret_cast<const int8_t*>(take(kFc1Out * (2 * kC2Out) * sizeof(int8_t)));
-        const auto* fc1_s = reinterpret_cast<const float*>(take(kFc1Out * sizeof(float)));
-        const auto* fc1_b = reinterpret_cast<const float*>(take(kFc1Out * sizeof(float)));
+        const auto* fc1_q = reinterpret_cast<const int8_t*>(take(kFc1Out * (2 * kC2Out) * sizeof(int8_t), alignof(int8_t)));
+        const auto* fc1_s = reinterpret_cast<const float*>(take(kFc1Out * sizeof(float), alignof(float)));
+        const auto* fc1_b = reinterpret_cast<const float*>(take(kFc1Out * sizeof(float), alignof(float)));
 
-        const auto* fc2_w = reinterpret_cast<const float*>(take(kCnnOutDim * kFc1Out * sizeof(float)));
-        const auto* fc2_b = reinterpret_cast<const float*>(take(kCnnOutDim * sizeof(float)));
+        const auto* fc2_w = reinterpret_cast<const float*>(take(kCnnOutDim * kFc1Out * sizeof(float), alignof(float)));
+        const auto* fc2_b = reinterpret_cast<const float*>(take(kCnnOutDim * sizeof(float), alignof(float)));
 
         if (!emb_q || !emb_s || !c1a_q || !c1a_s || !c1a_b ||
             !c1b_q || !c1b_s || !c1b_b || !c2_q || !c2_s || !c2_b ||
@@ -141,25 +176,46 @@ public:
             return false;
         }
 
-        // 3. gbdt_trees & gbdt_nodes
-        if ((hdr->gbdt_trees_offset & 63u) != 0u || (hdr->gbdt_nodes_offset & 63u) != 0u) return false;
-        const size_t trees_bytes = static_cast<size_t>(hdr->num_trees) * sizeof(GbdtTreeMeta);
-        const size_t nodes_bytes = static_cast<size_t>(hdr->total_nodes) * sizeof(GbdtNode);
-        if (!inBounds(hdr->gbdt_trees_offset, trees_bytes)) return false;
-        if (!inBounds(hdr->gbdt_nodes_offset, nodes_bytes)) return false;
+        // P-4: 全 CNN 重み・スケール・バイアスの NaN / ±Inf をロード時に拒否
+        if (!allFinite(emb_s, V) ||
+            !allFinite(c1a_s, kC1aOut) || !allFinite(c1a_b, kC1aOut) ||
+            !allFinite(c1b_s, kC1bOut) || !allFinite(c1b_b, kC1bOut) ||
+            !allFinite(c2_s, kC2Out) || !allFinite(c2_b, kC2Out) ||
+            !allFinite(fc1_s, kFc1Out) || !allFinite(fc1_b, kFc1Out) ||
+            !allFinite(fc2_w, kCnnOutDim * kFc1Out) || !allFinite(fc2_b, kCnnOutDim)) {
+            return false;
+        }
 
-        const auto* trees = reinterpret_cast<const GbdtTreeMeta*>(base + hdr->gbdt_trees_offset);
-        const auto* nodes = reinterpret_cast<const GbdtNode*>(base + hdr->gbdt_nodes_offset);
+        // 3. gbdt_trees & gbdt_nodes（32-bit size_t 乗算オーバーフロー・アラインメント検証）
+        if ((hdr.gbdt_trees_offset & 63u) != 0u || (hdr.gbdt_nodes_offset & 63u) != 0u) return false;
+        size_t trees_bytes = 0;
+        size_t nodes_bytes = 0;
+        if (!safeMulSize(static_cast<size_t>(hdr.num_trees), sizeof(GbdtTreeMeta), trees_bytes) ||
+            !safeMulSize(static_cast<size_t>(hdr.total_nodes), sizeof(GbdtNode), nodes_bytes) ||
+            !inBounds(hdr.gbdt_trees_offset, trees_bytes) ||
+            !inBounds(hdr.gbdt_nodes_offset, nodes_bytes)) {
+            return false;
+        }
 
-        // 全ツリー・全ノードの静的境界検証（推論時の範囲外アクセス・無限ループを構造的に排除）
-        const uint32_t ntrees = hdr->num_trees;
-        const uint32_t tnodes = hdr->total_nodes;
+        const char* trees_raw = base + hdr.gbdt_trees_offset;
+        const char* nodes_raw = base + hdr.gbdt_nodes_offset;
+        if (!isPtrAligned(trees_raw, alignof(GbdtTreeMeta)) ||
+            !isPtrAligned(nodes_raw, alignof(GbdtNode))) {
+            return false;
+        }
+        const auto* trees = reinterpret_cast<const GbdtTreeMeta*>(trees_raw);
+        const auto* nodes = reinterpret_cast<const GbdtNode*>(nodes_raw);
+
+        // 全ツリー・全ノードの静的境界・有限値検証（範囲外アクセス・無限ループ・NaN/Inf 汚染を構造的に排除）
+        const uint32_t ntrees = hdr.num_trees;
+        const uint32_t tnodes = hdr.total_nodes;
         for (uint32_t t = 0; t < ntrees; ++t) {
             const uint32_t noff = trees[t].node_offset;
             const uint32_t ncnt = trees[t].node_count;
             if (ncnt == 0 || noff > tnodes || ncnt > tnodes - noff) return false;
             for (uint32_t ni = 0; ni < ncnt; ++ni) {
                 const GbdtNode& nd = nodes[noff + ni];
+                if (!std::isfinite(nd.value) || nd.is_leaf > 1u) return false;
                 if (nd.is_leaf == 0) {
                     if (nd.feature_idx >= kGbdtFeatureDim) return false;
                     if (nd.left_child <= static_cast<int32_t>(ni) || nd.left_child >= static_cast<int32_t>(ncnt)) return false;
@@ -168,27 +224,28 @@ public:
             }
         }
 
-        hdr_        = hdr;
-        byte_size_  = size;
-        char_map_   = reinterpret_cast<const RerankerV2CharEntry*>(base + hdr->char_map_offset);
-        emb_q_      = emb_q;
-        emb_s_      = emb_s;
-        c1a_q_      = c1a_q;
-        c1a_s_      = c1a_s;
-        c1a_b_      = c1a_b;
-        c1b_q_      = c1b_q;
-        c1b_s_      = c1b_s;
-        c1b_b_      = c1b_b;
-        c2_q_       = c2_q;
-        c2_s_       = c2_s;
-        c2_b_       = c2_b;
-        fc1_q_      = fc1_q;
-        fc1_s_      = fc1_s;
-        fc1_b_      = fc1_b;
-        fc2_w_      = fc2_w;
-        fc2_b_      = fc2_b;
-        trees_      = trees;
-        nodes_      = nodes;
+        hdr_storage_ = hdr;
+        hdr_         = &hdr_storage_;
+        byte_size_   = size;
+        char_map_    = char_map;
+        emb_q_       = emb_q;
+        emb_s_       = emb_s;
+        c1a_q_       = c1a_q;
+        c1a_s_       = c1a_s;
+        c1a_b_       = c1a_b;
+        c1b_q_       = c1b_q;
+        c1b_s_       = c1b_s;
+        c1b_b_       = c1b_b;
+        c2_q_        = c2_q;
+        c2_s_        = c2_s;
+        c2_b_        = c2_b;
+        fc1_q_       = fc1_q;
+        fc1_s_       = fc1_s;
+        fc1_b_       = fc1_b;
+        fc2_w_       = fc2_w;
+        fc2_b_       = fc2_b;
+        trees_       = trees;
+        nodes_       = nodes;
         return true;
     }
 
@@ -386,7 +443,7 @@ public:
                 }
                 score += tnodes[ni].value;
             }
-            out_scores[i] = score;
+            out_scores[i] = std::isfinite(score) ? score : 0.0f;
         }
     }
 
@@ -419,25 +476,27 @@ private:
         float max_abs = 0.0f;
         for (size_t t = 0; t < seq_len; ++t) {
             for (size_t d = 0; d < kEmbDim; ++d) {
-                const float a = std::fabs(src[t][d]);
+                const float v = std::isfinite(src[t][d]) ? src[t][d] : 0.0f;
+                const float a = std::fabs(v);
                 if (a > max_abs) max_abs = a;
             }
         }
         std::memset(dst, 0, pad * kEmbDim * sizeof(int16_t));
         std::memset(dst + pad + seq_len, 0, pad * kEmbDim * sizeof(int16_t));
-        if (max_abs < 1e-8f) {
+        if (max_abs < kQuantMinAbs || !std::isfinite(max_abs)) {
             std::memset(dst + pad, 0, seq_len * kEmbDim * sizeof(int16_t));
             return 1.0f;
         }
-        const float inv_sc = 1024.0f / max_abs;
+        const float inv_sc = kQuantScale / max_abs;
         for (size_t t = 0; t < seq_len; ++t) {
             int16_t* row = dst[pad + t];
             for (size_t d = 0; d < kEmbDim; ++d) {
-                const float q = src[t][d] * inv_sc;
+                const float v = std::isfinite(src[t][d]) ? src[t][d] : 0.0f;
+                const float q = std::clamp(v * inv_sc, -kQuantScale, kQuantScale);
                 row[d] = static_cast<int16_t>(q >= 0.0f ? (q + 0.5f) : (q - 0.5f));
             }
         }
-        return max_abs / 1024.0f;
+        return max_abs / kQuantScale;
     }
 
     // 4 出力チャネルタイリング SSE4.1 _mm_madd_epi16（非 SSE4.1 環境はスカラフォールバック）
@@ -539,6 +598,7 @@ private:
 
     MappedFile mapped_;
 
+    RerankerV2Header           hdr_storage_{};
     const RerankerV2Header*    hdr_       = nullptr;
     size_t                     byte_size_ = 0;
     const RerankerV2CharEntry* char_map_  = nullptr;

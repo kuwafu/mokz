@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -169,7 +170,25 @@ public:
     static constexpr size_t   kMaxTokensPerSlice = 24;   // 同一読みスライスあたり最大展開語数
     static constexpr int32_t  kMarginCutoff      = 5500; // 相対マージン足切り閾値
     static constexpr int32_t  kInfCost           = 1000000000;
+    static constexpr uint32_t kDictFormatVersion = 1u;
+    static constexpr uint32_t kKenLmFormatVersion = 1u;
+    static constexpr uint32_t kKenLmMaxOrder     = 4u;
+    static constexpr uint32_t kMaxPosCount       = 65536u; // uint16_t POS 次元上限（乗算オーバーフロー防止）
     static constexpr uint16_t kMozcPosCount      = detail::kMozcPosCount;
+
+    static inline int32_t saturateFloatToInt32(float v, int32_t min_v = -kInfCost, int32_t max_v = kInfCost) noexcept {
+        if (!std::isfinite(v)) return 0;
+        if (v <= static_cast<float>(min_v)) return min_v;
+        if (v >= static_cast<float>(max_v)) return max_v;
+        return static_cast<int32_t>(v);
+    }
+
+    static inline int32_t saturateAddInt32(int32_t a, int32_t b) noexcept {
+        const int64_t sum = static_cast<int64_t>(a) + static_cast<int64_t>(b);
+        if (sum > static_cast<int64_t>(kInfCost)) return kInfCost;
+        if (sum < -static_cast<int64_t>(kInfCost)) return -kInfCost;
+        return static_cast<int32_t>(sum);
+    }
     // Mozc id.def 実測値: 1841 = 名詞,サ変接続 (助詞・助動詞・サ変「する/し」全てに正規連接)
     static constexpr uint16_t kEnNounPosId       = 1841;
 
@@ -221,70 +240,151 @@ public:
         if (!dict_data || dict_size < sizeof(DictHeader)) return false;
         if (!lm_data || lm_size < sizeof(KenLM4Header) + sizeof(QuantCodebook)) return false;
 
-        // 1. dict.bin のゼロコピーマッピング＋境界検証
-        const char* d_ptr = static_cast<const char*>(dict_data);
-        const auto* d_hdr = reinterpret_cast<const DictHeader*>(d_ptr);
-        if (std::memcmp(d_hdr->magic, "MYIMEDIC", 8) != 0) return false;
-        if (d_hdr->token_stride != sizeof(WordToken)) return false;
-
         auto inBounds = [](uint64_t off, uint64_t len, size_t total) noexcept -> bool {
-            return off <= total && len <= static_cast<uint64_t>(total) - off;
+            return off <= static_cast<uint64_t>(total) && len <= static_cast<uint64_t>(total) - off;
+        };
+        auto safeMulU64 = [](uint64_t a, uint64_t b, uint64_t& out) noexcept -> bool {
+            if (a != 0u && b > (std::numeric_limits<uint64_t>::max)() / a) return false;
+            out = a * b;
+            return true;
+        };
+        auto isPtrAligned = [](const void* p, size_t align) noexcept -> bool {
+            return (reinterpret_cast<uintptr_t>(p) & (align - 1u)) == 0u;
         };
 
-        if (!inBounds(d_hdr->marisa_offset, d_hdr->marisa_size, dict_size)) return false;
-        const uint64_t offsets_off = align64(d_hdr->marisa_offset + d_hdr->marisa_size);
-        if (!inBounds(d_hdr->token_table_offset,
-                      static_cast<uint64_t>(d_hdr->token_count) * sizeof(WordToken),
-                      dict_size)) {
+        // 1. dict.bin のゼロコピーマッピング＋厳格境界・整合性検証（P-1 / P-2 / P-3）
+        const char* d_ptr = static_cast<const char*>(dict_data);
+        DictHeader d_hdr{};
+        std::memcpy(&d_hdr, d_ptr, sizeof(d_hdr));
+        if (std::memcmp(d_hdr.magic, "MYIMEDIC", 8) != 0) return false;
+        if (d_hdr.version != kDictFormatVersion) return false;
+        if (d_hdr.token_stride != sizeof(WordToken)) return false;
+        if (d_hdr.pos_count == 0u || d_hdr.pos_count > kMaxPosCount) return false;
+
+        if (!inBounds(d_hdr.marisa_offset, d_hdr.marisa_size, dict_size)) return false;
+        const uint64_t marisa_end = d_hdr.marisa_offset + d_hdr.marisa_size;
+        if (marisa_end > (std::numeric_limits<uint64_t>::max)() - 63ULL) return false;
+        const uint64_t offsets_off = align64(marisa_end);
+
+        uint64_t token_table_bytes = 0;
+        if (!safeMulU64(static_cast<uint64_t>(d_hdr.token_count), sizeof(WordToken), token_table_bytes) ||
+            !inBounds(d_hdr.token_table_offset, token_table_bytes, dict_size)) {
             return false;
         }
-        if (!inBounds(d_hdr->string_pool_offset, d_hdr->string_pool_size, dict_size)) return false;
-        const uint64_t pos_bytes =
-            static_cast<uint64_t>(d_hdr->pos_count) * static_cast<uint64_t>(d_hdr->pos_count) * sizeof(int16_t);
-        if (!inBounds(d_hdr->pos_matrix_offset, pos_bytes, dict_size)) return false;
+        if (!inBounds(d_hdr.string_pool_offset, d_hdr.string_pool_size, dict_size)) return false;
+        // P-3: トークンが存在する場合は文字列プール非空かつ末尾 NUL 終端を必須とする
+        if (d_hdr.token_count > 0u && d_hdr.string_pool_size == 0u) return false;
+        if (d_hdr.string_pool_size > 0u &&
+            d_ptr[d_hdr.string_pool_offset + d_hdr.string_pool_size - 1u] != '\0') {
+            return false;
+        }
+
+        // P-1: pos_count * pos_count * sizeof(int16_t) の除算ベース乗算オーバーフロー検証
+        uint64_t pos_cells = 0;
+        uint64_t pos_bytes = 0;
+        if (!safeMulU64(static_cast<uint64_t>(d_hdr.pos_count), static_cast<uint64_t>(d_hdr.pos_count), pos_cells) ||
+            !safeMulU64(pos_cells, sizeof(int16_t), pos_bytes) ||
+            !inBounds(d_hdr.pos_matrix_offset, pos_bytes, dict_size)) {
+            return false;
+        }
 
         try {
-            trie_.map(d_ptr + d_hdr->marisa_offset, d_hdr->marisa_size);
+            trie_.map(d_ptr + d_hdr.marisa_offset, d_hdr.marisa_size);
         } catch (...) {
             resetPointers();
             return false;
         }
 
-        const uint64_t token_offsets_bytes = (static_cast<uint64_t>(trie_.size()) + 1ULL) * sizeof(uint32_t);
-        if (!inBounds(offsets_off, token_offsets_bytes, dict_size)) {
+        const uint64_t trie_sz = static_cast<uint64_t>(trie_.size());
+        if (trie_sz == (std::numeric_limits<uint64_t>::max)()) {
+            resetPointers();
+            return false;
+        }
+        uint64_t token_offsets_bytes = 0;
+        if (!safeMulU64(trie_sz + 1ULL, sizeof(uint32_t), token_offsets_bytes) ||
+            !inBounds(offsets_off, token_offsets_bytes, dict_size)) {
             resetPointers();
             return false;
         }
 
-        // 2. kenlm.binary のゼロコピーマッピング＋境界検証
+        if (!isPtrAligned(d_ptr + offsets_off, alignof(uint32_t)) ||
+            !isPtrAligned(d_ptr + d_hdr.pos_matrix_offset, alignof(int16_t))) {
+            resetPointers();
+            return false;
+        }
+
+        // P-2: token_offsets_[] の単調非減少性・token_count 範囲、および全トークンの string_offset 範囲を検証
+        const auto* tok_offsets = reinterpret_cast<const uint32_t*>(d_ptr + offsets_off);
+        uint32_t prev_off = 0;
+        for (uint64_t i = 0; i <= trie_sz; ++i) {
+            const uint32_t cur = tok_offsets[i];
+            if (cur > d_hdr.token_count || (i > 0u && cur < prev_off)) {
+                resetPointers();
+                return false;
+            }
+            prev_off = cur;
+        }
+        const auto* toks = reinterpret_cast<const WordToken*>(d_ptr + d_hdr.token_table_offset);
+        for (uint32_t i = 0; i < d_hdr.token_count; ++i) {
+            if (toks[i].string_offset >= d_hdr.string_pool_size) {
+                resetPointers();
+                return false;
+            }
+        }
+
+        // 2. kenlm.binary のゼロコピーマッピング＋境界・コードブック有限値検証（P-4）
         const char* l_ptr = static_cast<const char*>(lm_data);
-        const auto* l_hdr = reinterpret_cast<const KenLM4Header*>(l_ptr);
-        if (std::memcmp(l_hdr->magic, "MYKENLM4", 8) != 0) {
+        KenLM4Header l_hdr{};
+        std::memcpy(&l_hdr, l_ptr, sizeof(l_hdr));
+        if (std::memcmp(l_hdr.magic, "MYKENLM4", 8) != 0 ||
+            l_hdr.version != kKenLmFormatVersion ||
+            l_hdr.max_order > kKenLmMaxOrder) {
             resetPointers();
             return false;
         }
 
-        if (!inBounds(l_hdr->offsets[0], static_cast<uint64_t>(l_hdr->counts[0]) * sizeof(UnigramEntry), lm_size) ||
-            !inBounds(l_hdr->offsets[1], static_cast<uint64_t>(l_hdr->counts[1]) * sizeof(BigramEntry), lm_size) ||
-            !inBounds(l_hdr->offsets[2], static_cast<uint64_t>(l_hdr->counts[2]) * sizeof(TrigramEntry), lm_size) ||
-            !inBounds(l_hdr->offsets[3], static_cast<uint64_t>(l_hdr->counts[3]) * sizeof(FourgramEntry), lm_size)) {
+        uint64_t u_bytes = 0, b_bytes = 0, t_bytes = 0, f_bytes = 0;
+        if (!safeMulU64(l_hdr.counts[0], sizeof(UnigramEntry), u_bytes) ||
+            !safeMulU64(l_hdr.counts[1], sizeof(BigramEntry), b_bytes) ||
+            !safeMulU64(l_hdr.counts[2], sizeof(TrigramEntry), t_bytes) ||
+            !safeMulU64(l_hdr.counts[3], sizeof(FourgramEntry), f_bytes) ||
+            !inBounds(l_hdr.offsets[0], u_bytes, lm_size) ||
+            !inBounds(l_hdr.offsets[1], b_bytes, lm_size) ||
+            !inBounds(l_hdr.offsets[2], t_bytes, lm_size) ||
+            !inBounds(l_hdr.offsets[3], f_bytes, lm_size)) {
             resetPointers();
             return false;
         }
 
-        dict_hdr_      = d_hdr;
-        token_offsets_ = reinterpret_cast<const uint32_t*>(d_ptr + offsets_off);
-        tokens_        = reinterpret_cast<const WordToken*>(d_ptr + d_hdr->token_table_offset);
-        str_pool_      = d_ptr + d_hdr->string_pool_offset;
-        pos_matrix_    = reinterpret_cast<const int16_t*>(d_ptr + d_hdr->pos_matrix_offset);
-        pos_dim_       = d_hdr->pos_count;
+        const char* cb_raw = l_ptr + sizeof(KenLM4Header);
+        if (!isPtrAligned(cb_raw, alignof(float))) {
+            resetPointers();
+            return false;
+        }
+        const auto* cb_floats = reinterpret_cast<const float*>(cb_raw);
+        constexpr size_t kCodebookFloatCount = 7u * 256u;
+        for (size_t i = 0; i < kCodebookFloatCount; ++i) {
+            if (!std::isfinite(cb_floats[i])) {
+                resetPointers();
+                return false;
+            }
+        }
 
-        lm_hdr_   = l_hdr;
-        codebook_ = reinterpret_cast<const QuantCodebook*>(l_ptr + sizeof(KenLM4Header));
-        u_table_  = reinterpret_cast<const UnigramEntry*>(l_ptr + l_hdr->offsets[0]);
-        b_table_  = reinterpret_cast<const BigramEntry*>(l_ptr + l_hdr->offsets[1]);
-        t_table_  = reinterpret_cast<const TrigramEntry*>(l_ptr + l_hdr->offsets[2]);
-        f_table_  = reinterpret_cast<const FourgramEntry*>(l_ptr + l_hdr->offsets[3]);
+        dict_hdr_storage_ = d_hdr;
+        dict_hdr_         = &dict_hdr_storage_;
+        token_offsets_    = tok_offsets;
+        tokens_           = toks;
+        str_pool_         = d_ptr + d_hdr.string_pool_offset;
+        pos_matrix_       = reinterpret_cast<const int16_t*>(d_ptr + d_hdr.pos_matrix_offset);
+        pos_dim_          = d_hdr.pos_count;
+
+        lm_hdr_storage_ = l_hdr;
+        lm_hdr_         = &lm_hdr_storage_;
+        codebook_prob_  = cb_floats;
+        u_table_        = reinterpret_cast<const UnigramEntry*>(l_ptr + l_hdr.offsets[0]);
+        b_table_        = reinterpret_cast<const BigramEntry*>(l_ptr + l_hdr.offsets[1]);
+        t_table_        = reinterpret_cast<const TrigramEntry*>(l_ptr + l_hdr.offsets[2]);
+        f_table_        = reinterpret_cast<const FourgramEntry*>(l_ptr + l_hdr.offsets[3]);
 
         bos_hash_ = hashWord("<s>");
         return true;
@@ -318,37 +418,52 @@ public:
         if (!data || size < sizeof(EnDictHeader)) return false;
 
         const char* ptr = static_cast<const char*>(data);
-        const auto* hdr = reinterpret_cast<const EnDictHeader*>(ptr);
-        if (std::memcmp(hdr->magic, "MOKZENDC", 8) != 0) return false;
-        if (hdr->version != kEnDictFormatVersion) return false;
-        if (hdr->entry_stride != sizeof(EnDictEntry)) return false;
+        EnDictHeader hdr{};
+        std::memcpy(&hdr, ptr, sizeof(hdr));
+        if (std::memcmp(hdr.magic, "MOKZENDC", 8) != 0) return false;
+        if (hdr.version != kEnDictFormatVersion) return false;
+        if (hdr.entry_stride != sizeof(EnDictEntry)) return false;
 
         auto inBounds = [](uint64_t off, uint64_t len, size_t total) noexcept -> bool {
-            return off <= total && len <= static_cast<uint64_t>(total) - off;
+            return off <= static_cast<uint64_t>(total) && len <= static_cast<uint64_t>(total) - off;
         };
-        if (!inBounds(hdr->marisa_offset, hdr->marisa_size, size)) return false;
-        if (!inBounds(hdr->entry_table_offset,
-                      static_cast<uint64_t>(hdr->entry_count) * sizeof(EnDictEntry),
-                      size)) {
+        if (!inBounds(hdr.marisa_offset, hdr.marisa_size, size)) return false;
+        const uint64_t entry_bytes = static_cast<uint64_t>(hdr.entry_count) * sizeof(EnDictEntry);
+        if (!inBounds(hdr.entry_table_offset, entry_bytes, size)) {
             return false;
         }
-        if (!inBounds(hdr->string_pool_offset, hdr->string_pool_size, size)) return false;
+        if (!inBounds(hdr.string_pool_offset, hdr.string_pool_size, size)) return false;
+        // P-3: en_str_pool_ 末尾 NUL 終端を必須検証
+        if (hdr.string_pool_size > 0u &&
+            ptr[hdr.string_pool_offset + hdr.string_pool_size - 1u] != '\0') {
+            return false;
+        }
 
         try {
-            en_trie_.map(ptr + hdr->marisa_offset, hdr->marisa_size);
+            en_trie_.map(ptr + hdr.marisa_offset, hdr.marisa_size);
         } catch (...) {
             resetEnDictPointers();
             return false;
         }
-        if (en_trie_.size() != hdr->entry_count) {
+        if (en_trie_.size() != hdr.entry_count) {
             resetEnDictPointers();
             return false;
         }
 
-        en_hdr_          = hdr;
-        en_entries_      = reinterpret_cast<const EnDictEntry*>(ptr + hdr->entry_table_offset);
-        en_str_pool_     = ptr + hdr->string_pool_offset;
-        en_str_pool_sz_  = hdr->string_pool_size;
+        const auto* entries = reinterpret_cast<const EnDictEntry*>(ptr + hdr.entry_table_offset);
+        for (uint32_t i = 0; i < hdr.entry_count; ++i) {
+            const uint32_t coff = entries[i].canonical_offset;
+            if (coff != kEnDictCanonicalSameAsKey && coff >= hdr.string_pool_size) {
+                resetEnDictPointers();
+                return false;
+            }
+        }
+
+        en_hdr_storage_  = hdr;
+        en_hdr_          = &en_hdr_storage_;
+        en_entries_      = entries;
+        en_str_pool_     = ptr + hdr.string_pool_offset;
+        en_str_pool_sz_  = hdr.string_pool_size;
         en_dict_bytes_   = size;
         return true;
     }
@@ -676,8 +791,8 @@ public:
                     return (e.key_hi != k.first) ? (e.key_hi < k.first) : (e.key_lo < k.second);
                 });
             if (it4 != end4 && it4->key_hi == hi && it4->key_lo == lo) {
-                const float lp = codebook_->prob_table[3][it4->prob_q8];
-                const int32_t adj = static_cast<int32_t>(cfg.lm_4gram_weight * lp) + cfg.lm_4gram_bonus;
+                const float lp = codebook_prob_[3u * 256u + it4->prob_q8];
+                const int32_t adj = saturateAddInt32(saturateFloatToInt32(cfg.lm_4gram_weight * lp), cfg.lm_4gram_bonus);
                 return {lp, 4, adj};
             }
         }
@@ -691,8 +806,8 @@ public:
                     return (e.key_hi != k.first) ? (e.key_hi < k.first) : (e.w3 < k.second);
                 });
             if (it3 != end3 && it3->key_hi == hi && it3->w3 == w4) {
-                const float lp = codebook_->prob_table[2][it3->prob_q8];
-                const int32_t adj = static_cast<int32_t>(cfg.lm_3gram_weight * lp) + cfg.lm_3gram_bonus;
+                const float lp = codebook_prob_[2u * 256u + it3->prob_q8];
+                const int32_t adj = saturateAddInt32(saturateFloatToInt32(cfg.lm_3gram_weight * lp), cfg.lm_3gram_bonus);
                 return {lp, 3, adj};
             }
         }
@@ -704,9 +819,9 @@ public:
             const auto it2 = std::lower_bound(b_table_, end2, key2,
                 [](const BigramEntry& e, uint64_t k) { return e.key < k; });
             if (it2 != end2 && it2->key == key2) {
-                const float lp = codebook_->prob_table[1][it2->prob_q8];
+                const float lp = codebook_prob_[1u * 256u + it2->prob_q8];
                 const int32_t bo_pen = (depth >= 2) ? cfg.lm_2gram_backoff_penalty : 0;
-                const int32_t adj = static_cast<int32_t>(cfg.lm_2gram_weight * lp) + bo_pen;
+                const int32_t adj = saturateAddInt32(saturateFloatToInt32(cfg.lm_2gram_weight * lp), bo_pen);
                 return {lp, 2, adj};
             }
         }
@@ -717,10 +832,10 @@ public:
             const auto it1 = std::lower_bound(u_table_, end1, w4,
                 [](const UnigramEntry& e, uint32_t k) { return e.w1 < k; });
             if (it1 != end1 && it1->w1 == w4) {
-                const float lp = codebook_->prob_table[0][it1->prob_q8];
+                const float lp = codebook_prob_[0u * 256u + it1->prob_q8];
                 const int32_t bo_pen = (depth >= 2) ? cfg.lm_1gram_backoff_deep_penalty
                                                     : cfg.lm_1gram_backoff_shallow_penalty;
-                const int32_t adj = static_cast<int32_t>(cfg.lm_1gram_weight * lp) + bo_pen;
+                const int32_t adj = saturateAddInt32(saturateFloatToInt32(cfg.lm_1gram_weight * lp), bo_pen);
                 return {lp, 1, adj};
             }
         }
@@ -1079,7 +1194,7 @@ public:
                                         en_node.w_hash[2] = w4;
                                         const HybridLMScore lm = evaluateHybrid4Gram(
                                             parent.w_hash[0], parent.w_hash[1], parent.w_hash[2], w4, en_depth);
-                                        en_node.cum_cost += lm.cost_adjustment;
+                                        en_node.cum_cost = saturateAddInt32(en_node.cum_cost, lm.cost_adjustment);
 
                                         const int32_t en_arena_idx = static_cast<int32_t>(ws.arena_size++);
                                         ws.arena[en_arena_idx] = en_node;
@@ -1363,7 +1478,10 @@ public:
                              isMozcPersonSurnamePos(prev.right_pos_id, cfg))
                                 ? -cfg.surname_person_context_recovery
                                 : 0;
-                        const int32_t c = prev.cum_cost + pos_trans + tok_eff_cost + en_ret_pen + person_ctx_bonus;
+                        const int32_t c = saturateAddInt32(
+                            prev.cum_cost,
+                            saturateAddInt32(saturateAddInt32(pos_trans, tok_eff_cost),
+                                             saturateAddInt32(en_ret_pen, person_ctx_bonus)));
                         if (prev_is_en) {
                             if (c < best_en_c) { best_en_c = c; best_en_p = p_idx; }
                         } else {
@@ -1459,7 +1577,7 @@ public:
         for (uint16_t i = 0; i < f_cnt; ++i) {
             const int32_t idx = static_cast<int32_t>(f_start + i);
             const int32_t eos_cost = getPosCost(ws.arena[idx].right_pos_id, 0);
-            finals[i] = {ws.arena[idx].cum_cost + eos_cost, idx};
+            finals[i] = {saturateAddInt32(ws.arena[idx].cum_cost, eos_cost), idx};
         }
         std::sort(finals, finals + f_cnt, [](const ScoredPath& a, const ScoredPath& b) {
             return a.total_cost < b.total_cost;
@@ -2507,7 +2625,7 @@ private:
 
             const HybridLMScore lm = evaluateHybrid4Gram(
                 prev.w_hash[0], prev.w_hash[1], prev.w_hash[2], w4, node.depth);
-            node.cum_cost += lm.cost_adjustment;
+            node.cum_cost = saturateAddInt32(node.cum_cost, lm.cost_adjustment);
 
             if (!is_en && node.token_idx != UINT32_MAX && lm.matched_order == 0) {
                 const auto& cfg = kDefaultNodeScoringConfig;
@@ -2517,7 +2635,7 @@ private:
                     const std::string_view surf(str_pool_ + tok.string_offset);
                     if (!isProtectedHiraganaFunctionToken(surf, tok.left_pos_id, tok.cost, cfg) &&
                         (isPureKatakana(surf) || tok.cost >= cfg.unk_high_cost_threshold)) {
-                        node.cum_cost += cfg.unk_short_token_penalty;
+                        node.cum_cost = saturateAddInt32(node.cum_cost, cfg.unk_short_token_penalty);
                     }
                 }
             }
@@ -2540,11 +2658,13 @@ private:
         const bool best_is_en = (pre_k > 0 && (buf[0].flags & kBeamFlagEnglish) != 0u);
         for (uint16_t i = 0; i < pre_k && out_cnt < kBeamWidth; ++i) {
             const bool is_en = (buf[i].flags & kBeamFlagEnglish) != 0u;
-            const bool within_global = (i == 0 || (buf[i].cum_cost - best_step_cost) <= kMarginCutoff);
+            const bool within_global =
+                (i == 0 || (static_cast<int64_t>(buf[i].cum_cost) - static_cast<int64_t>(best_step_cost)) <= kMarginCutoff);
             // 英語ノードが最良の場合でも日本語パスを kMarginCutoff で全滅させない（並列競合保証）
-            const bool preserve_ja = best_is_en && !is_en && ja_kept < 4 &&
-                                     best_ja_cost < kInfCost &&
-                                     (buf[i].cum_cost - best_ja_cost) <= kMarginCutoff;
+            const bool preserve_ja =
+                best_is_en && !is_en && ja_kept < 4 &&
+                best_ja_cost < kInfCost &&
+                (static_cast<int64_t>(buf[i].cum_cost) - static_cast<int64_t>(best_ja_cost)) <= kMarginCutoff;
             if (!within_global && !preserve_ja) {
                 if (!best_is_en) break;
                 continue;
@@ -2580,7 +2700,7 @@ private:
         pos_matrix_    = nullptr;
         pos_dim_       = 0;
         lm_hdr_        = nullptr;
-        codebook_      = nullptr;
+        codebook_prob_ = nullptr;
         u_table_       = nullptr;
         b_table_       = nullptr;
         t_table_       = nullptr;
@@ -2601,6 +2721,7 @@ private:
     MappedFile en_dict_file_;
     BioTagger  bio_tagger_;
 
+    DictHeader            dict_hdr_storage_{};
     const DictHeader*     dict_hdr_      = nullptr;
     marisa::Trie          trie_;
     const uint32_t*       token_offsets_ = nullptr;
@@ -2609,6 +2730,7 @@ private:
     const int16_t*        pos_matrix_    = nullptr;
     uint32_t              pos_dim_       = 0;
 
+    EnDictHeader          en_hdr_storage_{};
     const EnDictHeader*   en_hdr_         = nullptr;
     marisa::Trie          en_trie_;
     const EnDictEntry*    en_entries_     = nullptr;
@@ -2616,8 +2738,9 @@ private:
     uint32_t              en_str_pool_sz_ = 0;
     size_t                en_dict_bytes_  = 0;
 
+    KenLM4Header          lm_hdr_storage_{};
     const KenLM4Header*   lm_hdr_        = nullptr;
-    const QuantCodebook*  codebook_      = nullptr;
+    const float*          codebook_prob_ = nullptr;
     const UnigramEntry*   u_table_       = nullptr;
     const BigramEntry*    b_table_       = nullptr;
     const TrigramEntry*   t_table_       = nullptr;
