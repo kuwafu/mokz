@@ -9,6 +9,33 @@ namespace mokz::server {
 
 namespace {
 
+bool canAppendPausedPreedit(size_t curBytes,
+                            size_t curChars,
+                            size_t addBytes,
+                            size_t addChars) noexcept {
+    if (addBytes > mokz::kMaxPausedPreeditBytes ||
+        curBytes > mokz::kMaxPausedPreeditBytes - addBytes) {
+        return false;
+    }
+    if (addChars > mokz::kMaxPausedPreeditChars ||
+        curChars > mokz::kMaxPausedPreeditChars - addChars) {
+        return false;
+    }
+    return true;
+}
+
+std::string truncatePausedPreedit(std::string_view text) {
+    size_t pos   = 0;
+    size_t chars = 0;
+    while (pos < text.size() && chars < mokz::kMaxPausedPreeditChars) {
+        const size_t step = mokz::KanaUtils::nextUtf8Step(text, pos);
+        if (step == 0u || pos + step > mokz::kMaxPausedPreeditBytes) break;
+        pos += step;
+        ++chars;
+    }
+    return std::string(text.substr(0, pos));
+}
+
 std::string joinPreeditSegments(const mokz::SessionOutput& out) {
     std::string s;
     for (const auto& seg : out.preeditSegments) {
@@ -65,6 +92,10 @@ mokz::SessionOutput handlePausedKeyEvent(std::string& preedit,
     charPos              = std::clamp(charPos, 0, totalChars);
 
     if (ev.code == mokz::KeyCode::PrintableAscii || ev.code == mokz::KeyCode::Space) {
+        // I-4: 一時停止プレエディットの上限超過時は入力を安全に拒否する
+        if (!canAppendPausedPreedit(preedit.size(), static_cast<size_t>(totalChars), 1u, 1u)) {
+            return buildPausedSnapshot(preedit, charPos, true);
+        }
         const char ch       = (ev.code == mokz::KeyCode::Space) ? ' ' : ev.ascii;
         const char buf[2]   = {ch, '\0'};
         preedit             = mokz::KanaUtils::insertAtUtf8Char(preedit, charPos, std::string_view(buf, 1));
@@ -426,10 +457,14 @@ ipc::Status SessionManager::handleKeyEvent(std::uint64_t connectionId,
                 return;
             }
             if (ev.code == mokz::KeyCode::Space && !ev.hasCtrl() && !ev.hasAlt()) {
-                if (ev.hasShift()) {
-                    e.pausedLeft.push_back(' ');
-                } else {
-                    e.pausedLeft += "\xE3\x80\x80";
+                const std::string_view sp = ev.hasShift()
+                                                ? std::string_view(" ", 1)
+                                                : std::string_view("\xE3\x80\x80", 3);
+                const size_t curBytes = e.pausedLeft.size() + e.pausedRight.size();
+                const size_t curChars = mokz::KanaUtils::countUtf8Chars(e.pausedLeft) +
+                                        mokz::KanaUtils::countUtf8Chars(e.pausedRight);
+                if (canAppendPausedPreedit(curBytes, curChars, sp.size(), 1u)) {
+                    e.pausedLeft.append(sp.data(), sp.size());
                 }
                 outSnapshot = buildPausedSnapshot(
                     e.pausedLeft + e.pausedRight,
@@ -554,15 +589,15 @@ ipc::Status SessionManager::commitAction(std::uint64_t connectionId,
                 if (e.session->hasComposition()) {
                     e.session->flushPending();
                     const mokz::SessionOutput snap = e.session->snapshot(false);
-                    const std::string inner        = joinPreeditSegments(snap);
-                    e.pausedPreedit = e.pausedLeft + inner + e.pausedRight;
+                    const std::string inner = joinPreeditSegments(snap);
+                    e.pausedPreedit         = truncatePausedPreedit(e.pausedLeft + inner + e.pausedRight);
                     // 半角英数モードへ切替後は生の ASCII を常に末尾（一番右）へ追記できるようにする
                     e.pausedCharPos = static_cast<int>(mokz::KanaUtils::countUtf8Chars(e.pausedPreedit));
                     e.pausedLeft.clear();
                     e.pausedRight.clear();
                     (void)e.session->reset();
                 } else if (!e.pausedLeft.empty() || !e.pausedRight.empty()) {
-                    e.pausedPreedit = e.pausedLeft + e.pausedRight;
+                    e.pausedPreedit = truncatePausedPreedit(e.pausedLeft + e.pausedRight);
                     e.pausedCharPos = static_cast<int>(mokz::KanaUtils::countUtf8Chars(e.pausedPreedit));
                     e.pausedLeft.clear();
                     e.pausedRight.clear();

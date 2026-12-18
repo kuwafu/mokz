@@ -256,6 +256,14 @@ public:
 
         meta_.insert(meta_.begin() + static_cast<std::ptrdiff_t>(pos),
                      newMetas.begin(), newMetas.end());
+
+        // M-3: 不正バイト同士が挿入境界で結合し文字数が変化した稀なケースでも I1 を維持する
+        if ((kanaBytePos > 0 && kanaBytePos < kanaText_.size() &&
+             KanaUtils::isUtf8Continuation(static_cast<unsigned char>(kanaText_[kanaBytePos]))) ||
+            (kanaBytePos + insKana.size() > 0 && kanaBytePos + insKana.size() < kanaText_.size() &&
+             KanaUtils::isUtf8Continuation(static_cast<unsigned char>(kanaText_[kanaBytePos + insKana.size()])))) {
+            resyncMetaCountIfNeeded();
+        }
     }
 
     // 単一 ASCII 文字を明示的 ASCII として指定文字位置へ挿入（Shift+大文字 / tempAsciiMode_ 用）
@@ -271,6 +279,7 @@ public:
             return false;
         }
         const size_t idx = static_cast<size_t>(charIndex);
+        const size_t erasedBytePos = KanaUtils::charIndexToByteOffset(kanaText_, charIndex);
         if (!KanaUtils::eraseUtf8CharAt(kanaText_, charIndex)) {
             return false;
         }
@@ -302,6 +311,11 @@ public:
                     meta_[i].raw_end   = toU16(static_cast<size_t>(meta_[i].raw_end) - removedRaw);
                 }
             }
+        }
+        // M-3: 不正バイト間の文字削除で前後が有効 UTF-8 へ結合された稀なケースでも I1 を維持する
+        if (erasedBytePos > 0 && erasedBytePos < kanaText_.size() &&
+            KanaUtils::isUtf8Continuation(static_cast<unsigned char>(kanaText_[erasedBytePos]))) {
+            resyncMetaCountIfNeeded();
         }
         return true;
     }
@@ -377,6 +391,14 @@ public:
 private:
     static constexpr uint16_t toU16(size_t v) noexcept {
         return static_cast<uint16_t>(v > 0xFFFFu ? 0xFFFFu : v);
+    }
+
+    // 不正バイト同士の境界結合が起きた場合のみ meta_ 件数を countUtf8Chars(kanaText_) に再同期する
+    void resyncMetaCountIfNeeded() {
+        const size_t actualChars = KanaUtils::countUtf8Chars(kanaText_);
+        if (meta_.size() == actualChars) return;
+        std::string savedText = std::move(kanaText_);
+        assignPlainText(savedText);
     }
 
     std::string               kanaText_;

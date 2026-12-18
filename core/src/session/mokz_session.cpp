@@ -7,6 +7,59 @@
 
 namespace mokz {
 
+namespace {
+
+// I-4: rawInput_ の無制限増加もプレエディット上限に連動して制限する
+constexpr size_t kMaxRawInputBytes = kMaxPreeditBytes * 2u;
+
+bool canAppendToPreedit(const std::string& cur, size_t addBytes, size_t addChars) noexcept {
+    if (addBytes > kMaxPreeditBytes || cur.size() > kMaxPreeditBytes - addBytes) {
+        return false;
+    }
+    const size_t curChars = KanaUtils::countUtf8Chars(cur);
+    if (addChars > kMaxPreeditChars || curChars > kMaxPreeditChars - addChars) {
+        return false;
+    }
+    return true;
+}
+
+bool canReplacePreeditRange(const std::string& cur,
+                            size_t removedBytes,
+                            size_t removedChars,
+                            size_t addedBytes,
+                            size_t addedChars) noexcept {
+    const size_t baseBytes = (removedBytes <= cur.size()) ? (cur.size() - removedBytes) : 0u;
+    if (addedBytes > kMaxPreeditBytes || baseBytes > kMaxPreeditBytes - addedBytes) {
+        return false;
+    }
+    const size_t curChars  = KanaUtils::countUtf8Chars(cur);
+    const size_t baseChars = (removedChars <= curChars) ? (curChars - removedChars) : 0u;
+    if (addedChars > kMaxPreeditChars || baseChars > kMaxPreeditChars - addedChars) {
+        return false;
+    }
+    return true;
+}
+
+std::string truncatePreeditToLimit(std::string_view text) {
+    size_t pos   = 0;
+    size_t chars = 0;
+    while (pos < text.size() && chars < kMaxPreeditChars) {
+        const size_t step = KanaUtils::nextUtf8Step(text, pos);
+        if (step == 0u || pos + step > kMaxPreeditBytes) break;
+        pos += step;
+        ++chars;
+    }
+    return std::string(text.substr(0, pos));
+}
+
+void appendRawInputBounded(std::string& rawInput, char c) {
+    if (rawInput.size() < kMaxRawInputBytes) {
+        rawInput += c;
+    }
+}
+
+} // namespace
+
 MokzSession::MokzSession(EngineRuntime& runtime)
     : runtime_(runtime),
       ownedWorkspace_(std::make_unique<EngineWorkspace>()),
@@ -201,32 +254,39 @@ bool MokzSession::reconvertFocusedSegmentAsJapanese() {
 
     // tempAsciiMode_ 由来の生 ASCII スパン ("Made" -> "まで" 等) は preedit / dualBuffer 側もかなへ更新する
     if (oldSlice != forcedKana) {
-        std::string origRaw(dualBuffer_.rawSliceForKanaRange(
-            static_cast<size_t>(clampedStart), static_cast<size_t>(clampedEnd)));
-        if (origRaw.empty()) {
-            origRaw.assign(oldSlice.data(), oldSlice.size());
-        }
-        auto units = DualInputBuffer::convertAsciiToUnits(origRaw);
-        std::string rebuilt;
-        for (const auto& u : units) rebuilt += u.kana;
-        if (rebuilt != forcedKana) {
-            units.clear();
-            units.push_back({forcedKana, origRaw, false});
-        }
-        dualBuffer_.replaceCharRange(clampedStart, clampedEnd, units);
-        currentPreedit_.replace(bStart, bEnd - bStart, forcedKana);
-
-        const int oldChars   = clampedEnd - clampedStart;
-        const int newChars   = static_cast<int>(KanaUtils::countUtf8Chars(forcedKana));
-        const int deltaChars = newChars - oldChars;
-        segEnd = clampedStart + newChars;
-        if (deltaChars != 0) {
-            for (size_t i = static_cast<size_t>(segIdx) + 1; i < currentSegments_.size(); ++i) {
-                currentSegments_[i].startChar += deltaChars;
-                currentSegments_[i].endChar   += deltaChars;
+        const size_t oldBytes = bEnd - bStart;
+        const int    oldChars = clampedEnd - clampedStart;
+        const int    newChars = static_cast<int>(KanaUtils::countUtf8Chars(forcedKana));
+        if (canReplacePreeditRange(currentPreedit_,
+                                   oldBytes,
+                                   static_cast<size_t>(oldChars),
+                                   forcedKana.size(),
+                                   static_cast<size_t>(newChars))) {
+            std::string origRaw(dualBuffer_.rawSliceForKanaRange(
+                static_cast<size_t>(clampedStart), static_cast<size_t>(clampedEnd)));
+            if (origRaw.empty()) {
+                origRaw.assign(oldSlice.data(), oldSlice.size());
             }
+            auto units = DualInputBuffer::convertAsciiToUnits(origRaw);
+            std::string rebuilt;
+            for (const auto& u : units) rebuilt += u.kana;
+            if (rebuilt != forcedKana) {
+                units.clear();
+                units.push_back({forcedKana, origRaw, false});
+            }
+            dualBuffer_.replaceCharRange(clampedStart, clampedEnd, units);
+            currentPreedit_.replace(bStart, oldBytes, forcedKana);
+
+            const int deltaChars = newChars - oldChars;
+            segEnd = clampedStart + newChars;
+            if (deltaChars != 0) {
+                for (size_t i = static_cast<size_t>(segIdx) + 1; i < currentSegments_.size(); ++i) {
+                    currentSegments_[i].startChar += deltaChars;
+                    currentSegments_[i].endChar   += deltaChars;
+                }
+            }
+            charPos_ = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
         }
-        charPos_ = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
     }
 
     // 英語ノード注入を完全抑止して MARISA-Trie + KenLM のみで再変換（文節切り直し含む）
@@ -318,6 +378,15 @@ bool MokzSession::tryAutoSplitTempAsciiToJapanese() {
     const int replaceStartChar = std::max(0, charPos_ - removedChars);
     const int replaceEndChar   = charPos_;
 
+    const int addedChars = static_cast<int>(KanaUtils::countUtf8Chars(splitRes.kanaPart));
+    if (!canReplacePreeditRange(currentPreedit_,
+                                romajiByteLen,
+                                static_cast<size_t>(removedChars),
+                                splitRes.kanaPart.size(),
+                                static_cast<size_t>(addedChars))) {
+        return false;
+    }
+
     auto splitUnits = DualInputBuffer::convertAsciiToUnits(romajiSlice);
     std::string rebuiltKana;
     for (const auto& u : splitUnits) {
@@ -330,8 +399,7 @@ bool MokzSession::tryAutoSplitTempAsciiToJapanese() {
     dualBuffer_.replaceCharRange(replaceStartChar, replaceEndChar, splitUnits);
 
     currentPreedit_.replace(romajiByteStart, romajiByteLen, splitRes.kanaPart);
-    const int addedChars = static_cast<int>(KanaUtils::countUtf8Chars(splitRes.kanaPart));
-    charPos_             = std::max(0, charPos_ - removedChars + addedChars);
+    charPos_ = std::max(0, charPos_ - removedChars + addedChars);
 
     tempAsciiMode_ = false;
     romajiConverter_.clear();
@@ -420,7 +488,7 @@ void MokzSession::flushPending() {
 void MokzSession::restoreInputtingText(std::string preedit, int charPos) {
     resetInternal();
     leftContext_.clear();
-    currentPreedit_ = std::move(preedit);
+    currentPreedit_ = truncatePreeditToLimit(preedit);
     dualBuffer_.assignPlainText(currentPreedit_);
     const int totalChars = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
     charPos_ = std::clamp(charPos, 0, totalChars);
@@ -447,8 +515,10 @@ void MokzSession::flushPendingAtCursor() {
 
 void MokzSession::insertConfirmedAtCursor(std::string_view s) {
     if (s.empty()) return;
+    const size_t addChars = KanaUtils::countUtf8Chars(s);
+    if (!canAppendToPreedit(currentPreedit_, s.size(), addChars)) return;
     currentPreedit_ = KanaUtils::insertAtUtf8Char(currentPreedit_, charPos_, s);
-    charPos_ += static_cast<int>(KanaUtils::countUtf8Chars(s));
+    charPos_ += static_cast<int>(addChars);
     const int totalChars = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
     charPos_ = std::clamp(charPos_, 0, totalChars);
 }
@@ -461,11 +531,14 @@ void MokzSession::insertUnitsAtCursor(const std::vector<RomajiConverter::Emitted
         combinedKana += u.kana;
     }
     if (combinedKana.empty()) return;
+    const size_t addChars = KanaUtils::countUtf8Chars(combinedKana);
+    if (!canAppendToPreedit(currentPreedit_, combinedKana.size(), addChars)) return;
     dualBuffer_.insertUnitsAt(charPos_, units, extraFlags);
     insertConfirmedAtCursor(combinedKana);
 }
 
 void MokzSession::insertExplicitAsciiAtCursor(char c) {
+    if (!canAppendToPreedit(currentPreedit_, 1u, 1u)) return;
     dualBuffer_.insertExplicitAsciiAt(charPos_, c);
     const char buf[2] = {c, '\0'};
     insertConfirmedAtCursor(std::string_view(buf, 1));
@@ -1324,7 +1397,7 @@ void MokzSession::enterTempAsciiWithUppercase(char c) {
         romajiConverter_.clear();
 
         currentMode_    = ImeMode::INPUTTING;
-        currentPreedit_ = std::move(preserved);
+        currentPreedit_ = truncatePreeditToLimit(preserved);
         dualBuffer_.assignPlainText(currentPreedit_);
         charPos_        = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
     } else {
@@ -1335,8 +1408,10 @@ void MokzSession::enterTempAsciiWithUppercase(char c) {
         selectedIndex_      = 0;
     }
 
-    insertExplicitAsciiAtCursor(c);
-    rawInput_ += c;
+    if (canAppendToPreedit(currentPreedit_, 1u, 1u)) {
+        insertExplicitAsciiAtCursor(c);
+        appendRawInputBounded(rawInput_, c);
+    }
     tempAsciiMode_ = true;
 }
 
@@ -1809,15 +1884,20 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
             }
 
             if (isShiftUppercaseLetter) {
-                insertExplicitAsciiAtCursor(shiftUppercaseChar);
-                rawInput_ += shiftUppercaseChar;
+                if (canAppendToPreedit(currentPreedit_, 1u, 1u)) {
+                    insertExplicitAsciiAtCursor(shiftUppercaseChar);
+                    appendRawInputBounded(rawInput_, shiftUppercaseChar);
+                }
                 return snapshot(true);
             }
 
             if (!hasCtrl && !hasAlt && !hasTab && isPrintable) {
+                if (!canAppendToPreedit(currentPreedit_, 1u, 1u)) {
+                    return snapshot(true);
+                }
                 if (ev.ascii == '.') {
                     // Issue #17: '.' は一旦 '。' として保持し、直後に英数字が続いた場合のみ半角 '.' へ昇格する
-                    rawInput_ += ev.ascii;
+                    appendRawInputBounded(rawInput_, ev.ascii);
                     insertUnitsAtCursor({{"。", ".", false}}, FLAG_NONE);
                     return snapshot(true);
                 }
@@ -1829,7 +1909,7 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                         const std::string prevCh = KanaUtils::substrByUtf8Char(currentPreedit_, charPos_ - 1, 1);
                         prevIsDigit = (prevCh.size() == 1 && prevCh[0] >= '0' && prevCh[0] <= '9');
                     }
-                    rawInput_ += ev.ascii;
+                    appendRawInputBounded(rawInput_, ev.ascii);
                     insertUnitsAtCursor({{"、", ",", false}}, FLAG_NONE);
                     if (!prevIsDigit) {
                         tempAsciiMode_ = false;
@@ -1839,7 +1919,7 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                 }
                 (void)tryPromotePrecedingAsciiPunctuation(ev.ascii);
                 insertExplicitAsciiAtCursor(ev.ascii);
-                rawInput_ += ev.ascii;
+                appendRawInputBounded(rawInput_, ev.ascii);
                 if (ev.ascii >= 'a' && ev.ascii <= 'z') {
                     // Issue #9: Shift+大文字起点の英語部分＋後続日本語ローマ字の境界を自動判別
                     (void)tryAutoSplitTempAsciiToJapanese();
@@ -1956,6 +2036,10 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
         }
 
         if (!hasCtrl && !hasAlt && !hasTab && isPrintable) {
+            // I-4: 未確定バッファ上限到達時は入力を安全に拒否し、メモリ無制限増加を防止する
+            if (!canAppendToPreedit(currentPreedit_, 1u, 1u)) {
+                return snapshot(true);
+            }
             // Issue #17: 直前が '。' / '、' かつ前後が英数字で挟まれる場合は半角 '.' / ',' へ昇格
             (void)tryPromotePrecedingAsciiPunctuation(ev.ascii);
 
@@ -1969,14 +2053,14 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                 const IntentEvaluation curIntent = evaluateCurrentIntent();
                 if (curIntent.intent == InputIntent::LikelyEnglish) {
                     flushPendingAtCursor();
-                    rawInput_ += ev.ascii;
+                    appendRawInputBounded(rawInput_, ev.ascii);
                     const std::string sym(1, ev.ascii);
                     insertUnitsAtCursor({{sym, sym, false}}, FLAG_NONE);
                     updateInputtingSuggestions();
                     return snapshot(true);
                 }
             }
-            rawInput_ += ev.ascii;
+            appendRawInputBounded(rawInput_, ev.ascii);
             auto res = romajiConverter_.feedWithUnits(ev.ascii);
             if (!res.units.empty()) {
                 insertUnitsAtCursor(res.units);

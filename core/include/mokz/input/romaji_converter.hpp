@@ -1,14 +1,123 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstring>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 namespace mokz {
+
+namespace detail {
+
+struct RomajiEntry {
+    std::string_view romaji;
+    std::string_view kana;
+};
+
+inline constexpr auto buildSortedRomajiTable() noexcept {
+    auto entries = std::to_array<RomajiEntry>({
+        // 基本母音・清音・濁音・半濁音
+        {"a", "あ"}, {"i", "い"}, {"u", "う"}, {"e", "え"}, {"o", "お"},
+        {"ka", "か"}, {"ki", "き"}, {"ku", "く"}, {"ke", "け"}, {"ko", "こ"},
+        {"ga", "が"}, {"gi", "ぎ"}, {"gu", "ぐ"}, {"ge", "げ"}, {"go", "ご"},
+        {"sa", "さ"}, {"si", "し"}, {"su", "す"}, {"se", "せ"}, {"so", "そ"},
+        {"shi", "し"},
+        {"za", "ざ"}, {"zi", "じ"}, {"zu", "ず"}, {"ze", "ぜ"}, {"zo", "ぞ"},
+        {"ji", "じ"},
+        {"ta", "た"}, {"ti", "ち"}, {"tu", "つ"}, {"te", "て"}, {"to", "と"},
+        {"chi", "ち"}, {"tsu", "つ"},
+        {"da", "だ"}, {"di", "ぢ"}, {"du", "づ"}, {"de", "で"}, {"do", "ど"},
+        {"na", "な"}, {"ni", "に"}, {"nu", "ぬ"}, {"ne", "ね"}, {"no", "の"},
+        {"nn", "ん"}, {"xn", "ん"},
+        {"ha", "は"}, {"hi", "ひ"}, {"hu", "ふ"}, {"he", "へ"}, {"ho", "ほ"},
+        {"fu", "ふ"},
+        {"ba", "ば"}, {"bi", "び"}, {"bu", "ぶ"}, {"be", "べ"}, {"bo", "ぼ"},
+        {"pa", "ぱ"}, {"pi", "ぴ"}, {"pu", "ぷ"}, {"pe", "ぺ"}, {"po", "ぽ"},
+        {"ma", "ま"}, {"mi", "み"}, {"mu", "む"}, {"me", "め"}, {"mo", "も"},
+        {"ya", "や"}, {"yu", "ゆ"}, {"yo", "よ"},
+        {"ra", "ら"}, {"ri", "り"}, {"ru", "る"}, {"re", "れ"}, {"ro", "ろ"},
+        {"wa", "わ"}, {"wi", "うぃ"}, {"we", "うぇ"}, {"wo", "を"},
+
+        // 拗音・外来音
+        {"kya", "きゃ"}, {"kyu", "きゅ"}, {"kyo", "きょ"},
+        {"gya", "ぎゃ"}, {"gyu", "ぎゅ"}, {"gyo", "ぎょ"},
+        {"sya", "しゃ"}, {"syu", "しゅ"}, {"syo", "しょ"},
+        {"sha", "しゃ"}, {"shu", "しゅ"}, {"she", "しぇ"}, {"sho", "しょ"},
+        {"zya", "じゃ"}, {"zyu", "じゅ"}, {"zyo", "じょ"},
+        {"ja", "じゃ"}, {"ju", "じゅ"}, {"je", "じぇ"}, {"jo", "じょ"},
+        {"tya", "ちゃ"}, {"tyu", "ちゅ"}, {"tyo", "ちょ"},
+        {"cha", "ちゃ"}, {"chu", "ちゅ"}, {"che", "ちぇ"}, {"cho", "ちょ"},
+        {"dya", "ぢゃ"}, {"dyu", "ぢゅ"}, {"dyo", "ぢょ"},
+        {"nya", "にゃ"}, {"nyu", "にゅ"}, {"nyo", "にょ"},
+        {"hya", "ひゃ"}, {"hyu", "ひゅ"}, {"hyo", "ひょ"},
+        {"bya", "びゃ"}, {"byu", "びゅ"}, {"byo", "びょ"},
+        {"pya", "ぴゃ"}, {"pyu", "ぴゅ"}, {"pyo", "ぴょ"},
+        {"mya", "みゃ"}, {"myu", "みゅ"}, {"myo", "みょ"},
+        {"rya", "りゃ"}, {"ryu", "りゅ"}, {"ryo", "りょ"},
+        {"fa", "ふぁ"}, {"fi", "ふぃ"}, {"fe", "ふぇ"}, {"fo", "ふぉ"},
+        {"va", "ゔぁ"}, {"vi", "ゔぃ"}, {"vu", "ゔ"}, {"ve", "ゔぇ"}, {"vo", "ゔぉ"},
+        {"twu", "とぅ"}, {"dwu", "どぅ"},
+
+        // 小書き文字
+        {"xa", "ぁ"}, {"xi", "ぃ"}, {"xu", "ぅ"}, {"xe", "ぇ"}, {"xo", "ぉ"},
+        {"la", "ぁ"}, {"li", "ぃ"}, {"lu", "ぅ"}, {"le", "ぇ"}, {"lo", "ぉ"},
+        {"xtsu", "っ"}, {"ltsu", "っ"}, {"xtu", "っ"}, {"ltu", "っ"},
+        {"xya", "ゃ"}, {"xyu", "ゅ"}, {"xyo", "ょ"},
+        {"lya", "ゃ"}, {"lyu", "ゅ"}, {"lyo", "ょ"},
+        {"xwa", "ゎ"}, {"lwa", "ゎ"},
+        {"n'", "ん"},
+
+        // 標準拡張
+        {"jya", "じゃ"}, {"jyi", "じぃ"}, {"jyu", "じゅ"}, {"jye", "じぇ"}, {"jyo", "じょ"},
+        {"tsa", "つぁ"}, {"tsi", "つぃ"}, {"tse", "つぇ"}, {"tso", "つぉ"},
+        {"fya", "ふゃ"}, {"fyu", "ふゅ"}, {"fyo", "ふょ"},
+        {"tha", "てゃ"}, {"thi", "てぃ"}, {"thu", "てゅ"}, {"the", "てぇ"}, {"tho", "てょ"},
+        {"dha", "でゃ"}, {"dhi", "でぃ"}, {"dhu", "でゅ"}, {"dhe", "でぇ"}, {"dho", "でょ"},
+        {"qa", "くぁ"}, {"qi", "くぃ"}, {"qu", "く"}, {"qe", "くぇ"}, {"qo", "くぉ"},
+        {"sye", "しぇ"}, {"zye", "じぇ"}, {"tye", "ちぇ"}, {"dye", "ぢぇ"},
+        {"cya", "ちゃ"}, {"cyu", "ちゅ"}, {"cye", "ちぇ"}, {"cyo", "ちょ"},
+        {"vya", "ゔゃ"}, {"vyu", "ゔゅ"}, {"vyo", "ゔょ"},
+        {"wha", "うぁ"}, {"whi", "うぃ"}, {"whu", "う"}, {"whe", "うぇ"}, {"who", "うぉ"},
+        {"gwa", "ぐぁ"}, {"gwi", "ぐぃ"}, {"gwu", "ぐ"}, {"gwe", "ぐぇ"}, {"gwo", "ぐぉ"},
+        {"kwa", "くぁ"}, {"kwi", "くぃ"}, {"kwu", "く"}, {"kwe", "くぇ"}, {"kwo", "くぉ"},
+        {"tcha", "っちゃ"}, {"tchi", "っち"}, {"tchu", "っちゅ"}, {"tche", "っちぇ"}, {"tcho", "っちょ"},
+
+        // 記号
+        {"-", "ー"}, {",", "、"}, {".", "。"},
+        {"[", "「"}, {"]", "」"}, {"/", "・"},
+        {"!", "！"}, {"?", "？"}, {"~", "〜"},
+    });
+
+    // コンパイル時に辞書順ソート（重複・空エントリは static_assert で検証）
+    for (size_t i = 1; i < entries.size(); ++i) {
+        const RomajiEntry key = entries[i];
+        size_t j = i;
+        while (j > 0 && key.romaji < entries[j - 1].romaji) {
+            entries[j] = entries[j - 1];
+            --j;
+        }
+        entries[j] = key;
+    }
+    return entries;
+}
+
+template <size_t N>
+inline constexpr bool isStrictlySortedRomajiTable(const std::array<RomajiEntry, N>& tbl) noexcept {
+    for (size_t i = 0; i < N; ++i) {
+        if (tbl[i].romaji.empty() || tbl[i].kana.empty()) return false;
+        if (i > 0 && !(tbl[i - 1].romaji < tbl[i].romaji)) return false;
+    }
+    return true;
+}
+
+inline constexpr auto kRomajiTable = buildSortedRomajiTable();
+static_assert(isStrictlySortedRomajiTable(kRomajiTable),
+              "kRomajiTable must be strictly sorted with no empty or duplicate entries");
+
+} // namespace detail
 
 class RomajiConverter {
 public:
@@ -29,12 +138,10 @@ public:
         std::string              pendingRawAscii;
     };
 
-    RomajiConverter() {
-        initTable();
-    }
+    RomajiConverter() noexcept = default;
 
-    // ゼロヒープ・固定長バッファで生 ASCII 列をローマ字→かな強制変換する（Issue #20 フォールバック用）。
-    // 戻り値は outBuf へ書き込んだバイト数（outCap を超えない）。
+    // M-6: ゼロヒープ・固定長バッファで生 ASCII 列をローマ字→かな強制変換する（Issue #20 フォールバック用）。
+    // 戻り値は outBuf へ書き込んだバイト数（outCap を超えず、マルチバイト UTF-8 を途中切断しない）。
     static size_t convertAsciiToKanaFixed(
         std::string_view rawAscii,
         char* outBuf,
@@ -43,13 +150,18 @@ public:
         if (rawAscii.empty() || outBuf == nullptr || outCap == 0) {
             return 0;
         }
-        const RomajiConverter& shared = sharedInstance();
-        size_t outLen = 0;
-        auto appendBytes = [&](std::string_view sv) noexcept {
-            if (sv.empty() || outLen >= outCap) return;
-            const size_t n = std::min(sv.size(), outCap - outLen);
-            std::memcpy(outBuf + outLen, sv.data(), n);
-            outLen += n;
+        size_t outLen     = 0;
+        bool   overflowed = false;
+        auto appendBytes = [&](std::string_view sv) noexcept -> bool {
+            if (overflowed || sv.empty()) return !overflowed;
+            // M-6: 残容量不足時にマルチバイト UTF-8 を途中切断せず安全に打ち切る
+            if (sv.size() > outCap - outLen) {
+                overflowed = true;
+                return false;
+            }
+            std::memcpy(outBuf + outLen, sv.data(), sv.size());
+            outLen += sv.size();
+            return true;
         };
 
         char pend[16];
@@ -64,57 +176,40 @@ public:
             pendLen -= count;
         };
 
-        auto lookupExact = [&](std::string_view sv) noexcept -> std::string_view {
-            for (const auto& entry : shared.sortedTable_) {
-                if (entry.first == sv) return entry.second;
-            }
-            return {};
-        };
-
-        auto isPrefixView = [&](std::string_view sv) noexcept -> bool {
-            if (sv.empty()) return false;
-            for (const auto& entry : shared.sortedTable_) {
-                if (entry.first.size() > sv.size() &&
-                    entry.first.compare(0, sv.size(), sv) == 0) {
-                    return true;
-                }
-            }
-            return false;
-        };
-
         for (char rawC : rawAscii) {
+            if (overflowed) break;
             const unsigned char uc = static_cast<unsigned char>(rawC);
             const char lowerC = (uc >= 'A' && uc <= 'Z')
                                     ? static_cast<char>(uc - 'A' + 'a')
                                     : static_cast<char>(uc);
             if (pendLen >= sizeof(pend)) {
-                appendBytes(std::string_view(pend, 1));
+                if (!appendBytes(std::string_view(pend, 1))) break;
                 eraseFront(1);
             }
             pend[pendLen++] = lowerC;
 
-            while (pendLen > 0) {
+            while (pendLen > 0 && !overflowed) {
                 const std::string_view pView(pend, pendLen);
-                const std::string_view exact = lookupExact(pView);
+                const std::string_view exact = lookupExactFixed(pView);
                 if (!exact.empty()) {
-                    appendBytes(exact);
+                    (void)appendBytes(exact);
                     pendLen = 0;
                     break;
                 }
 
                 if (isDoubleConsonantAt(pView)) {
-                    appendBytes("っ");
+                    if (!appendBytes("っ")) break;
                     eraseFront(1);
                     continue;
                 }
 
                 if (isNBeforeNonVowelAt(pView)) {
-                    appendBytes("ん");
+                    if (!appendBytes("ん")) break;
                     eraseFront(pend[1] == '\'' ? 2u : 1u);
                     continue;
                 }
 
-                if (isPrefixView(pView)) {
+                if (isStrictPrefixFixed(pView)) {
                     break;
                 }
 
@@ -122,13 +217,13 @@ public:
                 bool hasPrefixSuffix     = false;
                 for (size_t i = 1; i < pendLen; ++i) {
                     const std::string_view sub(pend + i, pendLen - i);
-                    if (!lookupExact(sub).empty() ||
+                    if (!lookupExactFixed(sub).empty() ||
                         isDoubleConsonantAt(sub) ||
                         isNBeforeNonVowelAt(sub)) {
                         hasResolvableSuffix = true;
                         break;
                     }
-                    if (isPrefixView(sub)) {
+                    if (isStrictPrefixFixed(sub)) {
                         hasPrefixSuffix = true;
                     }
                 }
@@ -136,20 +231,20 @@ public:
                     break;
                 }
 
-                appendBytes(std::string_view(pend, 1));
+                if (!appendBytes(std::string_view(pend, 1))) break;
                 eraseFront(1);
             }
         }
 
         // Flush remaining pending characters
-        if (pendLen > 0) {
+        if (!overflowed && pendLen > 0) {
             const bool trailingN = (pend[pendLen - 1] == 'n');
             const size_t literalEnd = trailingN ? (pendLen - 1) : pendLen;
-            if (literalEnd > 0) {
-                appendBytes(std::string_view(pend, literalEnd));
+            for (size_t i = 0; i < literalEnd && !overflowed; ++i) {
+                (void)appendBytes(std::string_view(pend + i, 1));
             }
-            if (trailingN) {
-                appendBytes("ん");
+            if (!overflowed && trailingN) {
+                (void)appendBytes("ん");
             }
         }
         return outLen;
@@ -168,8 +263,9 @@ public:
         // 末尾側サフィックスが有効なローマ字プレフィックスであり、かつどのサフィックスも
         // まだかな確定（完全一致・促音・撥音）できない間は pending_ に保持する。
         while (!pending_.empty()) {
-            if (auto it = table_.find(pending_); it != table_.end()) {
-                units.push_back({it->second, pendingRaw_, false});
+            const std::string_view exact = lookupExactFixed(pending_);
+            if (!exact.empty()) {
+                units.push_back({std::string(exact), pendingRaw_, false});
                 pending_.clear();
                 pendingRaw_.clear();
                 break;
@@ -195,21 +291,21 @@ public:
                 continue;
             }
 
-            if (isPrefix(pending_)) {
+            if (isStrictPrefixFixed(pending_)) {
                 break;
             }
 
             bool hasResolvableSuffix = false;
             bool hasPrefixSuffix     = false;
             for (size_t i = 1; i < pending_.size(); ++i) {
-                const std::string sub = pending_.substr(i);
-                if (table_.find(sub) != table_.end() ||
+                const std::string_view sub(pending_.data() + i, pending_.size() - i);
+                if (!lookupExactFixed(sub).empty() ||
                     isDoubleConsonantAt(sub) ||
                     isNBeforeNonVowelAt(sub)) {
                     hasResolvableSuffix = true;
                     break;
                 }
-                if (isPrefix(sub)) {
+                if (isStrictPrefixFixed(sub)) {
                     hasPrefixSuffix = true;
                 }
             }
@@ -283,15 +379,8 @@ public:
         return res;
     }
 
-    bool isValidPendingPrefix(std::string_view s) const {
-        if (s.empty()) return false;
-        for (const auto& [key, val] : table_) {
-            (void)val;
-            if (key.size() > s.size() && key.compare(0, s.size(), s) == 0) {
-                return true;
-            }
-        }
-        return false;
+    bool isValidPendingPrefix(std::string_view s) const noexcept {
+        return isStrictPrefixFixed(s);
     }
 
     void setPending(std::string_view s) {
@@ -354,9 +443,10 @@ public:
         if (pending == "n") {
             raw.emplace_back("ん");
         }
-        for (const auto& [key, val] : table_) {
-            if (key.size() >= pending.size() && key.compare(0, pending.size(), pending) == 0) {
-                raw.push_back(val);
+        for (const auto& entry : detail::kRomajiTable) {
+            if (entry.romaji.size() >= pending.size() &&
+                entry.romaji.compare(0, pending.size(), pending) == 0) {
+                raw.emplace_back(entry.kana);
             }
         }
         if (raw.empty()) {
@@ -390,115 +480,55 @@ public:
     }
 
 private:
-    static const RomajiConverter& sharedInstance() {
-        static const RomajiConverter instance;
-        return instance;
+    static constexpr size_t lowerBoundIndex(std::string_view sv) noexcept {
+        size_t lo = 0;
+        size_t hi = detail::kRomajiTable.size();
+        while (lo < hi) {
+            const size_t mid = lo + (hi - lo) / 2u;
+            if (detail::kRomajiTable[mid].romaji < sv) {
+                lo = mid + 1u;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    static constexpr std::string_view lookupExactFixed(std::string_view sv) noexcept {
+        if (sv.empty()) return {};
+        const size_t idx = lowerBoundIndex(sv);
+        if (idx < detail::kRomajiTable.size() && detail::kRomajiTable[idx].romaji == sv) {
+            return detail::kRomajiTable[idx].kana;
+        }
+        return {};
+    }
+
+    static constexpr bool isStrictPrefixFixed(std::string_view sv) noexcept {
+        if (sv.empty()) return false;
+        size_t idx = lowerBoundIndex(sv);
+        if (idx < detail::kRomajiTable.size() && detail::kRomajiTable[idx].romaji == sv) {
+            ++idx;
+        }
+        return idx < detail::kRomajiTable.size() &&
+               detail::kRomajiTable[idx].romaji.size() > sv.size() &&
+               detail::kRomajiTable[idx].romaji.compare(0, sv.size(), sv) == 0;
     }
 
     std::string pending_;
     std::string pendingRaw_;
-    std::unordered_map<std::string, std::string> table_;
-    std::vector<std::pair<std::string_view, std::string_view>> sortedTable_;
 
-    static bool isDoubleConsonantAt(std::string_view s) noexcept {
+    static constexpr bool isDoubleConsonantAt(std::string_view s) noexcept {
         return s.size() >= 2 && s[0] == s[1] &&
                s[0] >= 'a' && s[0] <= 'z' &&
                s[0] != 'n' && s[0] != 'a' && s[0] != 'i' &&
                s[0] != 'u' && s[0] != 'e' && s[0] != 'o';
     }
 
-    static bool isNBeforeNonVowelAt(std::string_view s) noexcept {
+    static constexpr bool isNBeforeNonVowelAt(std::string_view s) noexcept {
         return s.size() >= 2 && s[0] == 'n' &&
                s[1] != 'a' && s[1] != 'i' && s[1] != 'u' &&
                s[1] != 'e' && s[1] != 'o' && s[1] != 'y' &&
                s[1] != 'n';
-    }
-
-    bool isPrefix(const std::string& s) const {
-        for (const auto& [key, val] : table_) {
-            (void)val;
-            if (key.size() > s.size() && key.rfind(s, 0) == 0) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    void initTable() {
-        table_["a"] = "あ"; table_["i"] = "い"; table_["u"] = "う"; table_["e"] = "え"; table_["o"] = "お";
-        table_["ka"] = "か"; table_["ki"] = "き"; table_["ku"] = "く"; table_["ke"] = "け"; table_["ko"] = "こ";
-        table_["ga"] = "が"; table_["gi"] = "ぎ"; table_["gu"] = "ぐ"; table_["ge"] = "げ"; table_["go"] = "ご";
-        table_["sa"] = "さ"; table_["si"] = "し"; table_["su"] = "す"; table_["se"] = "せ"; table_["so"] = "そ";
-        table_["shi"] = "し";
-        table_["za"] = "ざ"; table_["zi"] = "じ"; table_["zu"] = "ず"; table_["ze"] = "ぜ"; table_["zo"] = "ぞ";
-        table_["ji"] = "じ";
-        table_["ta"] = "た"; table_["ti"] = "ち"; table_["tu"] = "つ"; table_["te"] = "て"; table_["to"] = "と";
-        table_["chi"] = "ち"; table_["tsu"] = "つ";
-        table_["da"] = "だ"; table_["di"] = "ぢ"; table_["du"] = "づ"; table_["de"] = "で"; table_["do"] = "ど";
-        table_["na"] = "な"; table_["ni"] = "に"; table_["nu"] = "ぬ"; table_["ne"] = "ね"; table_["no"] = "の";
-        table_["nn"] = "ん"; table_["xn"] = "ん";
-        table_["ha"] = "は"; table_["hi"] = "ひ"; table_["hu"] = "ふ"; table_["he"] = "へ"; table_["ho"] = "ほ";
-        table_["fu"] = "ふ";
-        table_["ba"] = "ば"; table_["bi"] = "び"; table_["bu"] = "ぶ"; table_["be"] = "べ"; table_["bo"] = "ぼ";
-        table_["pa"] = "ぱ"; table_["pi"] = "ぴ"; table_["pu"] = "ぷ"; table_["pe"] = "ぺ"; table_["po"] = "ぽ";
-        table_["ma"] = "ま"; table_["mi"] = "み"; table_["mu"] = "む"; table_["me"] = "め"; table_["mo"] = "も";
-        table_["ya"] = "や"; table_["yu"] = "ゆ"; table_["yo"] = "よ";
-        table_["ra"] = "ら"; table_["ri"] = "り"; table_["ru"] = "る"; table_["re"] = "れ"; table_["ro"] = "ろ";
-        table_["wa"] = "わ"; table_["wi"] = "うぃ"; table_["we"] = "うぇ"; table_["wo"] = "を";
-
-        // 拗音・外来音
-        table_["kya"] = "きゃ"; table_["kyu"] = "きゅ"; table_["kyo"] = "きょ";
-        table_["gya"] = "ぎゃ"; table_["gyu"] = "ぎゅ"; table_["gyo"] = "ぎょ";
-        table_["sya"] = "しゃ"; table_["syu"] = "しゅ"; table_["syo"] = "しょ";
-        table_["sha"] = "しゃ"; table_["shu"] = "しゅ"; table_["she"] = "しぇ"; table_["sho"] = "しょ";
-        table_["zya"] = "じゃ"; table_["zyu"] = "じゅ"; table_["zyo"] = "じょ";
-        table_["ja"] = "じゃ"; table_["ju"] = "じゅ"; table_["je"] = "じぇ"; table_["jo"] = "じょ";
-        table_["tya"] = "ちゃ"; table_["tyu"] = "ちゅ"; table_["tyo"] = "ちょ";
-        table_["cha"] = "ちゃ"; table_["chu"] = "ちゅ"; table_["che"] = "ちぇ"; table_["cho"] = "ちょ";
-        table_["dya"] = "ぢゃ"; table_["dyu"] = "ぢゅ"; table_["dyo"] = "ぢょ";
-        table_["nya"] = "にゃ"; table_["nyu"] = "にゅ"; table_["nyo"] = "にょ";
-        table_["hya"] = "ひゃ"; table_["hyu"] = "ひゅ"; table_["hyo"] = "ひょ";
-        table_["bya"] = "びゃ"; table_["byu"] = "びゅ"; table_["byo"] = "びょ";
-        table_["pya"] = "ぴゃ"; table_["pyu"] = "ぴゅ"; table_["pyo"] = "ぴょ";
-        table_["mya"] = "みゃ"; table_["myu"] = "みゅ"; table_["myo"] = "みょ";
-        table_["rya"] = "りゃ"; table_["ryu"] = "りゅ"; table_["ryo"] = "りょ";
-        table_["fa"] = "ふぁ"; table_["fi"] = "ふぃ"; table_["fe"] = "ふぇ"; table_["fo"] = "ふぉ";
-        table_["va"] = "ゔぁ"; table_["vi"] = "ゔぃ"; table_["vu"] = "ゔ"; table_["ve"] = "ゔぇ"; table_["vo"] = "ゔぉ";
-        table_["thi"] = "てぃ"; table_["dhi"] = "でぃ"; table_["twu"] = "とぅ"; table_["dwu"] = "どぅ";
-
-        // 小書き文字
-        table_["xa"] = "ぁ"; table_["xi"] = "ぃ"; table_["xu"] = "ぅ"; table_["xe"] = "ぇ"; table_["xo"] = "ぉ";
-        table_["la"] = "ぁ"; table_["li"] = "ぃ"; table_["lu"] = "ぅ"; table_["le"] = "ぇ"; table_["lo"] = "ぉ";
-        table_["xtsu"] = "っ"; table_["ltsu"] = "っ"; table_["xtu"] = "っ"; table_["ltu"] = "っ";
-        table_["xya"] = "ゃ"; table_["xyu"] = "ゅ"; table_["xyo"] = "ょ";
-        table_["lya"] = "ゃ"; table_["lyu"] = "ゅ"; table_["lyo"] = "ょ";
-        table_["xwa"] = "ゎ"; table_["lwa"] = "ゎ";
-        table_["n'"] = "ん";
-
-        // 標準拡張
-        table_["jya"] = "じゃ"; table_["jyi"] = "じぃ"; table_["jyu"] = "じゅ"; table_["jye"] = "じぇ"; table_["jyo"] = "じょ";
-        table_["tsa"] = "つぁ"; table_["tsi"] = "つぃ"; table_["tse"] = "つぇ"; table_["tso"] = "つぉ";
-        table_["fya"] = "ふゃ"; table_["fyu"] = "ふゅ"; table_["fyo"] = "ふょ";
-        table_["tha"] = "てゃ"; table_["thi"] = "てぃ"; table_["thu"] = "てゅ"; table_["the"] = "てぇ"; table_["tho"] = "てょ";
-        table_["dha"] = "でゃ"; table_["dhi"] = "でぃ"; table_["dhu"] = "でゅ"; table_["dhe"] = "でぇ"; table_["dho"] = "でょ";
-        table_["qa"] = "くぁ"; table_["qi"] = "くぃ"; table_["qu"] = "く"; table_["qe"] = "くぇ"; table_["qo"] = "くぉ";
-        table_["sye"] = "しぇ"; table_["zye"] = "じぇ"; table_["tye"] = "ちぇ"; table_["dye"] = "ぢぇ";
-        table_["cya"] = "ちゃ"; table_["cyu"] = "ちゅ"; table_["cye"] = "ちぇ"; table_["cyo"] = "ちょ";
-        table_["vya"] = "ゔゃ"; table_["vyu"] = "ゔゅ"; table_["vyo"] = "ゔょ";
-        table_["wha"] = "うぁ"; table_["whi"] = "うぃ"; table_["whu"] = "う"; table_["whe"] = "うぇ"; table_["who"] = "うぉ";
-        table_["gwa"] = "ぐぁ"; table_["gwi"] = "ぐぃ"; table_["gwu"] = "ぐ"; table_["gwe"] = "ぐぇ"; table_["gwo"] = "ぐぉ";
-        table_["kwa"] = "くぁ"; table_["kwi"] = "くぃ"; table_["kwu"] = "く"; table_["kwe"] = "くぇ"; table_["kwo"] = "くぉ";
-        table_["tcha"] = "っちゃ"; table_["tchi"] = "っち"; table_["tchu"] = "っちゅ"; table_["tche"] = "っちぇ"; table_["tcho"] = "っちょ";
-
-        // 記号
-        table_["-"] = "ー"; table_[","] = "、"; table_["."] = "。";
-        table_["["] = "「"; table_["]"] = "」"; table_["/"] = "・";
-        table_["!"] = "！"; table_["?"] = "？"; table_["~"] = "〜";
-
-        sortedTable_.reserve(table_.size());
-        for (const auto& kv : table_) {
-            sortedTable_.emplace_back(kv.first, kv.second);
-        }
     }
 };
 

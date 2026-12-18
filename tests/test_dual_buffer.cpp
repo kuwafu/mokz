@@ -369,4 +369,58 @@ MOKZ_TEST(DualBufferDeterministicFuzz12000Steps) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 5. I-4 未確定プレエディット上限保護テスト
+// ---------------------------------------------------------------------------
+MOKZ_TEST(I4PreeditUpperBoundProtection) {
+    mokz::EngineRuntime rt;
+    initCleanRuntime(rt, "mokz_test_preedit_cap");
+    mokz::MokzSession session(rt);
+
+    // 1. 通常かな入力（'a' -> "あ" 3B）でバイト上限 kMaxPreeditBytes を超過しても安全に停止すること
+    const size_t overCount = (mokz::kMaxPreeditBytes / 3u) + 300u;
+    for (size_t i = 0; i < overCount; ++i) {
+        const auto ev = makeAsciiKey('a');
+        EXPECT_TRUE(session.wouldConsume(ev));
+        const auto out = session.handleKeyEvent(ev);
+        EXPECT_TRUE(out.consumed);
+    }
+    EXPECT_TRUE(session.currentPreedit().size() <= mokz::kMaxPreeditBytes);
+    EXPECT_TRUE(mokz::KanaUtils::countUtf8Chars(session.currentPreedit()) <= mokz::kMaxPreeditChars);
+    EXPECT_TRUE(mokz::KanaUtils::isValidUtf8(session.currentPreedit()));
+    EXPECT_EQ(session.currentPreedit().size(), (mokz::kMaxPreeditBytes / 3u) * 3u);
+    assertBufferInvariants(session.dualBufferView(), session.currentPreedit());
+
+    // 上限到達後も BackSpace / Enter が正常に機能すること
+    const size_t beforeBs = session.currentPreedit().size();
+    sendKeyChecked(session, makeSpecialKey(mokz::KeyCode::BackSpace));
+    EXPECT_EQ(session.currentPreedit().size() + 3u, beforeBs);
+    const auto commitOut = session.handleKeyEvent(makeSpecialKey(mokz::KeyCode::Enter));
+    EXPECT_TRUE(commitOut.consumed);
+    EXPECT_EQ(commitOut.committedText.size(), beforeBs - 3u);
+    EXPECT_TRUE(session.currentPreedit().empty());
+
+    // 2. 一時英語モード（Shift+A + 'x' 連打）で文字数上限 kMaxPreeditChars を超過しても安全に停止すること
+    sendKeyChecked(session, makeAsciiKey('A', true));
+    for (size_t i = 0; i < mokz::kMaxPreeditChars + 200u; ++i) {
+        const auto ev = makeAsciiKey('x');
+        EXPECT_TRUE(session.wouldConsume(ev));
+        const auto out = session.handleKeyEvent(ev);
+        EXPECT_TRUE(out.consumed);
+    }
+    EXPECT_TRUE(session.currentPreedit().size() <= mokz::kMaxPreeditBytes);
+    EXPECT_EQ(mokz::KanaUtils::countUtf8Chars(session.currentPreedit()), mokz::kMaxPreeditChars);
+    assertBufferInvariants(session.dualBufferView(), session.currentPreedit());
+
+    // 3. restoreInputtingText へ過大文字列を渡しても UTF-8 境界で安全に切り詰められること
+    std::string hugeKana;
+    hugeKana.reserve(mokz::kMaxPreeditBytes * 3u);
+    for (size_t i = 0; i < mokz::kMaxPreeditBytes; ++i) hugeKana += "あ";
+    session.restoreInputtingText(hugeKana, 999999);
+    EXPECT_TRUE(session.currentPreedit().size() <= mokz::kMaxPreeditBytes);
+    EXPECT_TRUE(mokz::KanaUtils::countUtf8Chars(session.currentPreedit()) <= mokz::kMaxPreeditChars);
+    EXPECT_TRUE(mokz::KanaUtils::isValidUtf8(session.currentPreedit()));
+    assertBufferInvariants(session.dualBufferView(), session.currentPreedit());
+}
+
 MOKZ_TEST_MAIN()

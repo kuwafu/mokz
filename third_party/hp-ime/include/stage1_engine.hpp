@@ -112,6 +112,82 @@ struct Stage1Workspace {
 };
 
 namespace detail {
+// M-3: KanaUtils::stepUtf8 と同一規則の厳格ゼロヒープ UTF-8 ステッパ（RFC 3629 準拠）
+struct Utf8StepStrict {
+    uint32_t codepoint = 0xFFFDu;
+    size_t   bytes     = 0;
+    bool     valid     = false;
+};
+
+inline constexpr Utf8StepStrict stepUtf8Strict(std::string_view s, size_t pos) noexcept {
+    if (pos >= s.size()) return {0u, 0u, false};
+    const unsigned char c0 = static_cast<unsigned char>(s[pos]);
+    if (c0 < 0x80u) {
+        return {static_cast<uint32_t>(c0), 1u, true};
+    }
+    if (c0 >= 0xC2u && c0 <= 0xDFu) {
+        if (pos + 1u < s.size()) {
+            const unsigned char c1 = static_cast<unsigned char>(s[pos + 1u]);
+            if ((c1 & 0xC0u) == 0x80u) {
+                const uint32_t cp = ((static_cast<uint32_t>(c0) & 0x1Fu) << 6) |
+                                    (static_cast<uint32_t>(c1) & 0x3Fu);
+                return {cp, 2u, true};
+            }
+        }
+        return {0xFFFDu, 1u, false};
+    }
+    if (c0 >= 0xE0u && c0 <= 0xEFu) {
+        if (pos + 2u < s.size()) {
+            const unsigned char c1 = static_cast<unsigned char>(s[pos + 1u]);
+            const unsigned char c2 = static_cast<unsigned char>(s[pos + 2u]);
+            if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u) {
+                const uint32_t cp = ((static_cast<uint32_t>(c0) & 0x0Fu) << 12) |
+                                    ((static_cast<uint32_t>(c1) & 0x3Fu) << 6) |
+                                    (static_cast<uint32_t>(c2) & 0x3Fu);
+                if (cp >= 0x800u && (cp < 0xD800u || cp > 0xDFFFu)) {
+                    return {cp, 3u, true};
+                }
+            }
+        }
+        return {0xFFFDu, 1u, false};
+    }
+    if (c0 >= 0xF0u && c0 <= 0xF4u) {
+        if (pos + 3u < s.size()) {
+            const unsigned char c1 = static_cast<unsigned char>(s[pos + 1u]);
+            const unsigned char c2 = static_cast<unsigned char>(s[pos + 2u]);
+            const unsigned char c3 = static_cast<unsigned char>(s[pos + 3u]);
+            if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u && (c3 & 0xC0u) == 0x80u) {
+                const uint32_t cp = ((static_cast<uint32_t>(c0) & 0x07u) << 18) |
+                                    ((static_cast<uint32_t>(c1) & 0x3Fu) << 12) |
+                                    ((static_cast<uint32_t>(c2) & 0x3Fu) << 6) |
+                                    (static_cast<uint32_t>(c3) & 0x3Fu);
+                if (cp >= 0x10000u && cp <= 0x10FFFFu) {
+                    return {cp, 4u, true};
+                }
+            }
+        }
+        return {0xFFFDu, 1u, false};
+    }
+    return {0xFFFDu, 1u, false};
+}
+
+inline constexpr uint32_t decodeUtf8Strict(std::string_view s, size_t& pos) noexcept {
+    const Utf8StepStrict st = stepUtf8Strict(s, pos);
+    pos += st.bytes;
+    return st.codepoint;
+}
+
+inline constexpr int countUtf8CharsStrict(std::string_view s) noexcept {
+    int count = 0;
+    for (size_t i = 0; i < s.size();) {
+        const size_t step = stepUtf8Strict(s, i).bytes;
+        if (step == 0u) break;
+        i += step;
+        ++count;
+    }
+    return count;
+}
+
 inline constexpr uint16_t kMozcPosCount = 2672;
 constexpr std::array<uint8_t, kMozcPosCount> buildAllowedAfterEnglishPosTable() noexcept {
     std::array<uint8_t, kMozcPosCount> t{};
@@ -691,7 +767,7 @@ public:
                 continue;
             }
             const std::string_view kana_sv(kana_tmp, kana_len);
-            const int kana_chars = countUtf8Codepoints(kana_sv);
+            const int kana_chars = detail::countUtf8CharsStrict(kana_sv);
             if (kana_chars <= 0) continue;
 
             // 日本語 MARISA-trie で残余先頭が実在する日本語語彙として成立するか検証（ハードコード助詞不使用）
@@ -701,7 +777,7 @@ public:
                 ws.part_agent.set_query(kana_sv.data(), kana_sv.size());
                 while (trie_.common_prefix_search(ws.part_agent)) {
                     const size_t mb = ws.part_agent.key().length();
-                    const int mchars = countUtf8Codepoints(kana_sv.substr(0, mb));
+                    const int mchars = detail::countUtf8CharsStrict(kana_sv.substr(0, mb));
                     const size_t jkid = ws.part_agent.key().id();
                     const uint32_t ts = token_offsets_[jkid];
                     const uint32_t te = token_offsets_[jkid + 1];
@@ -865,16 +941,14 @@ public:
         std::memset(ws.cand_node_penalties, 0, sizeof(ws.cand_node_penalties));
         if (yomi.empty() || !isInitialized()) return;
 
-        // 1. UTF-8文字境界の抽出
+        // 1. UTF-8文字境界の抽出（M-3 統一厳格 UTF-8 ステッパ）
         size_t char_offsets[kMaxChars + 1];
         int n_chars = 0;
         for (size_t i = 0; i < yomi.size() && n_chars < static_cast<int>(kMaxChars);) {
             char_offsets[n_chars++] = i;
-            const unsigned char c = static_cast<unsigned char>(yomi[i]);
-            const size_t step = ((c & 0x80) == 0) ? 1
-                              : ((c & 0xE0) == 0xC0) ? 2
-                              : ((c & 0xF0) == 0xE0) ? 3 : 4;
-            i += std::min(step, yomi.size() - i);
+            const size_t step = detail::stepUtf8Strict(yomi, i).bytes;
+            if (step == 0u) break;
+            i += step;
         }
         char_offsets[n_chars] = yomi.size();
         if (n_chars == 0) return;
@@ -1202,7 +1276,7 @@ public:
                                         const uint8_t part_depth = static_cast<uint8_t>(
                                             en_depth < 254 ? en_depth + 1 : 254);
                                         uint32_t pushed = 0;
-                                        const int part_chars = countUtf8Codepoints(part_kana);
+                                        const int part_chars = detail::countUtf8CharsStrict(part_kana);
                                         for (uint32_t ti = pt_start; ti < pt_end && pushed < 4; ++ti) {
                                             const WordToken& ptok = tokens_[ti];
                                             const bool is_func_pos = isAllowedAfterEnglishPos(ptok.left_pos_id);
@@ -1746,7 +1820,7 @@ public:
                     int surf_chars = 0, kanji_c = 0, hira_c = 0, kata_c = 0, ascii_c = 0, sw_cnt = 0;
                     uint8_t prev_sc = 0;
                     for (size_t sp = 0; sp < candidate.size();) {
-                        const uint32_t cp = decodeUtf8Cp(candidate.data(), candidate.size(), sp);
+                        const uint32_t cp = detail::decodeUtf8Strict(candidate, sp);
                         const uint8_t sc  = classifyUnicodeScript(cp);
                         ++surf_chars;
                         if (sc == 1) ++ascii_c;
@@ -1934,7 +2008,7 @@ public:
             const uint32_t t_end   = token_offsets_[kid + 1];
             if (t_end <= t_start) return 0;
 
-            const int yomi_chars = countUtf8Codepoints(yomi);
+            const int yomi_chars = detail::countUtf8CharsStrict(yomi);
             const auto& cfg = kDefaultNodeScoringConfig;
             size_t ref_cnt = 0;
             for (uint32_t ti = t_start; ti < t_end && ref_cnt < Stage1Workspace::kMaxExactRefs; ++ti) {
@@ -1996,11 +2070,9 @@ public:
             int n_chars = 0;
             for (size_t i = 0; i < yomi.size() && n_chars < static_cast<int>(kMaxChars);) {
                 ws.fallback_char_offsets[n_chars++] = i;
-                const unsigned char c = static_cast<unsigned char>(yomi[i]);
-                const size_t step = ((c & 0x80) == 0) ? 1
-                                  : ((c & 0xE0) == 0xC0) ? 2
-                                  : ((c & 0xF0) == 0xE0) ? 3 : 4;
-                i += std::min(step, yomi.size() - i);
+                const size_t step = detail::stepUtf8Strict(yomi, i).bytes;
+                if (step == 0u) break;
+                i += step;
             }
             ws.fallback_char_offsets[n_chars] = yomi.size();
             if (n_chars == 0) return 0;
@@ -2236,7 +2308,7 @@ public:
         const uint32_t t_end   = token_offsets_[kid + 1];
         if (t_end <= t_start) return;
 
-        const int yomi_chars = countUtf8Codepoints(yomi);
+        const int yomi_chars = detail::countUtf8CharsStrict(yomi);
         const auto& cfg = kDefaultNodeScoringConfig;
 
         struct ScoredExactEntry {
@@ -2305,7 +2377,7 @@ public:
             if (prefix.empty()) continue;
 
             // 1. プレフィックス完全一致を優先収集（統一ノードペナルティ適用済み）
-            const int prefix_chars = countUtf8Codepoints(prefix);
+            const int prefix_chars = detail::countUtf8CharsStrict(prefix);
             exactLookupTokens(prefix, 8, exact_buf, kNormalNodePenaltyOptions);
             for (const auto& e : exact_buf) {
                 const int32_t pen = computeJapaneseNodePenalty(
@@ -2326,7 +2398,7 @@ public:
                 const uint32_t t_end   = token_offsets_[kid + 1];
                 const int32_t len_pen  = static_cast<int32_t>(key_sv.size() - prefix.size()) *
                                          cfg.predictive_len_penalty_per_byte;
-                const int key_chars = countUtf8Codepoints(key_sv);
+                const int key_chars = detail::countUtf8CharsStrict(key_sv);
                 uint32_t accepted = 0;
                 for (uint32_t ti = 0; ti < (t_end - t_start) && accepted < 3u; ++ti) {
                     const uint32_t tok_idx = t_start + ti;

@@ -897,4 +897,58 @@ MOKZ_TEST(I2ShutdownServerPrivilegeRestrictionAndActiveSessionTracking) {
     std::filesystem::remove_all(tmpDir, ec);
 }
 
+MOKZ_TEST(I4PausedPreeditUpperBoundProtection) {
+    const auto tmpDir = std::filesystem::temp_directory_path() / "mokz_test_server_i4_paused_cap";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+
+    {
+        mokz::EngineRuntime runtime;
+        runtime.initHistoryOnly(tmpDir / "user");
+        SessionManager   sessions(runtime);
+        ServerDispatcher disp(runtime, sessions, nullptr, false, 54325);
+
+        std::uint64_t reqId = 1;
+        SessionStateResponse resp;
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::CreateSession, reqId++,
+                                  CreateSessionRequest{1001, ClientArch::X64, "notepad.exe"}, resp));
+        EXPECT_EQ(resp.status, Status::Ok);
+        const std::uint64_t sid = resp.sessionId;
+
+        // "a" ("あ") 入力後に IME OFF へ切替え、pausedPreedit モードへ移行
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid, KeyEvent{KeyCode::PrintableAscii, kModNone, 'a'}}, resp));
+        EXPECT_EQ(joinPreedit(resp.snapshot), "あ");
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::CommitAction, reqId++,
+                                  CommitActionRequest{sid, CommitActionKind::SetImeClose}, resp));
+        EXPECT_FALSE(resp.snapshot.imeOpen);
+        EXPECT_EQ(joinPreedit(resp.snapshot), "あ");
+
+        // pausedPreedit へ上限超過する大量 ASCII 文字を入力しても上限内に収まること
+        for (size_t i = 0; i < mokz::kMaxPausedPreeditChars + 200u; ++i) {
+            EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                      KeyEventRequest{sid, KeyEvent{KeyCode::PrintableAscii, kModNone, 'x'}}, resp));
+            EXPECT_EQ(resp.status, Status::Ok);
+            EXPECT_TRUE(resp.snapshot.consumed);
+        }
+        const std::string capped = joinPreedit(resp.snapshot);
+        EXPECT_TRUE(capped.size() <= mokz::kMaxPausedPreeditBytes);
+        EXPECT_EQ(mokz::KanaUtils::countUtf8Chars(capped), mokz::kMaxPausedPreeditChars);
+        EXPECT_TRUE(mokz::KanaUtils::isValidUtf8(capped));
+
+        // 上限到達後も BackSpace と Enter 確定が正常に動作すること
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid, KeyEvent{KeyCode::BackSpace, kModNone, 0}}, resp));
+        EXPECT_EQ(mokz::KanaUtils::countUtf8Chars(joinPreedit(resp.snapshot)), mokz::kMaxPausedPreeditChars - 1u);
+
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid, KeyEvent{KeyCode::Enter, kModNone, 0}}, resp));
+        EXPECT_TRUE(resp.snapshot.consumed);
+        EXPECT_EQ(mokz::KanaUtils::countUtf8Chars(resp.snapshot.committedText), mokz::kMaxPausedPreeditChars - 1u);
+        EXPECT_FALSE(resp.snapshot.hasComposition);
+    }
+
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
 MOKZ_TEST_MAIN()

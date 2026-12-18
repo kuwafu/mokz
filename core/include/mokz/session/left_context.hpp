@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mokz/input/kana_utils.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -58,9 +59,9 @@ public:
             }
         }
 
-        // UTF-8 コードポイントを最大 64 文字まで末尾に追加
+        // UTF-8 コードポイントを最大 64 文字まで末尾に追加（M-3 統一厳格 UTF-8 デコーダ）
         for (size_t pos = 0; pos < utf8.size();) {
-            const uint32_t cp = hp_ime::decodeUtf8Cp(utf8.data(), utf8.size(), pos);
+            const uint32_t cp = KanaUtils::decodeUtf8(utf8, pos);
             if (cp == 0) continue;
             if (len_ < kMaxStoredChars) {
                 cps_[len_++] = cp;
@@ -148,22 +149,7 @@ public:
         std::string out;
         out.reserve(len_ * 3);
         for (size_t i = 0; i < len_; ++i) {
-            const uint32_t cp = cps_[i];
-            if (cp < 0x80u) {
-                out.push_back(static_cast<char>(cp));
-            } else if (cp < 0x800u) {
-                out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
-                out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-            } else if (cp < 0x10000u) {
-                out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
-                out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-                out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-            } else {
-                out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
-                out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
-                out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-                out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-            }
+            KanaUtils::appendUtf8(out, cps_[i]);
         }
         return out;
     }

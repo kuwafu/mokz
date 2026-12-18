@@ -8,63 +8,171 @@
 
 namespace mokz {
 
+// I-4: 未確定・一時停止プレエディット文字列の上限（無制限メモリ増加防止）
+inline constexpr size_t kMaxPreeditBytes       = 4096u;
+inline constexpr size_t kMaxPreeditChars       = 2048u;
+inline constexpr size_t kMaxPausedPreeditBytes = 4096u;
+inline constexpr size_t kMaxPausedPreeditChars = 2048u;
+
 class KanaUtils {
 public:
-    static void popBackUtf8(std::string& s) {
-        if (s.empty()) return;
-        while (!s.empty()) {
-            char c = s.back();
-            s.pop_back();
-            if ((static_cast<unsigned char>(c) & 0xC0) != 0x80) break;
-        }
+    static constexpr uint32_t kReplacementChar = 0xFFFDu;
+
+    static constexpr bool isValidUnicodeScalar(uint32_t cp) noexcept {
+        return cp <= 0x10FFFFu && (cp < 0xD800u || cp > 0xDFFFu);
     }
 
-    static size_t countUtf8Chars(std::string_view s) noexcept {
+    static constexpr bool isUtf8Continuation(unsigned char b) noexcept {
+        return (b & 0xC0u) == 0x80u;
+    }
+
+    struct Utf8Step {
+        uint32_t codepoint = kReplacementChar;
+        size_t   bytes     = 0;
+        bool     valid     = false;
+    };
+
+    // M-3: 単一の厳格ゼロヒープ UTF-8 ステッパ／デコーダ（RFC 3629 準拠）
+    // - 継続バイト (b & 0xC0) == 0x80 を検証
+    // - 冗長符号（overlong: C0/C1, E0 80..9F, F0 80..8F）を拒否
+    // - UTF-16 サロゲート（U+D800..U+DFFF）を拒否
+    // - U+10FFFF 超過（F4 90.., F5..FF）を拒否
+    // - 不正バイトは常に 1 バイト進行し U+FFFD を返す
+    static constexpr Utf8Step stepUtf8(std::string_view s, size_t pos) noexcept {
+        if (pos >= s.size()) return {0u, 0u, false};
+
+        const unsigned char c0 = static_cast<unsigned char>(s[pos]);
+        if (c0 < 0x80u) {
+            return {static_cast<uint32_t>(c0), 1u, true};
+        }
+
+        if (c0 >= 0xC2u && c0 <= 0xDFu) {
+            if (pos + 1u < s.size()) {
+                const unsigned char c1 = static_cast<unsigned char>(s[pos + 1u]);
+                if (isUtf8Continuation(c1)) {
+                    const uint32_t cp = ((static_cast<uint32_t>(c0) & 0x1Fu) << 6) |
+                                        (static_cast<uint32_t>(c1) & 0x3Fu);
+                    return {cp, 2u, true};
+                }
+            }
+            return {kReplacementChar, 1u, false};
+        }
+
+        if (c0 >= 0xE0u && c0 <= 0xEFu) {
+            if (pos + 2u < s.size()) {
+                const unsigned char c1 = static_cast<unsigned char>(s[pos + 1u]);
+                const unsigned char c2 = static_cast<unsigned char>(s[pos + 2u]);
+                if (isUtf8Continuation(c1) && isUtf8Continuation(c2)) {
+                    const uint32_t cp = ((static_cast<uint32_t>(c0) & 0x0Fu) << 12) |
+                                        ((static_cast<uint32_t>(c1) & 0x3Fu) << 6) |
+                                        (static_cast<uint32_t>(c2) & 0x3Fu);
+                    if (cp >= 0x800u && (cp < 0xD800u || cp > 0xDFFFu)) {
+                        return {cp, 3u, true};
+                    }
+                }
+            }
+            return {kReplacementChar, 1u, false};
+        }
+
+        if (c0 >= 0xF0u && c0 <= 0xF4u) {
+            if (pos + 3u < s.size()) {
+                const unsigned char c1 = static_cast<unsigned char>(s[pos + 1u]);
+                const unsigned char c2 = static_cast<unsigned char>(s[pos + 2u]);
+                const unsigned char c3 = static_cast<unsigned char>(s[pos + 3u]);
+                if (isUtf8Continuation(c1) && isUtf8Continuation(c2) && isUtf8Continuation(c3)) {
+                    const uint32_t cp = ((static_cast<uint32_t>(c0) & 0x07u) << 18) |
+                                        ((static_cast<uint32_t>(c1) & 0x3Fu) << 12) |
+                                        ((static_cast<uint32_t>(c2) & 0x3Fu) << 6) |
+                                        (static_cast<uint32_t>(c3) & 0x3Fu);
+                    if (cp >= 0x10000u && cp <= 0x10FFFFu) {
+                        return {cp, 4u, true};
+                    }
+                }
+            }
+            return {kReplacementChar, 1u, false};
+        }
+
+        return {kReplacementChar, 1u, false};
+    }
+
+    static constexpr size_t nextUtf8Step(std::string_view s, size_t pos) noexcept {
+        return stepUtf8(s, pos).bytes;
+    }
+
+    static constexpr bool isValidUtf8(std::string_view s) noexcept {
+        for (size_t i = 0; i < s.size();) {
+            const Utf8Step st = stepUtf8(s, i);
+            if (!st.valid || st.bytes == 0u) return false;
+            i += st.bytes;
+        }
+        return true;
+    }
+
+    static void popBackUtf8(std::string& s) {
+        if (s.empty()) return;
+        const std::string_view sv(s);
+        // 末尾が有効な 2/3/4 バイト UTF-8 列であればその長さ分だけ削除し、そうでなければ 1 バイト削除する
+        for (size_t k = 2u; k <= 4u; ++k) {
+            if (sv.size() >= k) {
+                const Utf8Step st = stepUtf8(sv, sv.size() - k);
+                if (st.valid && st.bytes == k) {
+                    s.resize(s.size() - k);
+                    return;
+                }
+            }
+        }
+        s.pop_back();
+    }
+
+    static constexpr size_t countUtf8Chars(std::string_view s) noexcept {
         size_t count = 0;
-        for (unsigned char c : s) {
-            if ((c & 0xC0) != 0x80) ++count;
+        for (size_t i = 0; i < s.size();) {
+            const size_t step = nextUtf8Step(s, i);
+            if (step == 0u) break;
+            i += step;
+            ++count;
         }
         return count;
     }
 
     static std::string substrByUtf8Char(std::string_view str, int startChar, int charCount) {
         if (startChar < 0 || charCount <= 0 || str.empty()) return {};
-        size_t byteStart = str.size();
-        size_t byteEnd   = str.size();
-        int curChar      = 0;
-        const int targetEnd = startChar + charCount;
+        const size_t startIdx = static_cast<size_t>(startChar);
+        const size_t count    = static_cast<size_t>(charCount);
+        size_t byteStart      = str.size();
+        size_t byteEnd        = str.size();
+        size_t curChar        = 0;
+        size_t copied         = 0;
         for (size_t i = 0; i < str.size();) {
-            if (curChar == startChar) byteStart = i;
-            if (curChar == targetEnd) {
-                byteEnd = i;
-                break;
+            if (curChar == startIdx) {
+                byteStart = i;
             }
-            const unsigned char c = static_cast<unsigned char>(str[i]);
-            size_t step = 1;
-            if ((c & 0x80) == 0) step = 1;
-            else if ((c & 0xE0) == 0xC0) step = 2;
-            else if ((c & 0xF0) == 0xE0) step = 3;
-            else if ((c & 0xF8) == 0xF0) step = 4;
-            i += (i + step <= str.size()) ? step : (str.size() - i);
+            if (curChar >= startIdx) {
+                if (copied == count) {
+                    byteEnd = i;
+                    break;
+                }
+                ++copied;
+            }
+            const size_t step = nextUtf8Step(str, i);
+            if (step == 0u) break;
+            i += step;
             ++curChar;
         }
         if (byteStart >= str.size()) return {};
-        if (curChar < targetEnd) byteEnd = str.size();
+        if (copied < count) byteEnd = str.size();
         return std::string(str.substr(byteStart, byteEnd - byteStart));
     }
 
-    static size_t charIndexToByteOffset(std::string_view str, int charIndex) noexcept {
+    static constexpr size_t charIndexToByteOffset(std::string_view str, int charIndex) noexcept {
         if (charIndex <= 0 || str.empty()) return 0;
-        int curChar = 0;
-        size_t i = 0;
-        while (i < str.size() && curChar < charIndex) {
-            const unsigned char c = static_cast<unsigned char>(str[i]);
-            size_t step = 1;
-            if ((c & 0x80) == 0) step = 1;
-            else if ((c & 0xE0) == 0xC0) step = 2;
-            else if ((c & 0xF0) == 0xE0) step = 3;
-            else if ((c & 0xF8) == 0xF0) step = 4;
-            i += (i + step <= str.size()) ? step : (str.size() - i);
+        const size_t target = static_cast<size_t>(charIndex);
+        size_t curChar      = 0;
+        size_t i            = 0;
+        while (i < str.size() && curChar < target) {
+            const size_t step = nextUtf8Step(str, i);
+            if (step == 0u) break;
+            i += step;
             ++curChar;
         }
         return i;
@@ -85,8 +193,9 @@ public:
         if (charIndex < 0 || str.empty()) return false;
         const size_t startByte = charIndexToByteOffset(str, charIndex);
         if (startByte >= str.size()) return false;
-        const size_t endByte = charIndexToByteOffset(str, charIndex + 1);
-        str.erase(startByte, endByte - startByte);
+        const size_t step = nextUtf8Step(str, startByte);
+        if (step == 0u) return false;
+        str.erase(startByte, step);
         return true;
     }
 
@@ -138,58 +247,30 @@ public:
     }
 
     static void appendUtf8(std::string& out, uint32_t cp) {
-        if (cp <= 0x7F) {
+        if (!isValidUnicodeScalar(cp)) {
+            cp = kReplacementChar;
+        }
+        if (cp <= 0x7Fu) {
             out.push_back(static_cast<char>(cp));
-        } else if (cp <= 0x7FF) {
-            out.push_back(static_cast<char>(0xC0 | ((cp >> 6) & 0x1F)));
-            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-        } else if (cp <= 0xFFFF) {
-            out.push_back(static_cast<char>(0xE0 | ((cp >> 12) & 0x0F)));
-            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if (cp <= 0x7FFu) {
+            out.push_back(static_cast<char>(0xC0u | ((cp >> 6) & 0x1Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp <= 0xFFFFu) {
+            out.push_back(static_cast<char>(0xE0u | ((cp >> 12) & 0x0Fu)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
         } else {
-            out.push_back(static_cast<char>(0xF0 | ((cp >> 18) & 0x07)));
-            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
-            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            out.push_back(static_cast<char>(0xF0u | ((cp >> 18) & 0x07u)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
         }
     }
 
-    static uint32_t decodeUtf8(std::string_view s, size_t& pos) noexcept {
-        if (pos >= s.size()) return 0;
-
-        const unsigned char c0 = static_cast<unsigned char>(s[pos]);
-        if (c0 < 0x80) {
-            ++pos;
-            return c0;
-        }
-
-        if ((c0 & 0xE0) == 0xC0 && pos + 1 < s.size()) {
-            const uint32_t cp = ((static_cast<uint32_t>(c0) & 0x1F) << 6) |
-                                (static_cast<uint32_t>(static_cast<unsigned char>(s[pos + 1])) & 0x3F);
-            pos += 2;
-            return cp;
-        }
-
-        if ((c0 & 0xF0) == 0xE0 && pos + 2 < s.size()) {
-            const uint32_t cp = ((static_cast<uint32_t>(c0) & 0x0F) << 12) |
-                                ((static_cast<uint32_t>(static_cast<unsigned char>(s[pos + 1])) & 0x3F) << 6) |
-                                (static_cast<uint32_t>(static_cast<unsigned char>(s[pos + 2])) & 0x3F);
-            pos += 3;
-            return cp;
-        }
-
-        if ((c0 & 0xF8) == 0xF0 && pos + 3 < s.size()) {
-            const uint32_t cp = ((static_cast<uint32_t>(c0) & 0x07) << 18) |
-                                ((static_cast<uint32_t>(static_cast<unsigned char>(s[pos + 1])) & 0x3F) << 12) |
-                                ((static_cast<uint32_t>(static_cast<unsigned char>(s[pos + 2])) & 0x3F) << 6) |
-                                (static_cast<uint32_t>(static_cast<unsigned char>(s[pos + 3])) & 0x3F);
-            pos += 4;
-            return cp;
-        }
-
-        ++pos;
-        return 0xFFFD;
+    static constexpr uint32_t decodeUtf8(std::string_view s, size_t& pos) noexcept {
+        const Utf8Step st = stepUtf8(s, pos);
+        pos += st.bytes;
+        return st.codepoint;
     }
 
     static uint32_t findHalfwidthBase(uint32_t cp) noexcept {
@@ -391,24 +472,37 @@ public:
     static size_t toFullWidthKatakanaFixed(std::string_view hira, char* outBuf, size_t outCap) noexcept {
         if (hira.empty() || outBuf == nullptr || outCap == 0) return 0;
         size_t outLen = 0;
-        for (size_t i = 0; i < hira.size();) {
-            const unsigned char c0 = static_cast<unsigned char>(hira[i]);
-            if (c0 == 0xE3 && i + 2 < hira.size()) {
-                const unsigned char c1 = static_cast<unsigned char>(hira[i + 1]);
-                const unsigned char c2 = static_cast<unsigned char>(hira[i + 2]);
-                uint32_t cp = ((static_cast<uint32_t>(c0) & 0x0F) << 12) |
-                              ((static_cast<uint32_t>(c1) & 0x3F) << 6) |
-                              (static_cast<uint32_t>(c2) & 0x3F);
-                if (cp >= 0x3041u && cp <= 0x3096u) cp += 0x60u;
-                if (outLen + 3 > outCap) break;
-                outBuf[outLen++] = static_cast<char>(0xE0u | ((cp >> 12) & 0x0Fu));
+        auto appendCp = [&](uint32_t cp) noexcept -> bool {
+            if (!isValidUnicodeScalar(cp)) cp = kReplacementChar;
+            if (cp < 0x80u) {
+                if (outCap - outLen < 1u) return false;
+                outBuf[outLen++] = static_cast<char>(cp);
+            } else if (cp < 0x800u) {
+                if (outCap - outLen < 2u) return false;
+                outBuf[outLen++] = static_cast<char>(0xC0u | (cp >> 6));
+                outBuf[outLen++] = static_cast<char>(0x80u | (cp & 0x3Fu));
+            } else if (cp < 0x10000u) {
+                if (outCap - outLen < 3u) return false;
+                outBuf[outLen++] = static_cast<char>(0xE0u | (cp >> 12));
                 outBuf[outLen++] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
                 outBuf[outLen++] = static_cast<char>(0x80u | (cp & 0x3Fu));
-                i += 3;
             } else {
-                if (outLen + 1 > outCap) break;
-                outBuf[outLen++] = hira[i++];
+                if (outCap - outLen < 4u) return false;
+                outBuf[outLen++] = static_cast<char>(0xF0u | (cp >> 18));
+                outBuf[outLen++] = static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu));
+                outBuf[outLen++] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+                outBuf[outLen++] = static_cast<char>(0x80u | (cp & 0x3Fu));
             }
+            return true;
+        };
+
+        for (size_t i = 0; i < hira.size();) {
+            const Utf8Step st = stepUtf8(hira, i);
+            if (st.bytes == 0u) break;
+            i += st.bytes;
+            uint32_t cp = st.codepoint;
+            if (cp >= 0x3041u && cp <= 0x3096u) cp += 0x60u;
+            if (!appendCp(cp)) break;
         }
         return outLen;
     }
@@ -416,33 +510,35 @@ public:
     // ゼロヒープ・固定長バッファで半角カタカナへ変換する
     static size_t toHalfWidthKanaFixed(std::string_view s, char* outBuf, size_t outCap) noexcept {
         if (s.empty() || outBuf == nullptr || outCap == 0) return 0;
-        size_t outLen = 0;
-        auto appendCp = [&](uint32_t cp) noexcept {
+        size_t outLen   = 0;
+        bool   overflow = false;
+        auto appendCp = [&](uint32_t cp) noexcept -> bool {
+            if (overflow) return false;
+            if (!isValidUnicodeScalar(cp)) cp = kReplacementChar;
             if (cp < 0x80u) {
-                if (outLen + 1 <= outCap) outBuf[outLen++] = static_cast<char>(cp);
+                if (outCap - outLen < 1u) { overflow = true; return false; }
+                outBuf[outLen++] = static_cast<char>(cp);
             } else if (cp < 0x800u) {
-                if (outLen + 2 <= outCap) {
-                    outBuf[outLen++] = static_cast<char>(0xC0u | (cp >> 6));
-                    outBuf[outLen++] = static_cast<char>(0x80u | (cp & 0x3Fu));
-                }
+                if (outCap - outLen < 2u) { overflow = true; return false; }
+                outBuf[outLen++] = static_cast<char>(0xC0u | (cp >> 6));
+                outBuf[outLen++] = static_cast<char>(0x80u | (cp & 0x3Fu));
             } else if (cp < 0x10000u) {
-                if (outLen + 3 <= outCap) {
-                    outBuf[outLen++] = static_cast<char>(0xE0u | (cp >> 12));
-                    outBuf[outLen++] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
-                    outBuf[outLen++] = static_cast<char>(0x80u | (cp & 0x3Fu));
-                }
+                if (outCap - outLen < 3u) { overflow = true; return false; }
+                outBuf[outLen++] = static_cast<char>(0xE0u | (cp >> 12));
+                outBuf[outLen++] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+                outBuf[outLen++] = static_cast<char>(0x80u | (cp & 0x3Fu));
             } else {
-                if (outLen + 4 <= outCap) {
-                    outBuf[outLen++] = static_cast<char>(0xF0u | (cp >> 18));
-                    outBuf[outLen++] = static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu));
-                    outBuf[outLen++] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
-                    outBuf[outLen++] = static_cast<char>(0x80u | (cp & 0x3Fu));
-                }
+                if (outCap - outLen < 4u) { overflow = true; return false; }
+                outBuf[outLen++] = static_cast<char>(0xF0u | (cp >> 18));
+                outBuf[outLen++] = static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu));
+                outBuf[outLen++] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+                outBuf[outLen++] = static_cast<char>(0x80u | (cp & 0x3Fu));
             }
+            return true;
         };
 
         size_t pos = 0;
-        while (pos < s.size()) {
+        while (pos < s.size() && !overflow) {
             uint32_t cp = decodeUtf8(s, pos);
             if (cp >= 0x3041u && cp <= 0x3096u) cp += 0x60u;
 
@@ -455,17 +551,20 @@ public:
                 continue;
             }
             if (cp == 0x30F4u) {
+                if (outCap - outLen < 6u) break;
                 appendCp(0xFF73u);
                 appendCp(0xFF9Eu);
                 continue;
             }
             if (cp >= 0x30ACu && cp <= 0x30DDu) {
                 if (uint32_t base = findHalfwidthBase(cp - 1u)) {
+                    if (outCap - outLen < 6u) break;
                     appendCp(base);
                     appendCp(0xFF9Eu);
                     continue;
                 }
                 if (uint32_t base = findHalfwidthBase(cp - 2u)) {
+                    if (outCap - outLen < 6u) break;
                     appendCp(base);
                     appendCp(0xFF9Fu);
                     continue;
@@ -484,21 +583,12 @@ public:
         std::string out;
         out.reserve(hira.size());
         for (size_t i = 0; i < hira.size();) {
-            const unsigned char c0 = static_cast<unsigned char>(hira[i]);
-            if (c0 == 0xE3 && i + 2 < hira.size()) {
-                const unsigned char c1 = static_cast<unsigned char>(hira[i + 1]);
-                const unsigned char c2 = static_cast<unsigned char>(hira[i + 2]);
-                uint32_t cp = ((static_cast<uint32_t>(c0) & 0x0F) << 12) |
-                              ((static_cast<uint32_t>(c1) & 0x3F) << 6) |
-                              (static_cast<uint32_t>(c2) & 0x3F);
-                if (cp >= 0x3041 && cp <= 0x3096) cp += 0x60;
-                out += static_cast<char>(0xE0 | ((cp >> 12) & 0x0F));
-                out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-                out += static_cast<char>(0x80 | (cp & 0x3F));
-                i += 3;
-            } else {
-                out += hira[i++];
-            }
+            const Utf8Step st = stepUtf8(hira, i);
+            if (st.bytes == 0u) break;
+            i += st.bytes;
+            uint32_t cp = st.codepoint;
+            if (cp >= 0x3041u && cp <= 0x3096u) cp += 0x60u;
+            appendUtf8(out, cp);
         }
         return out;
     }

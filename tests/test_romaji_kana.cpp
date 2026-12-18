@@ -1,13 +1,17 @@
 #include "test_framework.hpp"
 
+#include "mokz/input/dual_input_buffer.hpp"
 #include "mokz/input/kana_utils.hpp"
 #include "mokz/input/romaji_converter.hpp"
 #include "mokz/platform/storage_paths.hpp"
+#include "mokz/session/left_context.hpp"
 #include "mokz/storage/history_manager.hpp"
+#include <stage1_engine.hpp>
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <thread>
 #include <vector>
 #if !defined(_WIN32)
@@ -278,6 +282,169 @@ MOKZ_TEST(P6HistoryBoundsPerfAndPerPathFileLock) {
     }
 
     std::filesystem::remove_all(tmpDir, ec);
+}
+
+MOKZ_TEST(M3UnifiedStrictUtf8AndOverflowGuards) {
+    // 1. 不正 UTF-8 列と境界正常 UTF-8 列に対する KanaUtils::stepUtf8 / Stage1Engine stepUtf8Strict の完全一致
+    const std::vector<std::string> samples = {
+        std::string("\xC2" "a", 2),                 // 継続バイト欠落 + ASCII
+        std::string("\x80\x80", 2),                 // 孤立継続バイト
+        std::string("\xED\xA0\x80", 3),             // サロゲート U+D800
+        std::string("\xED\xBF\xBF", 3),             // サロゲート U+DFFF
+        std::string("\xC0\xAF", 2),                 // 2B 冗長符号 ('/')
+        std::string("\xC1\xBF", 2),                 // 2B 冗長符号
+        std::string("\xE0\x80\xAF", 3),             // 3B 冗長符号
+        std::string("\xF0\x80\x80\xAF", 4),         // 4B 冗長符号
+        std::string("\xF4\x90\x80\x80", 4),         // U+110000 (> U+10FFFF)
+        std::string("\xF5\x80\x80\x80", 4),         // 不正 4B 先頭 0xF5
+        std::string("\xF7\xBF\xBF\xBF", 4),         // 不正 4B 先頭 0xF7
+        std::string("\xE3\x81", 2),                 // 3B 途中切れ
+        std::string("あ\xC2" "a\x80😀"),            // 正常 + 不正混在
+        std::string("\xED\x9F\xBF\xEE\x80\x80\xF4\x8F\xBF\xBF", 10), // U+D7FF, U+E000, U+10FFFF (正常境界)
+    };
+
+    // 個別の厳格デコード期待値確認
+    {
+        size_t pos = 0;
+        const std::string_view s("\xC2" "a", 2);
+        EXPECT_EQ(mokz::KanaUtils::countUtf8Chars(s), size_t{2});
+        EXPECT_EQ(mokz::KanaUtils::decodeUtf8(s, pos), 0xFFFDu);
+        EXPECT_EQ(pos, size_t{1});
+        EXPECT_EQ(mokz::KanaUtils::decodeUtf8(s, pos), static_cast<uint32_t>('a'));
+        EXPECT_EQ(pos, size_t{2});
+    }
+    {
+        const std::string_view s("\x80\x80", 2);
+        EXPECT_EQ(mokz::KanaUtils::countUtf8Chars(s), size_t{2});
+        EXPECT_FALSE(mokz::KanaUtils::isValidUtf8(s));
+    }
+    {
+        const std::string_view s("\xED\xA0\x80", 3);
+        EXPECT_FALSE(mokz::KanaUtils::isValidUtf8(s));
+        size_t pos = 0;
+        EXPECT_EQ(mokz::KanaUtils::decodeUtf8(s, pos), 0xFFFDu);
+        EXPECT_EQ(pos, size_t{1});
+    }
+    {
+        const std::string_view s("\xC0\xAF", 2);
+        EXPECT_FALSE(mokz::KanaUtils::isValidUtf8(s));
+        size_t pos = 0;
+        EXPECT_EQ(mokz::KanaUtils::decodeUtf8(s, pos), 0xFFFDu);
+        EXPECT_EQ(pos, size_t{1});
+    }
+    {
+        const std::string_view validBoundary("\xED\x9F\xBF\xEE\x80\x80\xF4\x8F\xBF\xBF", 10);
+        EXPECT_TRUE(mokz::KanaUtils::isValidUtf8(validBoundary));
+        EXPECT_EQ(mokz::KanaUtils::countUtf8Chars(validBoundary), size_t{3});
+    }
+
+    for (const std::string& sample : samples) {
+        // KanaUtils と Stage1Engine のステッパが全オフセットで完全一致すること
+        EXPECT_EQ(static_cast<int>(mokz::KanaUtils::countUtf8Chars(sample)),
+                  hp_ime::detail::countUtf8CharsStrict(sample));
+        for (size_t pos = 0; pos < sample.size();) {
+            const auto ks = mokz::KanaUtils::stepUtf8(sample, pos);
+            const auto hs = hp_ime::detail::stepUtf8Strict(sample, pos);
+            EXPECT_EQ(ks.codepoint, hs.codepoint);
+            EXPECT_EQ(ks.bytes, hs.bytes);
+            EXPECT_EQ(ks.valid, hs.valid);
+            EXPECT_TRUE(ks.bytes >= 1u);
+            pos += ks.bytes;
+        }
+
+        // DualInputBuffer の I1 不変条件（meta_.size() == countUtf8Chars(kanaText_)）が全不正列で維持されること
+        mokz::DualInputBuffer db;
+        db.assignPlainText(sample);
+        EXPECT_EQ(db.kanaCharCount(), mokz::KanaUtils::countUtf8Chars(db.kanaText()));
+        while (db.kanaCharCount() > 0) {
+            EXPECT_TRUE(db.eraseCharAt(0));
+            EXPECT_EQ(db.kanaCharCount(), mokz::KanaUtils::countUtf8Chars(db.kanaText()));
+        }
+
+        // popBackUtf8 が 1 呼び出しにつき必ず文字数を 1 だけ減らすこと（融合しない一般列）
+        std::string popStr = sample;
+        while (!popStr.empty()) {
+            const size_t before = mokz::KanaUtils::countUtf8Chars(popStr);
+            mokz::KanaUtils::popBackUtf8(popStr);
+            const size_t after = mokz::KanaUtils::countUtf8Chars(popStr);
+            EXPECT_EQ(after + 1u, before);
+        }
+
+        // toHalfWidthKanaFixed は不正バイト列から決して不正 UTF-8 を再出力しないこと
+        char hwBuf[128]{};
+        const size_t hwLen = mokz::KanaUtils::toHalfWidthKanaFixed(sample, hwBuf, sizeof(hwBuf));
+        EXPECT_TRUE(hwLen <= sizeof(hwBuf));
+        EXPECT_TRUE(mokz::KanaUtils::isValidUtf8(std::string_view(hwBuf, hwLen)));
+
+        // LeftContextBuffer::appendCommitted + textUtf8 も決して不正 UTF-8 を再出力しないこと
+        mokz::LeftContextBuffer lctx;
+        lctx.appendCommitted(sample);
+        const std::string lcText = lctx.textUtf8();
+        EXPECT_TRUE(mokz::KanaUtils::isValidUtf8(lcText));
+        for (unsigned char b : lcText) {
+            EXPECT_TRUE(b < 0xF5u);
+        }
+    }
+
+    // 境界融合エッジケース: "\xC2a\x80" の中央 'a' を削除しても DualInputBuffer I1 が維持されること
+    {
+        mokz::DualInputBuffer db;
+        db.assignPlainText(std::string("\xC2" "a\x80", 3));
+        EXPECT_EQ(db.kanaCharCount(), size_t{3});
+        EXPECT_TRUE(db.eraseCharAt(1));
+        EXPECT_EQ(db.kanaCharCount(), mokz::KanaUtils::countUtf8Chars(db.kanaText()));
+    }
+
+    // 2. substrByUtf8Char / eraseUtf8CharAt の INT_MAX 付近オーバーフロー防止
+    {
+        const int maxInt = (std::numeric_limits<int>::max)();
+        const std::string sample = "あいうえお";
+        EXPECT_EQ(mokz::KanaUtils::substrByUtf8Char(sample, 2, maxInt), std::string("うえお"));
+        EXPECT_EQ(mokz::KanaUtils::substrByUtf8Char(sample, maxInt, 1), std::string(""));
+        EXPECT_EQ(mokz::KanaUtils::substrByUtf8Char(sample, maxInt, maxInt), std::string(""));
+        EXPECT_EQ(mokz::KanaUtils::substrByUtf8Char(sample, maxInt - 1, 10), std::string(""));
+
+        std::string mutableSample = sample;
+        EXPECT_FALSE(mokz::KanaUtils::eraseUtf8CharAt(mutableSample, maxInt));
+        EXPECT_EQ(mutableSample, sample);
+    }
+}
+
+MOKZ_TEST(M6RomajiFixedBufferNoUtf8Truncation) {
+    // 1. 171 文字超の ASCII ('a' x 200) を 512B 固定バッファへ変換してもマルチバイト UTF-8 が途中切断されないこと
+    {
+        const std::string longAscii(200, 'a');
+        char outBuf[512]{};
+        const size_t len = mokz::RomajiConverter::convertAsciiToKanaFixed(longAscii, outBuf, sizeof(outBuf));
+        EXPECT_EQ(len, size_t{510}); // 170 * 3B = 510B（残り 2B へ 3B "あ" を途中書込しない）
+        const std::string_view outSv(outBuf, len);
+        EXPECT_TRUE(mokz::KanaUtils::isValidUtf8(outSv));
+        EXPECT_EQ(mokz::KanaUtils::countUtf8Chars(outSv), size_t{170});
+    }
+
+    // 2. 複数文字かな ("きゃ"=6B) で残容量不足になった場合、後続 ASCII が割り込まず安全に打ち切られること
+    {
+        const std::string input = std::string(170, 'a') + "kyax";
+        char outBuf[512]{};
+        const size_t len = mokz::RomajiConverter::convertAsciiToKanaFixed(input, outBuf, sizeof(outBuf));
+        EXPECT_EQ(len, size_t{510});
+        EXPECT_TRUE(mokz::KanaUtils::isValidUtf8(std::string_view(outBuf, len)));
+    }
+
+    // 3. constexpr テーブル経由の変換結果が通常 RomajiConverter と完全一致すること
+    {
+        const std::vector<std::string> cases = {"konnnichiha", "kitte", "tcha", "shinbun", "va-jon", "n'a"};
+        for (const std::string& raw : cases) {
+            mokz::RomajiConverter rc;
+            std::string expected;
+            for (char c : raw) expected += rc.feed(c).committedKana;
+            expected += rc.flush();
+
+            char fixedBuf[128]{};
+            const size_t n = mokz::RomajiConverter::convertAsciiToKanaFixed(raw, fixedBuf, sizeof(fixedBuf));
+            EXPECT_EQ(std::string(fixedBuf, n), expected);
+        }
+    }
 }
 
 MOKZ_TEST_MAIN()
