@@ -81,7 +81,7 @@ PipeIoStatus overlappedReadExact(HANDLE pipe,
                                  HANDLE stopEvent,
                                  std::uint8_t* dst,
                                  std::size_t len,
-                                 bool firstByteInfinite,
+                                 DWORD firstByteTimeoutMs,
                                  DWORD frameTimeoutMs,
                                  SteadyClock::time_point* outDeadline,
                                  DWORD* outWinError) noexcept {
@@ -91,14 +91,26 @@ PipeIoStatus overlappedReadExact(HANDLE pipe,
         return PipeIoStatus::Ok;
     }
 
-    bool                    hasDeadline = !firstByteInfinite;
-    SteadyClock::time_point deadline    = SteadyClock::now() + std::chrono::milliseconds(frameTimeoutMs);
+    const auto now = SteadyClock::now();
+    const bool useSeparateFirstByteWait =
+        (firstByteTimeoutMs == INFINITE) || (firstByteTimeoutMs != frameTimeoutMs);
+    bool                    inFrameDeadline   = !useSeparateFirstByteWait;
+    SteadyClock::time_point firstByteDeadline = (firstByteTimeoutMs == INFINITE)
+                                                    ? SteadyClock::time_point{}
+                                                    : (now + std::chrono::milliseconds(firstByteTimeoutMs));
+    SteadyClock::time_point deadline          = now + std::chrono::milliseconds(frameTimeoutMs);
 
     std::size_t done = 0;
     while (done < len) {
         DWORD waitMs = INFINITE;
-        if (hasDeadline) {
+        if (inFrameDeadline) {
             waitMs = remainingTimeoutMs(deadline);
+            if (waitMs == 0) {
+                if (outWinError) *outWinError = ERROR_TIMEOUT;
+                return PipeIoStatus::Timeout;
+            }
+        } else if (firstByteTimeoutMs != INFINITE) {
+            waitMs = remainingTimeoutMs(firstByteDeadline);
             if (waitMs == 0) {
                 if (outWinError) *outWinError = ERROR_TIMEOUT;
                 return PipeIoStatus::Timeout;
@@ -139,9 +151,9 @@ PipeIoStatus overlappedReadExact(HANDLE pipe,
         if (got == 0) {
             return PipeIoStatus::Disconnected;
         }
-        if (!hasDeadline) {
-            hasDeadline = true;
-            deadline    = SteadyClock::now() + std::chrono::milliseconds(frameTimeoutMs);
+        if (!inFrameDeadline) {
+            inFrameDeadline = true;
+            deadline        = SteadyClock::now() + std::chrono::milliseconds(frameTimeoutMs);
         }
         done += got;
     }
@@ -293,7 +305,7 @@ PipeIoStatus readPayloadForHeader(HANDLE pipe,
 PipeIoStatus readFrame(HANDLE pipe,
                        HANDLE ioEvent,
                        HANDLE stopEvent,
-                       bool firstByteInfinite,
+                       DWORD firstByteTimeoutMs,
                        DWORD frameTimeoutMs,
                        FrameHeader& outHeader,
                        std::vector<std::uint8_t>& outPayload,
@@ -308,7 +320,7 @@ PipeIoStatus readFrame(HANDLE pipe,
     SteadyClock::time_point deadline{};
     const PipeIoStatus hdrSt = overlappedReadExact(
         pipe, ioEvent, stopEvent, hdrBuf, kFrameHeaderSize,
-        firstByteInfinite, frameTimeoutMs, &deadline, outWinError);
+        firstByteTimeoutMs, frameTimeoutMs, &deadline, outWinError);
     if (hdrSt != PipeIoStatus::Ok) {
         return hdrSt;
     }

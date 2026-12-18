@@ -112,11 +112,20 @@ void ServerDispatcher::setActiveConnectionCounter(std::function<std::uint32_t()>
     activeConnFn_ = std::move(fn);
 }
 
-void ServerDispatcher::onConnectionOpened(std::uint64_t connectionId) {
+void ServerDispatcher::onConnectionOpened(std::uint64_t connectionId,
+                                          const ipc::VerifiedClientInfo& client) {
+    {
+        std::lock_guard lock(clientsMutex_);
+        verifiedClients_[connectionId] = client;
+    }
     sessions_.registerConnection(connectionId);
 }
 
 void ServerDispatcher::onConnectionClosed(std::uint64_t connectionId) {
+    {
+        std::lock_guard lock(clientsMutex_);
+        verifiedClients_.erase(connectionId);
+    }
     const std::size_t destroyed = sessions_.destroyConnectionSessions(connectionId);
     if (logger_ != nullptr && destroyed > 0) {
         logger_->log(LogLevel::Info, "connection_sessions_destroyed", {
@@ -124,6 +133,10 @@ void ServerDispatcher::onConnectionClosed(std::uint64_t connectionId) {
             {"destroyed_sessions", std::to_string(destroyed)},
         });
     }
+}
+
+bool ServerDispatcher::hasActiveSession(std::uint64_t connectionId) const noexcept {
+    return sessions_.hasActiveSessionForConnection(connectionId);
 }
 
 void ServerDispatcher::markHistoryDirty() noexcept {
@@ -252,12 +265,39 @@ std::vector<std::uint8_t> ServerDispatcher::handleMessage(std::uint64_t connecti
         if (!ipc::decodePayload(payload, req)) {
             return buildErrorFrame(header.requestId, ipc::Status::MalformedRequest);
         }
+
+        // I-2: ShutdownServer は非 AppContainer かつ Medium IL 以上の認証済み接続のみ許可する
+        ipc::VerifiedClientInfo clientInfo;
+        bool                    foundClient = false;
+        {
+            std::lock_guard lock(clientsMutex_);
+            auto it = verifiedClients_.find(connectionId);
+            if (it != verifiedClients_.end()) {
+                clientInfo  = it->second;
+                foundClient = true;
+            }
+        }
+        if (!foundClient || !clientInfo.canShutdownServer()) {
+            if (logger_ != nullptr) {
+                logger_->log(LogLevel::Warn, "shutdown_command_denied", {
+                    {"conn_id", std::to_string(connectionId)},
+                    {"known_conn", foundClient ? "true" : "false"},
+                    {"client_pid", std::to_string(clientInfo.clientPid)},
+                    {"is_app_container", clientInfo.isAppContainer ? "true" : "false"},
+                    {"integrity_rid", std::to_string(clientInfo.integrityRid)},
+                });
+            }
+            return buildErrorFrame(header.requestId, ipc::Status::PermissionDenied);
+        }
+
         shuttingDown_.store(true, std::memory_order_release);
         flushHistoryNow();
         outRequestShutdown = true;
         if (logger_ != nullptr) {
             logger_->log(LogLevel::Info, "shutdown_command_accepted", {
                 {"conn_id", std::to_string(connectionId)},
+                {"client_pid", std::to_string(clientInfo.clientPid)},
+                {"integrity_rid", std::to_string(clientInfo.integrityRid)},
             });
         }
         return buildStateResponseFrame(header.requestId, ipc::Status::Ok, 0, ipc::SessionSnapshot{});

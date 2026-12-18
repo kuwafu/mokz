@@ -8,6 +8,7 @@
 
 #include "mokz/engine_runtime.hpp"
 #include "mokz/ipc/messages.hpp"
+#include "mokz/ipc/pipe_security.hpp"
 #include "mokz/ipc/protocol.hpp"
 #include "mokz/server/session_manager.hpp"
 #include "mokz/server/structured_logger.hpp"
@@ -17,6 +18,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace mokz::server {
@@ -38,8 +40,11 @@ public:
     // PONG の active_connections を正確にするための接続数取得コールバック（未設定時は SessionManager 側を使用）
     void setActiveConnectionCounter(std::function<std::uint32_t()> fn);
 
-    void onConnectionOpened(std::uint64_t connectionId);
+    // 接続確立時に二段認証済みクライアント情報を記録する（未指定時は未特権として扱う＝フェイルクローズ）
+    void onConnectionOpened(std::uint64_t connectionId,
+                            const ipc::VerifiedClientInfo& client = {});
     void onConnectionClosed(std::uint64_t connectionId);
+    bool hasActiveSession(std::uint64_t connectionId) const noexcept;
 
     // 1 フレームを処理して応答フレームバイト列を返す。
     // outRequestShutdown が true になった場合、呼び出し元は応答送信後にサーバー停止を開始する。
@@ -75,6 +80,9 @@ private:
     std::function<std::uint32_t()> activeConnFn_;
 
     std::atomic<bool> shuttingDown_{false};
+
+    mutable std::mutex                                        clientsMutex_;
+    std::unordered_map<std::uint64_t, ipc::VerifiedClientInfo> verifiedClients_;
 
     std::mutex        historyMutex_;
     bool              historyDirty_ = false;

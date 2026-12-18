@@ -314,6 +314,15 @@ RpcError PipeClient::openPipeOnceLocked(const std::wstring& pipeName,
             FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
             nullptr);
         if (h != INVALID_HANDLE_VALUE) {
+            // I-1: 接続直後・一切の送受信を行う前にサーバー側パイプオブジェクトおよびプロセスを検証する。
+            // AppContainer / LPAC からの正規 Medium IL サーバー接続を維持しつつ、Low IL 偽パイプを即切断する。
+            VerifiedServerInfo serverInfo;
+            std::uint32_t      verifyErr = ERROR_SUCCESS;
+            if (!verifyConnectedPipeServer(h, identity_, &serverInfo, &verifyErr)) {
+                ::CloseHandle(h);
+                if (outWinError) *outWinError = verifyErr != ERROR_SUCCESS ? verifyErr : ERROR_ACCESS_DENIED;
+                return RpcError::AccessDenied;
+            }
             pipe_ = h;
             return RpcError::Ok;
         }
@@ -449,7 +458,7 @@ RpcResult<Resp> PipeClient::callRpcLocked(MsgType reqType, const Req& req) {
     HeaderError               hdrErr = HeaderError::None;
 
     const detail::PipeIoStatus rSt = detail::readFrame(
-        pipe_, ioEvent_, nullptr, false, readMs, respHdr, respPayload, &hdrErr, &ioWinErr);
+        pipe_, ioEvent_, nullptr, readMs, readMs, respHdr, respPayload, &hdrErr, &ioWinErr);
     if (rSt != detail::PipeIoStatus::Ok) {
         recordFailureLocked();
         result.error    = mapIoStatus(rSt);
@@ -552,7 +561,7 @@ RpcError PipeClient::receiveRawFrame(FrameHeader& outHeader,
     }
     DWORD winErr = 0;
     const detail::PipeIoStatus st = detail::readFrame(
-        pipe_, ioEvent_, nullptr, false, timeoutMs, outHeader, outPayload, outHeaderError, &winErr);
+        pipe_, ioEvent_, nullptr, timeoutMs, timeoutMs, outHeader, outPayload, outHeaderError, &winErr);
     if (outWinError) *outWinError = winErr;
     if (st != detail::PipeIoStatus::Ok) {
         closePipeLocked();

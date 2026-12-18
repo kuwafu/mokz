@@ -3,6 +3,7 @@
 #include "edit_session.hpp"
 #include "globals.hpp"
 #include "guids.hpp"
+#include "mokz/ipc/messages.hpp"
 #include "mokz/ipc/pipe_security.hpp"
 
 #include <array>
@@ -35,9 +36,9 @@ std::string currentProcessFileNameUtf8() {
                                        : std::wstring_view(buf);
     std::string utf8 = ipc::wideToUtf8(name);
     if (utf8.empty()) return "tsf_host";
-    if (utf8.size() > ipc::kMaxClientNameBytes) {
-        utf8.resize(ipc::kMaxClientNameBytes);
-    }
+    // I-6: マルチバイト UTF-8 文字の途中で切断しないよう安全に切り詰める
+    utf8 = ipc::truncateUtf8(utf8, ipc::kMaxClientNameBytes);
+    if (utf8.empty()) return "tsf_host";
     return utf8;
 }
 

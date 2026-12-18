@@ -96,6 +96,7 @@ public:
 
     std::uint32_t activeSessionCount() const noexcept;
     std::uint32_t activeConnectionCount() const noexcept;
+    bool          hasActiveSessionForConnection(std::uint64_t connectionId) const noexcept;
 
 private:
     struct ConnectionSlot {

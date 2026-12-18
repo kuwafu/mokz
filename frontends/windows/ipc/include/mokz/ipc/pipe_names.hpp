@@ -23,6 +23,7 @@ inline constexpr std::string_view kPipeAppContainerAccessMaskHex = "0x0012019B";
 inline constexpr std::string_view kSidAllAppPackages             = "AC";           // S-1-15-2-1
 inline constexpr std::string_view kSidAllRestrictedAppPackages   = "S-1-15-2-2";   // Win11 LPAC
 inline constexpr std::string_view kLowIntegritySacl              = "S:(ML;;NW;;;LW)";
+inline constexpr std::string_view kMediumIntegritySacl           = "S:(ML;;NW;;;ME)";
 
 // 文字列形式 SID ("S-1-5-21-...") の構文を厳格検証する（SDDL インジェクション防止）
 bool isValidSidString(std::string_view sid) noexcept;
@@ -46,16 +47,20 @@ std::string formatServerMutexName(std::string_view userSidHash);
 std::string formatServerReadyEventName(std::string_view userSidHash);
 
 // Named Pipe 用 SDDL:
-//   D:P(A;;GA;;;<ServerUserSID>)(A;;0x0012019B;;;AC)(A;;0x0012019B;;;S-1-15-2-2)S:(ML;;NW;;;LW)
+//   O:<ServerUserSID>D:P(A;;GA;;;<ServerUserSID>)(A;;0x0012019B;;;AC)(A;;0x0012019B;;;S-1-15-2-2)S:(ML;;NW;;;ME)
+// - 明示的 Owner (O:<ServerUserSID>) により、昇格 (High IL) 起動時でも Owner SID が User SID と一致する。
+// - Medium IL 必須ラベル (S:(ML;;NW;;;ME)) により Low IL / AppContainer による偽装作成をカーネルが拒否する
+//   (ERROR_PRIVILEGE_NOT_HELD)。一方、DACL に AC / S-1-15-2-2 が明示されている正規 AppContainer / LPAC
+//   クライアントからの 0x0012019B 接続は Windows MIC 規則により正常許可される。
 // 不正な SID の場合は空文字列を返す。
 std::string buildPipeSddl(std::string_view serverUserSid);
 
-// サーバー単一インスタンス Mutex 用 SDDL（同一ユーザーのみフルアクセス）:
-//   D:P(A;;GA;;;<ServerUserSID>)
+// サーバー単一インスタンス Mutex 用 SDDL（同一ユーザーのみフルアクセス + Medium IL 必須ラベル）:
+//   O:<ServerUserSID>D:P(A;;GA;;;<ServerUserSID>)S:(ML;;NW;;;ME)
 std::string buildOwnerOnlySddl(std::string_view serverUserSid);
 
-// サーバー起動完了通知 Event 用 SDDL（同一ユーザー GA、AC/LPAC は SYNCHRONIZE のみ許可 + Low IL SACL）:
-//   D:P(A;;GA;;;<ServerUserSID>)(A;;0x00100000;;;AC)(A;;0x00100000;;;S-1-15-2-2)S:(ML;;NW;;;LW)
+// サーバー起動完了通知 Event 用 SDDL（同一ユーザー GA、AC/LPAC は SYNCHRONIZE のみ許可 + Medium IL 必須ラベル）:
+//   O:<ServerUserSID>D:P(A;;GA;;;<ServerUserSID>)(A;;0x00100000;;;AC)(A;;0x00100000;;;S-1-15-2-2)S:(ML;;NW;;;ME)
 std::string buildReadyEventSddl(std::string_view serverUserSid);
 
 } // namespace mokz::ipc

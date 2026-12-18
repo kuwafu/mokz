@@ -82,8 +82,10 @@ MOKZ_TEST(DispatcherLifecycleIsolationLimitsAndShutdown) {
         SessionManager sessions(runtime, cfg);
         ServerDispatcher disp(runtime, sessions, &logger, true, 12345);
 
-        disp.onConnectionOpened(1);
-        disp.onConnectionOpened(2);
+        VerifiedClientInfo medClient1{111, 1, "S-1-5-21-1-2-3-1001", false, kIntegrityRidMedium};
+        VerifiedClientInfo medClient2{222, 1, "S-1-5-21-1-2-3-1001", false, kIntegrityRidMedium};
+        disp.onConnectionOpened(1, medClient1);
+        disp.onConnectionOpened(2, medClient2);
 
         // 1. PING / PONG
         PongResponse pong;
@@ -788,6 +790,110 @@ MOKZ_TEST(Issue8And9TsfTranslateToServerSessionUiWoFlow) {
 
         disp.onConnectionClosed(1);
     }
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
+MOKZ_TEST(I2ShutdownServerPrivilegeRestrictionAndActiveSessionTracking) {
+    const auto tmpDir = std::filesystem::temp_directory_path() / "mokz_test_server_i2_shutdown";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+
+    {
+        mokz::EngineRuntime runtime;
+        runtime.initHistoryOnly(tmpDir / "user");
+
+        SessionManager   sessions(runtime);
+        ServerDispatcher disp(runtime, sessions, nullptr, false, 54321);
+
+        const VerifiedClientInfo acLow{1001, 1, "S-1-5-21-1-2-3-1001", true, kIntegrityRidLow};
+        const VerifiedClientInfo acMed{1002, 1, "S-1-5-21-1-2-3-1001", true, kIntegrityRidMedium};
+        const VerifiedClientInfo lowNonAc{1003, 1, "S-1-5-21-1-2-3-1001", false, kIntegrityRidLow};
+        const VerifiedClientInfo untrusted{1004, 1, "S-1-5-21-1-2-3-1001", false, kIntegrityRidUntrusted};
+        const VerifiedClientInfo medClient{1005, 1, "S-1-5-21-1-2-3-1001", false, kIntegrityRidMedium};
+
+        disp.onConnectionOpened(10, acLow);
+        disp.onConnectionOpened(11, acMed);
+        disp.onConnectionOpened(12, lowNonAc);
+        disp.onConnectionOpened(13, untrusted);
+        disp.onConnectionOpened(14); // 既定引数（未特権＝フェイルクローズ）
+        disp.onConnectionOpened(15, medClient);
+
+        std::uint64_t reqId = 1;
+
+        // 未特権・AppContainer・未登録接続からの ShutdownServer はすべて PermissionDenied で拒否され、サーバーは終了しない
+        const std::uint64_t deniedConns[] = {10, 11, 12, 13, 14, 999 /* unregistered */};
+        for (std::uint64_t cid : deniedConns) {
+            SessionStateResponse resp;
+            bool                 reqShutdown = true;
+            EXPECT_TRUE(dispatchTyped(disp, cid, MsgType::ShutdownServer, reqId++,
+                                      ShutdownServerRequest{}, resp, &reqShutdown));
+            EXPECT_EQ(resp.status, Status::PermissionDenied);
+            EXPECT_FALSE(reqShutdown);
+            EXPECT_FALSE(disp.isShuttingDown());
+        }
+
+        // 拒否後もサーバーは正常稼働し、AppContainer 接続でも通常の入力セッションは利用可能
+        PongResponse pong;
+        EXPECT_TRUE(dispatchTyped(disp, 10, MsgType::Ping, reqId++, PingRequest{0x55AA}, pong));
+        EXPECT_EQ(pong.token, 0x55AAu);
+
+        EXPECT_FALSE(disp.hasActiveSession(10));
+        SessionStateResponse createResp;
+        EXPECT_TRUE(dispatchTyped(disp, 10, MsgType::CreateSession, reqId++,
+                                  CreateSessionRequest{1001, ClientArch::X64, "notepad.exe"}, createResp));
+        EXPECT_EQ(createResp.status, Status::Ok);
+        EXPECT_TRUE(createResp.sessionId != 0);
+        EXPECT_TRUE(disp.hasActiveSession(10));
+
+        SessionStateResponse destroyResp;
+        EXPECT_TRUE(dispatchTyped(disp, 10, MsgType::DestroySession, reqId++,
+                                  DestroySessionRequest{createResp.sessionId}, destroyResp));
+        EXPECT_EQ(destroyResp.status, Status::Ok);
+        EXPECT_FALSE(disp.hasActiveSession(10));
+
+        // 切断された接続の権限情報は確実に削除される（再利用されない）
+        disp.onConnectionClosed(15);
+        {
+            SessionStateResponse resp;
+            bool                 reqShutdown = true;
+            EXPECT_TRUE(dispatchTyped(disp, 15, MsgType::ShutdownServer, reqId++,
+                                      ShutdownServerRequest{}, resp, &reqShutdown));
+            EXPECT_EQ(resp.status, Status::PermissionDenied);
+            EXPECT_FALSE(reqShutdown);
+            EXPECT_FALSE(disp.isShuttingDown());
+        }
+
+        // 非 AppContainer かつ Medium IL 接続からの ShutdownServer は許可される
+        disp.onConnectionOpened(16, medClient);
+        {
+            SessionStateResponse resp;
+            bool                 reqShutdown = false;
+            EXPECT_TRUE(dispatchTyped(disp, 16, MsgType::ShutdownServer, reqId++,
+                                      ShutdownServerRequest{}, resp, &reqShutdown));
+            EXPECT_EQ(resp.status, Status::Ok);
+            EXPECT_TRUE(reqShutdown);
+            EXPECT_TRUE(disp.isShuttingDown());
+        }
+    }
+
+    // 非 AppContainer かつ High IL 接続からの ShutdownServer も許可される
+    {
+        mokz::EngineRuntime runtime;
+        runtime.initHistoryOnly(tmpDir / "user2");
+        SessionManager   sessions(runtime);
+        ServerDispatcher disp(runtime, sessions, nullptr, false, 54322);
+
+        const VerifiedClientInfo highClient{2001, 1, "S-1-5-21-1-2-3-1001", false, kIntegrityRidHigh};
+        disp.onConnectionOpened(20, highClient);
+        SessionStateResponse resp;
+        bool                 reqShutdown = false;
+        EXPECT_TRUE(dispatchTyped(disp, 20, MsgType::ShutdownServer, 1,
+                                  ShutdownServerRequest{}, resp, &reqShutdown));
+        EXPECT_EQ(resp.status, Status::Ok);
+        EXPECT_TRUE(reqShutdown);
+        EXPECT_TRUE(disp.isShuttingDown());
+    }
+
     std::filesystem::remove_all(tmpDir, ec);
 }
 

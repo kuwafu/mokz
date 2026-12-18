@@ -37,7 +37,7 @@ HANDLE PipeServer::createPipeInstance(bool isFirstInstance, DWORD* outWinError) 
         PIPE_UNLIMITED_INSTANCES,
         config_.pipeBufferSize,
         config_.pipeBufferSize,
-        100, // 既定タイムアウト 100ms
+        kDefaultPipeWaitTimeoutMs,
         pipeSecAttr_.get());
     if (h == INVALID_HANDLE_VALUE && outWinError) {
         *outWinError = ::GetLastError();
@@ -93,6 +93,11 @@ bool PipeServer::start(IPipeRequestHandler& handler, std::uint32_t* outWinError)
         return false;
     }
 
+    admission_.reset(ConnectionAdmissionLimits{
+        config_.maxConnections,
+        config_.maxConnectionsPerPid,
+        config_.maxUnprivilegedConnections,
+    });
     stopping_.store(false, std::memory_order_release);
     running_.store(true, std::memory_order_release);
 
@@ -189,7 +194,7 @@ void PipeServer::acceptLoop(HANDLE firstPipe) {
             listeningPipe = createPipeInstance(false, &createErr);
             if (listeningPipe == INVALID_HANDLE_VALUE) {
                 log(3, "pipe_create_instance_failed", "win32=" + std::to_string(createErr));
-                if (::WaitForSingleObject(stopEvent_, 50) == WAIT_OBJECT_0) {
+                if (::WaitForSingleObject(stopEvent_, kDefaultAcceptErrorBackoffMs) == WAIT_OBJECT_0) {
                     break;
                 }
                 continue;
@@ -239,22 +244,28 @@ void PipeServer::acceptLoop(HANDLE firstPipe) {
         HANDLE clientPipe = listeningPipe;
         listeningPipe     = INVALID_HANDLE_VALUE;
 
-        // 接続数上限チェック
-        if (activeConnections_.load(std::memory_order_relaxed) >= config_.maxConnections) {
-            log(2, "pipe_connection_limit_reached", "rejecting connection");
+        // I-3: 総数上限および PID 別接続上限を受付直後（スレッド生成前）に検証する
+        ULONG rawClientPid = 0;
+        const std::uint32_t clientPid =
+            ::GetNamedPipeClientProcessId(clientPipe, &rawClientPid)
+                ? static_cast<std::uint32_t>(rawClientPid)
+                : 0u;
+        const std::uint64_t connId = nextConnectionId_.fetch_add(1, std::memory_order_relaxed);
+        const AdmissionResult adm  = admission_.tryAcquireOnAccept(connId, clientPid);
+        if (adm != AdmissionResult::Allowed) {
+            log(2, "pipe_connection_rejected",
+                "reason=" + std::string(admissionResultName(adm)) +
+                " pid=" + std::to_string(clientPid));
             ::DisconnectNamedPipe(clientPipe);
             ::CloseHandle(clientPipe);
             continue;
         }
 
-        const std::uint64_t connId = nextConnectionId_.fetch_add(1, std::memory_order_relaxed);
-        activeConnections_.fetch_add(1, std::memory_order_relaxed);
-
         try {
             std::lock_guard lock(workersMutex_);
             workers_.emplace(connId, std::thread(&PipeServer::workerLoop, this, connId, clientPipe));
         } catch (...) {
-            activeConnections_.fetch_sub(1, std::memory_order_relaxed);
+            admission_.release(connId);
             ::DisconnectNamedPipe(clientPipe);
             ::CloseHandle(clientPipe);
             log(3, "pipe_worker_spawn_failed", "failed to spawn worker thread");
@@ -288,7 +299,7 @@ void PipeServer::workerLoop(std::uint64_t connectionId, HANDLE pipeHandle) {
             ::CloseHandle(ioEvent);
             ioEvent = nullptr;
         }
-        activeConnections_.fetch_sub(1, std::memory_order_relaxed);
+        admission_.release(connectionId);
         try {
             std::lock_guard lock(workersMutex_);
             finishedWorkerIds_.push_back(connectionId);
@@ -311,7 +322,7 @@ void PipeServer::workerLoop(std::uint64_t connectionId, HANDLE pipeHandle) {
     const detail::PipeIoStatus firstReadSt = detail::overlappedReadExact(
         pipeHandle, ioEvent, stopEvent_,
         firstHdrBuf, kFrameHeaderSize,
-        false /* firstByteInfinite = false: 未認証接続に厳格タイムアウト */,
+        config_.initialAuthTimeoutMs,
         config_.initialAuthTimeoutMs,
         &firstDeadline, &winErr);
     if (firstReadSt != detail::PipeIoStatus::Ok) {
@@ -328,6 +339,19 @@ void PipeServer::workerLoop(std::uint64_t connectionId, HANDLE pipeHandle) {
     if (!verifyConnectedPipeClient(pipeHandle, serverIdentity_, &clientInfo, &authWinErr)) {
         log(2, "pipe_client_auth_rejected",
             "conn=" + std::to_string(connectionId) + " win32=" + std::to_string(authWinErr));
+        cleanup();
+        return;
+    }
+
+    // ステップ 2.5 (I-3): AppContainer / Low IL クォータおよび認証後 PID 上限を検証する
+    const AdmissionResult promo = admission_.tryPromoteAuthenticated(connectionId, clientInfo);
+    if (promo != AdmissionResult::Allowed) {
+        log(2, "pipe_client_quota_rejected",
+            "conn=" + std::to_string(connectionId) +
+            " pid=" + std::to_string(clientInfo.clientPid) +
+            " reason=" + std::string(admissionResultName(promo)) +
+            " ac=" + std::string(clientInfo.isAppContainer ? "true" : "false") +
+            " il=" + std::to_string(clientInfo.integrityRid));
         cleanup();
         return;
     }
@@ -361,11 +385,21 @@ void PipeServer::workerLoop(std::uint64_t connectionId, HANDLE pipeHandle) {
                 firstHdrBuf, firstDeadline,
                 hdr, payload, &hdrErr, &ioErr);
         } else {
-            // 認証済み接続のフレーム間待機は stopEvent_ 割込可能な無期限待機とし、
-            // 1 バイトでも届いたら frameTimeoutMs で厳格にタイムアウトさせる。
+            // I-3: アクティブセッション保持中の接続は stopEvent_ 割込可能な無期限待機とし、
+            // セッション未保持接続は sessionlessIdleTimeoutMs でアイドル切断してスロット枯渇を防ぐ。
+            bool hasSession = false;
+            try {
+                hasSession = handler_->hasActiveSession(connectionId);
+            } catch (...) {
+                hasSession = false;
+            }
+            const DWORD firstByteTimeoutMs =
+                (hasSession || config_.sessionlessIdleTimeoutMs == 0)
+                    ? INFINITE
+                    : static_cast<DWORD>(config_.sessionlessIdleTimeoutMs);
             readSt = detail::readFrame(
                 pipeHandle, ioEvent, stopEvent_,
-                true /* firstByteInfinite */,
+                firstByteTimeoutMs,
                 config_.frameTimeoutMs,
                 hdr, payload, &hdrErr, &ioErr);
         }
@@ -375,7 +409,15 @@ void PipeServer::workerLoop(std::uint64_t connectionId, HANDLE pipeHandle) {
                 log(2, "pipe_frame_header_invalid",
                     "conn=" + std::to_string(connectionId) + " err=" + std::string(headerErrorName(hdrErr)));
             } else if (readSt == detail::PipeIoStatus::Timeout) {
-                log(2, "pipe_frame_read_timeout", "conn=" + std::to_string(connectionId));
+                bool hasSessionNow = false;
+                try {
+                    hasSessionNow = handler_->hasActiveSession(connectionId);
+                } catch (...) {
+                    hasSessionNow = false;
+                }
+                log(2,
+                    hasSessionNow ? "pipe_frame_read_timeout" : "pipe_sessionless_idle_timeout",
+                    "conn=" + std::to_string(connectionId));
             }
             break;
         }

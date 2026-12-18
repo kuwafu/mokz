@@ -76,6 +76,7 @@ enum class Status : std::uint32_t {
     ServerShuttingDown   = 5,
     InternalError        = 6, // サーバー内部例外（セッションは破棄済み）
     ResponseTooLarge     = 7, // スナップショットが上限を超過（候補切り詰め後も不可）
+    PermissionDenied     = 8, // 権限不足（未特権クライアントからの ShutdownServer 等）
 };
 
 bool isKnownStatus(std::uint32_t raw) noexcept;

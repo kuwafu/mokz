@@ -160,12 +160,16 @@ public:
         : dispatcher_(dispatcher) {}
 
     void onConnectionOpened(std::uint64_t connectionId,
-                            const mokz::ipc::VerifiedClientInfo&) override {
-        dispatcher_.onConnectionOpened(connectionId);
+                            const mokz::ipc::VerifiedClientInfo& client) override {
+        dispatcher_.onConnectionOpened(connectionId, client);
     }
 
     void onConnectionClosed(std::uint64_t connectionId) override {
         dispatcher_.onConnectionClosed(connectionId);
+    }
+
+    bool hasActiveSession(std::uint64_t connectionId) const override {
+        return dispatcher_.hasActiveSession(connectionId);
     }
 
     std::vector<std::uint8_t> handleMessage(std::uint64_t connectionId,
@@ -359,10 +363,23 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         return 1;
     }
     if (::GetLastError() == ERROR_ALREADY_EXISTS) {
-        logger.log(mokz::server::LogLevel::Info, "server_already_running", {
+        // I-1: Low IL による Mutex スクワッティング DoS を防ぐため、既存 Mutex が
+        // 同一ユーザー所有かつ Medium IL 以上の必須ラベルを持つ正規サーバーのものかを検証する。
+        std::uint32_t mutexIl  = 0;
+        std::uint32_t mutexErr = ERROR_SUCCESS;
+        if (mokz::ipc::verifyKernelObjectOwnerAndIntegrity(
+                instanceMutex.get(), identity, SECURITY_MANDATORY_MEDIUM_RID, &mutexIl, &mutexErr)) {
+            logger.log(mokz::server::LogLevel::Info, "server_already_running", {
+                {"mutex", mokz::ipc::wideToUtf8(mutexName)},
+                {"integrity_rid", std::to_string(mutexIl)},
+            });
+            return 0;
+        }
+        logger.log(mokz::server::LogLevel::Warn, "mutex_squatting_detected", {
             {"mutex", mokz::ipc::wideToUtf8(mutexName)},
+            {"integrity_rid", std::to_string(mutexIl)},
+            {"win32_error", std::to_string(mutexErr)},
         });
-        return 0;
     }
 
     // 起動完了通知 Named Event（初期非シグナル、AC/LPAC に SYNCHRONIZE のみ許可）

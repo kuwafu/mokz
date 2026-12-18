@@ -170,7 +170,9 @@ std::string formatServerReadyEventName(std::string_view userSidHash) {
 std::string buildPipeSddl(std::string_view serverUserSid) {
     if (!isValidSidString(serverUserSid)) return {};
     std::string sddl;
-    sddl.reserve(128 + serverUserSid.size());
+    sddl.reserve(144 + serverUserSid.size() * 2);
+    sddl += "O:";
+    sddl += serverUserSid;
     sddl += "D:P(A;;GA;;;";
     sddl += serverUserSid;
     sddl += ")(A;;";
@@ -182,24 +184,29 @@ std::string buildPipeSddl(std::string_view serverUserSid) {
     sddl += ";;;";
     sddl += kSidAllRestrictedAppPackages;
     sddl += ")";
-    sddl += kLowIntegritySacl;
+    sddl += kMediumIntegritySacl;
     return sddl;
 }
 
 std::string buildOwnerOnlySddl(std::string_view serverUserSid) {
     if (!isValidSidString(serverUserSid)) return {};
     std::string sddl;
-    sddl.reserve(32 + serverUserSid.size());
+    sddl.reserve(64 + serverUserSid.size() * 2);
+    sddl += "O:";
+    sddl += serverUserSid;
     sddl += "D:P(A;;GA;;;";
     sddl += serverUserSid;
     sddl += ")";
+    sddl += kMediumIntegritySacl;
     return sddl;
 }
 
 std::string buildReadyEventSddl(std::string_view serverUserSid) {
     if (!isValidSidString(serverUserSid)) return {};
     std::string sddl;
-    sddl.reserve(128 + serverUserSid.size());
+    sddl.reserve(144 + serverUserSid.size() * 2);
+    sddl += "O:";
+    sddl += serverUserSid;
     sddl += "D:P(A;;GA;;;";
     sddl += serverUserSid;
     sddl += ")(A;;0x00100000;;;";
@@ -207,7 +214,7 @@ std::string buildReadyEventSddl(std::string_view serverUserSid) {
     sddl += ")(A;;0x00100000;;;";
     sddl += kSidAllRestrictedAppPackages;
     sddl += ")";
-    sddl += kLowIntegritySacl;
+    sddl += kMediumIntegritySacl;
     return sddl;
 }
 

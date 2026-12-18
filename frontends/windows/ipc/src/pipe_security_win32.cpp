@@ -1,12 +1,25 @@
 #include "mokz/ipc/pipe_security.hpp"
 
+#include <aclapi.h>
 #include <sddl.h>
 
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <utility>
 
 namespace mokz::ipc {
+
+static_assert(kIntegrityRidUntrusted == SECURITY_MANDATORY_UNTRUSTED_RID,
+              "kIntegrityRidUntrusted must match SECURITY_MANDATORY_UNTRUSTED_RID");
+static_assert(kIntegrityRidLow == SECURITY_MANDATORY_LOW_RID,
+              "kIntegrityRidLow must match SECURITY_MANDATORY_LOW_RID");
+static_assert(kIntegrityRidMedium == SECURITY_MANDATORY_MEDIUM_RID,
+              "kIntegrityRidMedium must match SECURITY_MANDATORY_MEDIUM_RID");
+static_assert(kIntegrityRidHigh == SECURITY_MANDATORY_HIGH_RID,
+              "kIntegrityRidHigh must match SECURITY_MANDATORY_HIGH_RID");
+static_assert(kIntegrityRidSystem == SECURITY_MANDATORY_SYSTEM_RID,
+              "kIntegrityRidSystem must match SECURITY_MANDATORY_SYSTEM_RID");
 
 // 設計仕様の権限マスク 0x0012019B が Win32 定数と完全一致し、
 // FILE_CREATE_PIPE_INSTANCE (0x0004) が除外されていることをコンパイル時検証する。
@@ -89,8 +102,30 @@ bool queryTokenBytes(HANDLE token, TOKEN_INFORMATION_CLASS infoClass,
     return true;
 }
 
+class UniqueLocalMemory {
+public:
+    UniqueLocalMemory() noexcept = default;
+    explicit UniqueLocalMemory(HLOCAL p) noexcept : ptr_(p) {}
+    ~UniqueLocalMemory() noexcept { reset(); }
+
+    UniqueLocalMemory(const UniqueLocalMemory&) = delete;
+    UniqueLocalMemory& operator=(const UniqueLocalMemory&) = delete;
+
+    void reset(HLOCAL p = nullptr) noexcept {
+        if (ptr_ != nullptr) {
+            ::LocalFree(ptr_);
+        }
+        ptr_ = p;
+    }
+
+    HLOCAL get() const noexcept { return ptr_; }
+
+private:
+    HLOCAL ptr_ = nullptr;
+};
+
 bool queryTokenDword(HANDLE token, TOKEN_INFORMATION_CLASS infoClass,
-                     DWORD& outVal, std::uint32_t* outWinError) {
+                     DWORD& outVal, std::uint32_t* outWinError) noexcept {
     outVal = 0;
     DWORD returned = 0;
     if (!::GetTokenInformation(token, infoClass, &outVal, sizeof(outVal), &returned) ||
@@ -151,10 +186,15 @@ bool extractUserSid(HANDLE token, std::vector<std::uint8_t>& sidBytes,
 }
 
 std::uint32_t queryTokenIntegrityRid(HANDLE token) noexcept {
-    std::vector<std::uint8_t> buf;
-    if (!queryTokenBytes(token, TokenIntegrityLevel, buf, nullptr)) return 0;
-    if (buf.size() < sizeof(TOKEN_MANDATORY_LABEL)) return 0;
-    const auto* tml = reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(buf.data());
+    // M-2: noexcept 関数内でヒープ確保を行わない（TOKEN_MANDATORY_LABEL + 最大 SID は 128B 未満）。
+    constexpr std::size_t kIntegrityBufBytes = sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE + 64u;
+    alignas(TOKEN_MANDATORY_LABEL) std::uint8_t buf[kIntegrityBufBytes] = {};
+    DWORD needed = 0;
+    if (!::GetTokenInformation(token, TokenIntegrityLevel, buf, static_cast<DWORD>(sizeof(buf)), &needed)) {
+        return 0;
+    }
+    if (needed < sizeof(TOKEN_MANDATORY_LABEL)) return 0;
+    const auto* tml = reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(buf);
     if (tml->Label.Sid == nullptr || !::IsValidSid(tml->Label.Sid)) return 0;
     const PUCHAR countPtr = ::GetSidSubAuthorityCount(tml->Label.Sid);
     if (countPtr == nullptr || *countPtr == 0) return 0;
@@ -173,32 +213,42 @@ bool queryTokenIsAppContainer(HANDLE token) noexcept {
 } // namespace
 
 std::wstring utf8ToWide(std::string_view utf8) {
-    if (utf8.empty()) return {};
+    if (utf8.empty() || utf8.data() == nullptr) return {};
+    // M-4: MultiByteToWideChar の int 長さオーバーフロー（負値化による NUL 終端誤認）を防止
+    if (utf8.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
+        return {};
+    }
+    const int srcLen = static_cast<int>(utf8.size());
     const int needed = ::MultiByteToWideChar(
         CP_UTF8, MB_ERR_INVALID_CHARS,
-        utf8.data(), static_cast<int>(utf8.size()),
+        utf8.data(), srcLen,
         nullptr, 0);
     if (needed <= 0) return {};
     std::wstring wide(static_cast<std::size_t>(needed), L'\0');
     const int written = ::MultiByteToWideChar(
         CP_UTF8, MB_ERR_INVALID_CHARS,
-        utf8.data(), static_cast<int>(utf8.size()),
+        utf8.data(), srcLen,
         wide.data(), needed);
     if (written != needed) return {};
     return wide;
 }
 
 std::string wideToUtf8(std::wstring_view wide) {
-    if (wide.empty()) return {};
+    if (wide.empty() || wide.data() == nullptr) return {};
+    // M-4: WideCharToMultiByte の int 長さオーバーフロー（負値化による NUL 終端誤認）を防止
+    if (wide.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
+        return {};
+    }
+    const int srcLen = static_cast<int>(wide.size());
     const int needed = ::WideCharToMultiByte(
         CP_UTF8, WC_ERR_INVALID_CHARS,
-        wide.data(), static_cast<int>(wide.size()),
+        wide.data(), srcLen,
         nullptr, 0, nullptr, nullptr);
     if (needed <= 0) return {};
     std::string utf8(static_cast<std::size_t>(needed), '\0');
     const int written = ::WideCharToMultiByte(
         CP_UTF8, WC_ERR_INVALID_CHARS,
-        wide.data(), static_cast<int>(wide.size()),
+        wide.data(), srcLen,
         utf8.data(), needed, nullptr, nullptr);
     if (written != needed) return {};
     return utf8;
@@ -387,6 +437,215 @@ bool verifyConnectedPipeClient(HANDLE pipeHandle,
         outInfo->integrityRid   = queryTokenIntegrityRid(clientToken.get());
     }
 
+    return true;
+}
+
+bool verifyKernelObjectOwnerAndIntegrity(HANDLE objectHandle,
+                                         const ProcessIdentity& expectedIdentity,
+                                         std::uint32_t minIntegrityRid,
+                                         std::uint32_t* outIntegrityRid,
+                                         std::uint32_t* outWinError) {
+    if (outIntegrityRid) *outIntegrityRid = 0;
+    if (outWinError) *outWinError = ERROR_SUCCESS;
+
+    if (objectHandle == nullptr || objectHandle == INVALID_HANDLE_VALUE ||
+        expectedIdentity.userSidBytes.empty() ||
+        !::IsValidSid(const_cast<std::uint8_t*>(expectedIdentity.userSidBytes.data()))) {
+        if (outWinError) *outWinError = ERROR_INVALID_PARAMETER;
+        return false;
+    }
+
+    PSID                 ownerSid = nullptr;
+    PACL                 sacl     = nullptr;
+    PSECURITY_DESCRIPTOR rawSd    = nullptr;
+    const DWORD secErr = ::GetSecurityInfo(
+        objectHandle,
+        SE_KERNEL_OBJECT,
+        OWNER_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
+        &ownerSid,
+        nullptr,
+        nullptr,
+        &sacl,
+        &rawSd);
+    UniqueLocalMemory sdGuard(rawSd);
+
+    if (secErr != ERROR_SUCCESS) {
+        if (outWinError) *outWinError = secErr;
+        return false;
+    }
+
+    // 1. 所有者 SID が同一ユーザーと完全一致すること
+    if (ownerSid == nullptr || !::IsValidSid(ownerSid) ||
+        !::EqualSid(ownerSid, const_cast<std::uint8_t*>(expectedIdentity.userSidBytes.data()))) {
+        if (outWinError) *outWinError = ERROR_ACCESS_DENIED;
+        return false;
+    }
+
+    // 2. 明示的 Mandatory Label ACE が存在し、要求 IL（既定 Medium IL）以上であること
+    //    （SACL 欠如または Low IL ラベルの偽オブジェクトは確実に拒否する）
+    if (sacl == nullptr) {
+        if (outWinError) *outWinError = ERROR_ACCESS_DENIED;
+        return false;
+    }
+
+    ACL_SIZE_INFORMATION aclInfo{};
+    if (!::GetAclInformation(sacl, &aclInfo, sizeof(aclInfo), AclSizeInformation)) {
+        if (outWinError) *outWinError = ::GetLastError();
+        return false;
+    }
+
+    bool          foundLabel = false;
+    std::uint32_t labelRid   = 0;
+    for (DWORD i = 0; i < aclInfo.AceCount; ++i) {
+        LPVOID acePtr = nullptr;
+        if (!::GetAce(sacl, i, &acePtr) || acePtr == nullptr) {
+            continue;
+        }
+        const auto* hdr = reinterpret_cast<const ACE_HEADER*>(acePtr);
+        if (hdr->AceType != SYSTEM_MANDATORY_LABEL_ACE_TYPE) {
+            continue;
+        }
+        const auto* mlAce = reinterpret_cast<const SYSTEM_MANDATORY_LABEL_ACE*>(acePtr);
+        PSID labelSid = const_cast<PSID>(reinterpret_cast<const void*>(&mlAce->SidStart));
+        if (!::IsValidSid(labelSid)) {
+            continue;
+        }
+        const PUCHAR countPtr = ::GetSidSubAuthorityCount(labelSid);
+        if (countPtr == nullptr || *countPtr == 0) {
+            continue;
+        }
+        const PDWORD ridPtr = ::GetSidSubAuthority(labelSid, static_cast<DWORD>(*countPtr - 1));
+        if (ridPtr == nullptr) {
+            continue;
+        }
+        labelRid   = static_cast<std::uint32_t>(*ridPtr);
+        foundLabel = true;
+        break;
+    }
+
+    if (!foundLabel) {
+        if (outWinError) *outWinError = ERROR_ACCESS_DENIED;
+        return false;
+    }
+
+    if (outIntegrityRid) *outIntegrityRid = labelRid;
+    if (labelRid < minIntegrityRid) {
+        if (outWinError) *outWinError = ERROR_ACCESS_DENIED;
+        return false;
+    }
+
+    return true;
+}
+
+bool verifyConnectedPipeServer(HANDLE pipeHandle,
+                               const ProcessIdentity& clientIdentity,
+                               VerifiedServerInfo* outInfo,
+                               std::uint32_t* outWinError) {
+    if (outInfo) *outInfo = VerifiedServerInfo{};
+    if (outWinError) *outWinError = ERROR_SUCCESS;
+
+    if (pipeHandle == nullptr || pipeHandle == INVALID_HANDLE_VALUE ||
+        clientIdentity.userSidBytes.empty() ||
+        !::IsValidSid(const_cast<std::uint8_t*>(clientIdentity.userSidBytes.data()))) {
+        if (outWinError) *outWinError = ERROR_INVALID_PARAMETER;
+        return false;
+    }
+
+    // ステップ 1（全クライアント必須: AppContainer / LPAC / Low IL / Medium+ IL 共通）:
+    // パイプカーネルオブジェクト自体の Owner SID（同一ユーザー）と Mandatory Label（Medium IL 以上）を検証。
+    // kPipeAppContainerAccessMask (0x0012019B) は READ_CONTROL を含むため AppContainer 内からも成功する。
+    // Low IL / AppContainer は SeRelabelPrivilege を持たず Medium IL ラベルを偽装できないため、
+    // Low IL による偽パイプを確実に排除しつつ AppContainer からの正規接続を維持できる。
+    std::uint32_t objectIl = 0;
+    std::uint32_t secErr   = ERROR_SUCCESS;
+    if (!verifyKernelObjectOwnerAndIntegrity(
+            pipeHandle, clientIdentity, SECURITY_MANDATORY_MEDIUM_RID, &objectIl, &secErr)) {
+        if (outWinError) *outWinError = secErr != ERROR_SUCCESS ? secErr : ERROR_ACCESS_DENIED;
+        return false;
+    }
+
+    VerifiedServerInfo info;
+    info.objectIntegrity = objectIl;
+
+    const bool clientIsLowOrAc = clientIdentity.isAppContainer ||
+                                 clientIdentity.integrityRid < SECURITY_MANDATORY_MEDIUM_RID;
+
+    // ステップ 2: サーバー PID の取得
+    ULONG serverPid = 0;
+    if (!::GetNamedPipeServerProcessId(pipeHandle, &serverPid)) {
+        const DWORD pidErr = ::GetLastError();
+        if (clientIsLowOrAc && pidErr == ERROR_ACCESS_DENIED) {
+            if (outInfo) *outInfo = info;
+            return true;
+        }
+        if (outWinError) *outWinError = pidErr != ERROR_SUCCESS ? pidErr : ERROR_ACCESS_DENIED;
+        return false;
+    }
+    if (serverPid == 0) {
+        if (outWinError) *outWinError = ERROR_INVALID_DATA;
+        return false;
+    }
+    info.serverPid = static_cast<std::uint32_t>(serverPid);
+
+    // ステップ 3（多層防御）: サーバープロセスのトークンを検証する。
+    // AppContainer / Low IL から Medium+ IL サーバープロセスへの OpenProcess / OpenProcessToken は
+    // ERROR_ACCESS_DENIED になり得るため、その場合のみステップ 1 のカーネル検証結果で許可する。
+    UniqueHandle serverProc(::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, serverPid));
+    if (!serverProc.valid()) {
+        const DWORD openErr = ::GetLastError();
+        if (openErr == ERROR_ACCESS_DENIED && clientIsLowOrAc) {
+            if (outInfo) *outInfo = info;
+            return true;
+        }
+        if (outWinError) *outWinError = openErr != ERROR_SUCCESS ? openErr : ERROR_ACCESS_DENIED;
+        return false;
+    }
+
+    UniqueHandle serverToken;
+    if (!::OpenProcessToken(serverProc.get(), TOKEN_QUERY, serverToken.put())) {
+        const DWORD tokErr = ::GetLastError();
+        // AppContainer / Low IL -> Medium+ IL、または Medium IL -> High IL 昇格サーバーでは
+        // OpenProcessToken が ERROR_ACCESS_DENIED を返し得る。Low IL / AppContainer 偽サーバーは
+        // ステップ 1 で既に拒否済みかつ Medium+ IL から TOKEN_QUERY 可能なため、
+        // ステップ 1 通過後の ERROR_ACCESS_DENIED は上位 IL サーバーへの正規接続として許可する。
+        if (tokErr == ERROR_ACCESS_DENIED) {
+            if (outInfo) *outInfo = info;
+            return true;
+        }
+        if (outWinError) *outWinError = tokErr != ERROR_SUCCESS ? tokErr : ERROR_ACCESS_DENIED;
+        return false;
+    }
+
+    std::vector<std::uint8_t> serverSidBytes;
+    std::string               serverSidString;
+    if (!extractUserSid(serverToken.get(), serverSidBytes, serverSidString, outWinError)) {
+        return false;
+    }
+    if (!::EqualSid(serverSidBytes.data(),
+                    const_cast<std::uint8_t*>(clientIdentity.userSidBytes.data()))) {
+        if (outWinError) *outWinError = ERROR_ACCESS_DENIED;
+        return false;
+    }
+
+    DWORD serverSessionId = 0;
+    if (!queryTokenDword(serverToken.get(), TokenSessionId, serverSessionId, outWinError)) {
+        return false;
+    }
+    if (static_cast<std::uint32_t>(serverSessionId) != clientIdentity.sessionId) {
+        if (outWinError) *outWinError = ERROR_ACCESS_DENIED;
+        return false;
+    }
+
+    const bool          serverIsAc = queryTokenIsAppContainer(serverToken.get());
+    const std::uint32_t serverIl   = queryTokenIntegrityRid(serverToken.get());
+    if (serverIsAc || serverIl < SECURITY_MANDATORY_MEDIUM_RID) {
+        if (outWinError) *outWinError = ERROR_ACCESS_DENIED;
+        return false;
+    }
+
+    info.processVerified  = true;
+    info.processIntegrity = serverIl;
+    if (outInfo) *outInfo = info;
     return true;
 }
 

@@ -58,7 +58,7 @@ std::string_view msgTypeName(MsgType t) noexcept {
 }
 
 bool isKnownStatus(std::uint32_t raw) noexcept {
-    return raw <= static_cast<std::uint32_t>(Status::ResponseTooLarge);
+    return raw <= static_cast<std::uint32_t>(Status::PermissionDenied);
 }
 
 std::string_view statusName(Status s) noexcept {
@@ -71,6 +71,7 @@ std::string_view statusName(Status s) noexcept {
     case Status::ServerShuttingDown:   return "SERVER_SHUTTING_DOWN";
     case Status::InternalError:        return "INTERNAL_ERROR";
     case Status::ResponseTooLarge:     return "RESPONSE_TOO_LARGE";
+    case Status::PermissionDenied:     return "PERMISSION_DENIED";
     }
     return "UNKNOWN_STATUS";
 }

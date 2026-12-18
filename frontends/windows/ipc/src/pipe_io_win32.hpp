@@ -37,14 +37,17 @@ bool isDisconnectWinError(DWORD err) noexcept;
 // deadline までの残りミリ秒を返す（超過時は 0）
 DWORD remainingTimeoutMs(SteadyClock::time_point deadline) noexcept;
 
-// stopEvent は nullptr 可。firstByteInfinite == true の場合、最初の 1 チャンクのみ無期限待機し、
-// 1 バイトでも受信した後は frameTimeoutMs の期限に切り替える（サーバーの待機接続用）。
+// stopEvent は nullptr 可。
+// firstByteTimeoutMs == INFINITE の場合、最初の 1 チャンクのみ無期限待機し、
+// 1 バイトでも受信した後は frameTimeoutMs の期限に切り替える（アクティブセッション保持接続用）。
+// firstByteTimeoutMs が有限かつ frameTimeoutMs と異なる場合は、最初の 1 チャンク受信までを
+// firstByteTimeoutMs（セッション未保持接続のアイドル切断用）で待機し、受信後に frameTimeoutMs へ切り替える。
 PipeIoStatus overlappedReadExact(HANDLE pipe,
                                  HANDLE ioEvent,
                                  HANDLE stopEvent,
                                  std::uint8_t* dst,
                                  std::size_t len,
-                                 bool firstByteInfinite,
+                                 DWORD firstByteTimeoutMs,
                                  DWORD frameTimeoutMs,
                                  SteadyClock::time_point* outDeadline = nullptr,
                                  DWORD* outWinError = nullptr) noexcept;
@@ -82,7 +85,7 @@ PipeIoStatus readPayloadForHeader(HANDLE pipe,
 PipeIoStatus readFrame(HANDLE pipe,
                        HANDLE ioEvent,
                        HANDLE stopEvent,
-                       bool firstByteInfinite,
+                       DWORD firstByteTimeoutMs,
                        DWORD frameTimeoutMs,
                        FrameHeader& outHeader,
                        std::vector<std::uint8_t>& outPayload,

@@ -628,4 +628,10 @@ std::uint32_t SessionManager::activeConnectionCount() const noexcept {
     return static_cast<std::uint32_t>(connections_.size());
 }
 
+bool SessionManager::hasActiveSessionForConnection(std::uint64_t connectionId) const noexcept {
+    std::lock_guard lock(mutex_);
+    auto it = connections_.find(connectionId);
+    return it != connections_.end() && it->second && it->second->sessionCount > 0;
+}
+
 } // namespace mokz::server
