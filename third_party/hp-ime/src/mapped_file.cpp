@@ -23,12 +23,12 @@ namespace {
 
 std::filesystem::path utf8ToPath(std::string_view utf8_path) noexcept {
     try {
-#if defined(_WIN32)
         if (utf8_path.empty() || utf8_path.data() == nullptr) return {};
-        // M-4: MultiByteToWideChar の int 長さオーバーフロー（負値化）を防止
+        // M-4: MultiByteToWideChar の int 長さオーバーフローおよび異常長パス確保を防止（Win32/POSIX 共通）
         if (utf8_path.size() > static_cast<size_t>((std::numeric_limits<int>::max)())) {
             return {};
         }
+#if defined(_WIN32)
         const int src_len = static_cast<int>(utf8_path.size());
         int wide_len = ::MultiByteToWideChar(
             CP_UTF8, MB_ERR_INVALID_CHARS,

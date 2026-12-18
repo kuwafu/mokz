@@ -19,6 +19,8 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <new>
+#include <utility>
 #include <vector>
 
 // 内部カーネルの数値一致検証用
@@ -216,15 +218,38 @@ MOKZ_TEST(SimdKernelNumericalEquivalence) {
 namespace {
 
 struct AlignedBytes {
-    // 64B アライン済み連続バッファ（initFromMemory の実ファイル互換レイアウト構築用）
-    std::vector<uint64_t> words;
-    size_t                byteSize = 0;
+    // 64B アライン済み連続バイトバッファ（initFromMemory の実ファイル互換レイアウト構築用）
+    char*  buf      = nullptr;
+    size_t byteSize = 0;
 
-    explicit AlignedBytes(size_t bytes = 0)
-        : words((bytes + 7u) / 8u, 0u), byteSize(bytes) {}
+    explicit AlignedBytes(size_t bytes = 0) : byteSize(bytes) {
+        if (bytes > 0) {
+            buf = static_cast<char*>(::operator new(bytes, std::align_val_t{64}));
+            std::memset(buf, 0, bytes);
+        }
+    }
+    AlignedBytes(const AlignedBytes& other) : byteSize(other.byteSize) {
+        if (byteSize > 0) {
+            buf = static_cast<char*>(::operator new(byteSize, std::align_val_t{64}));
+            std::memcpy(buf, other.buf, byteSize);
+        }
+    }
+    AlignedBytes& operator=(const AlignedBytes& other) {
+        if (this != &other) {
+            AlignedBytes tmp(other);
+            std::swap(buf, tmp.buf);
+            std::swap(byteSize, tmp.byteSize);
+        }
+        return *this;
+    }
+    ~AlignedBytes() {
+        if (buf != nullptr) {
+            ::operator delete(buf, std::align_val_t{64});
+        }
+    }
 
-    char* data() noexcept { return reinterpret_cast<char*>(words.data()); }
-    const char* data() const noexcept { return reinterpret_cast<const char*>(words.data()); }
+    char* data() noexcept { return buf; }
+    const char* data() const noexcept { return buf; }
     size_t size() const noexcept { return byteSize; }
 };
 

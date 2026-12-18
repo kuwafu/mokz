@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
+#include <limits>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -48,6 +49,11 @@ void fsyncDirectoryNoexcept(const std::filesystem::path& dir) noexcept {
 } // namespace
 
 std::filesystem::path pathFromUtf8(std::string_view utf8Path) {
+    if (utf8Path.empty() || utf8Path.data() == nullptr) return {};
+    // M-4: Win32 と同じ INT_MAX 超過長ガード（異常長 string_view の巨大確保・境界外読出しを防止）
+    if (utf8Path.size() > static_cast<size_t>((std::numeric_limits<int>::max)())) {
+        return {};
+    }
     return std::filesystem::path(std::string(utf8Path));
 }
 
