@@ -4,6 +4,11 @@
 #include "mokz/tsf/edit_session_queue.hpp"
 #include "mokz/tsf/key_translator.hpp"
 
+#include <new>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
 using namespace mokz::tsf;
 using namespace mokz::ipc;
 
@@ -835,6 +840,283 @@ MOKZ_TEST(Stage1EditSessionQueueSerializesCommitAndSubsequentTyping) {
     EXPECT_EQ(batch[0].snapshot.preedit[0].text, std::string("きょ"));
     EXPECT_FALSE(q.finishEditSession().has_value());
     EXPECT_FALSE(q.inFlight());
+}
+
+MOKZ_TEST(EditSessionQueueAbortedAsyncReleasesInFlight) {
+    auto makeSnap = [](std::string committed, bool hasComp, std::string preedit) {
+        SessionSnapshot s;
+        s.consumed       = true;
+        s.hasComposition = hasComp;
+        s.committedText  = std::move(committed);
+        if (!preedit.empty()) {
+            s.preedit.push_back(PreeditSegment{std::move(preedit), PreeditStyle::Underline});
+        }
+        return s;
+    };
+
+    // 1. 単一コンテキストで TF_S_ASYNC 遅延後に DoEditSession 未実行のまま破棄された場合:
+    //    inFlight_ が確実に解放され、後続の enqueueSnapshot が新規 EditSession を発行できること。
+    {
+        EditSessionQueue<int> q;
+        EXPECT_TRUE(q.enqueueSnapshot(1, makeSnap("", true, "あ")));
+        EXPECT_TRUE(q.inFlight());
+        const std::uint64_t tok1 = q.inFlightToken();
+        EXPECT_TRUE(tok1 != 0u);
+
+        EXPECT_FALSE(q.enqueueSnapshot(1, makeSnap("", true, "あい")));
+        const auto next = q.onEditSessionAborted(1, tok1);
+        EXPECT_FALSE(next.has_value());
+        EXPECT_FALSE(q.inFlight());
+        EXPECT_TRUE(q.empty());
+        EXPECT_EQ(q.inFlightToken(), 0u);
+
+        // 恒久デッドロックせず次の要求が true を返すこと
+        EXPECT_TRUE(q.enqueueSnapshot(1, makeSnap("", true, "あいう")));
+        EXPECT_TRUE(q.inFlight());
+    }
+
+    // 2. 複数コンテキスト滞留中に先頭コンテキストが未実行破棄された場合:
+    //    後続コンテキストへ進行し、旧セッションの遅延破棄通知 (旧トークン) は無視されること。
+    {
+        EditSessionQueue<int> q;
+        EXPECT_TRUE(q.enqueueSnapshot(1, makeSnap("確定1", false, "")));
+        const std::uint64_t tok1 = q.inFlightToken();
+        EXPECT_FALSE(q.enqueueSnapshot(2, makeSnap("", true, "次コンテキスト")));
+
+        const auto next = q.onEditSessionAborted(1, tok1);
+        EXPECT_TRUE(next.has_value());
+        EXPECT_EQ(*next, 2);
+        EXPECT_TRUE(q.inFlight());
+        EXPECT_TRUE(q.inFlightToken() != tok1);
+
+        // 既に失効した tok1 で再度通知されても ctx 2 の進行中セッションを壊さない
+        EXPECT_FALSE(q.onEditSessionAborted(1, tok1).has_value());
+        EXPECT_TRUE(q.inFlight());
+        EXPECT_EQ(q.pendingCount(), 1u);
+
+        auto batch = q.drainForContext(2);
+        EXPECT_EQ(batch.size(), 1u);
+        EXPECT_EQ(batch[0].snapshot.preedit[0].text, std::string("次コンテキスト"));
+        EXPECT_FALSE(q.finishEditSession().has_value());
+        EXPECT_FALSE(q.inFlight());
+    }
+
+    // 3. clear() 後の再稼働中に旧トークンの破棄通知が届いても無視されること
+    {
+        EditSessionQueue<int> q;
+        EXPECT_TRUE(q.enqueueSnapshot(1, makeSnap("", true, "old")));
+        const std::uint64_t oldTok = q.inFlightToken();
+        q.clear();
+        EXPECT_FALSE(q.inFlight());
+
+        EXPECT_TRUE(q.enqueueSnapshot(1, makeSnap("", true, "new")));
+        EXPECT_TRUE(q.inFlightToken() != oldTok);
+        EXPECT_FALSE(q.onEditSessionAborted(1, oldTok).has_value());
+        EXPECT_TRUE(q.inFlight());
+        EXPECT_EQ(q.pendingCount(), 1u);
+    }
+}
+
+MOKZ_TEST(EditSessionQueueScopedFinishUnlocksOnException) {
+    auto makeSnap = [](std::string committed, bool hasComp, std::string preedit) {
+        SessionSnapshot s;
+        s.consumed       = true;
+        s.hasComposition = hasComp;
+        s.committedText  = std::move(committed);
+        if (!preedit.empty()) {
+            s.preedit.push_back(PreeditSegment{std::move(preedit), PreeditStyle::Underline});
+        }
+        return s;
+    };
+
+    // 1. 単一コンテキスト適用中に例外が送出されても ScopedFinish が finishEditSession() を呼び inFlight_ を解放する
+    {
+        EditSessionQueue<int> q;
+        EXPECT_TRUE(q.enqueueSnapshot(1, makeSnap("", true, "テスト")));
+        EXPECT_TRUE(q.inFlight());
+
+        std::vector<int> nextDispatched;
+        bool caught = false;
+        try {
+            auto guard = q.makeFinishGuard([&](int nextCtx) {
+                nextDispatched.push_back(nextCtx);
+            });
+            auto batch = q.drainForContext(1);
+            EXPECT_EQ(batch.size(), 1u);
+            throw std::bad_alloc();
+        } catch (const std::bad_alloc&) {
+            caught = true;
+        }
+
+        EXPECT_TRUE(caught);
+        EXPECT_TRUE(nextDispatched.empty());
+        EXPECT_FALSE(q.inFlight());
+        EXPECT_TRUE(q.empty());
+        // 解除後に再投入してもデッドロックしないこと
+        EXPECT_TRUE(q.enqueueSnapshot(1, makeSnap("", true, "復帰")));
+        EXPECT_TRUE(q.inFlight());
+    }
+
+    // 2. 後続コンテキスト待機中に例外送出された場合: ScopedFinish が後続コンテキストへ引き継ぐ
+    {
+        EditSessionQueue<int> q;
+        EXPECT_TRUE(q.enqueueSnapshot(1, makeSnap("確定", false, "")));
+        EXPECT_FALSE(q.enqueueSnapshot(2, makeSnap("", true, "後続")));
+
+        std::vector<int> nextDispatched;
+        bool caught = false;
+        try {
+            auto guard = q.makeFinishGuard([&](int nextCtx) {
+                nextDispatched.push_back(nextCtx);
+            });
+            (void)q.drainForContext(1);
+            throw std::runtime_error("simulated applySnapshot exception");
+        } catch (const std::runtime_error&) {
+            caught = true;
+        }
+
+        EXPECT_TRUE(caught);
+        EXPECT_EQ(nextDispatched.size(), 1u);
+        EXPECT_EQ(nextDispatched[0], 2);
+        EXPECT_TRUE(q.inFlight());
+        EXPECT_TRUE(q.inFlightContext().has_value());
+        EXPECT_EQ(*q.inFlightContext(), 2);
+
+        auto batch2 = q.drainForContext(2);
+        EXPECT_EQ(batch2.size(), 1u);
+        EXPECT_EQ(batch2[0].snapshot.preedit[0].text, std::string("後続"));
+        EXPECT_FALSE(q.finishEditSession().has_value());
+        EXPECT_FALSE(q.inFlight());
+    }
+
+    // 3. 後続ディスパッチコールバック自体が例外を投げても ScopedFinish がキューをクリアし inFlight_ を解放する
+    {
+        EditSessionQueue<int> q;
+        EXPECT_TRUE(q.enqueueSnapshot(1, makeSnap("確定", false, "")));
+        EXPECT_FALSE(q.enqueueSnapshot(2, makeSnap("", true, "後続")));
+
+        bool caught = false;
+        try {
+            auto guard = q.makeFinishGuard([](int) {
+                throw std::runtime_error("dispatch failed");
+            });
+            (void)q.drainForContext(1);
+            throw std::runtime_error("apply failed");
+        } catch (const std::runtime_error&) {
+            caught = true;
+        }
+
+        EXPECT_TRUE(caught);
+        EXPECT_FALSE(q.inFlight());
+        EXPECT_TRUE(q.empty());
+    }
+}
+
+MOKZ_TEST(EditSessionQueueDepthLimitAndOverflowEviction) {
+    auto makeCommit = [](std::string committed) {
+        SessionSnapshot s;
+        s.consumed       = true;
+        s.hasComposition = false;
+        s.committedText  = std::move(committed);
+        return s;
+    };
+    auto makePreedit = [](std::string preedit) {
+        SessionSnapshot s;
+        s.consumed       = true;
+        s.hasComposition = true;
+        s.preedit.push_back(PreeditSegment{std::move(preedit), PreeditStyle::Underline});
+        return s;
+    };
+
+    // 1. デフォルト上限 (kMaxEditSessionQueueDepth) を超える非コアレス投入で
+    //    最古エントリが安全に破棄され、常に上限以下・最新 FIFO 順を維持すること
+    {
+        EditSessionQueue<int> q;
+        EXPECT_EQ(q.maxDepth(), kMaxEditSessionQueueDepth);
+        constexpr std::size_t kOverflowCount = 10;
+        constexpr std::size_t kTotalEnqueued = kMaxEditSessionQueueDepth + kOverflowCount;
+
+        for (std::size_t i = 0; i < kTotalEnqueued; ++i) {
+            const bool shouldDispatch = q.enqueueSnapshot(1, makeCommit("c" + std::to_string(i)));
+            EXPECT_EQ(shouldDispatch, (i == 0u));
+            EXPECT_TRUE(q.pendingCount() <= kMaxEditSessionQueueDepth);
+        }
+
+        EXPECT_EQ(q.pendingCount(), kMaxEditSessionQueueDepth);
+        EXPECT_EQ(q.droppedCount(), kOverflowCount);
+
+        auto batch = q.drainForContext(1);
+        EXPECT_EQ(batch.size(), kMaxEditSessionQueueDepth);
+        EXPECT_EQ(batch.front().snapshot.committedText, std::string("c10"));
+        EXPECT_EQ(batch.back().snapshot.committedText,
+                  "c" + std::to_string(kTotalEnqueued - 1u));
+        EXPECT_FALSE(q.finishEditSession().has_value());
+        EXPECT_FALSE(q.inFlight());
+    }
+
+    // 2. 上限到達状態でも連続未確定スナップショットは末尾上書きコアレスされ破棄カウンタを増やさないこと、
+    //    また FailSafeEndComposition は上限到達時に最古を落として確実に末尾へ保持されること
+    {
+        EditSessionQueue<int> q(4);
+        EXPECT_EQ(q.maxDepth(), 4u);
+
+        EXPECT_TRUE(q.enqueueSnapshot(1, makeCommit("a")));
+        EXPECT_FALSE(q.enqueueSnapshot(1, makeCommit("b")));
+        EXPECT_FALSE(q.enqueueSnapshot(1, makeCommit("c")));
+        EXPECT_FALSE(q.enqueueSnapshot(1, makePreedit("p1")));
+        EXPECT_EQ(q.pendingCount(), 4u);
+        EXPECT_EQ(q.droppedCount(), 0u);
+
+        // 末尾の未確定更新はコアレスされるため破棄されない
+        EXPECT_FALSE(q.enqueueSnapshot(1, makePreedit("p2")));
+        EXPECT_EQ(q.pendingCount(), 4u);
+        EXPECT_EQ(q.droppedCount(), 0u);
+
+        // FailSafeEndComposition 投入で最古 ("a") が破棄され FailSafeEnd が末尾に残る
+        EXPECT_FALSE(q.enqueueFailSafeEnd(1));
+        EXPECT_EQ(q.pendingCount(), 4u);
+        EXPECT_EQ(q.droppedCount(), 1u);
+
+        auto batch = q.drainForContext(1);
+        EXPECT_EQ(batch.size(), 4u);
+        EXPECT_EQ(batch[0].snapshot.committedText, std::string("b"));
+        EXPECT_EQ(batch[1].snapshot.committedText, std::string("c"));
+        EXPECT_EQ(batch[2].snapshot.preedit[0].text, std::string("p2"));
+        EXPECT_EQ(batch[3].kind, EditSessionOpKind::FailSafeEndComposition);
+        EXPECT_FALSE(q.finishEditSession().has_value());
+        EXPECT_FALSE(q.inFlight());
+    }
+}
+
+MOKZ_TEST(PreeditCaretUtf16OffsetZeroAllocSegmentBoundaries) {
+    // 空文節が混在してもゼロアロケーション走査が正しく UTF-16 オフセットを算出すること
+    SessionSnapshot snap;
+    snap.mode           = ImeMode::Inputting;
+    snap.hasComposition = true;
+    snap.preedit = {
+        {"", PreeditStyle::Underline},
+        {"今日", PreeditStyle::Underline},        // 6 bytes, 2 UTF-16 units
+        {"", PreeditStyle::Underline},
+        {"\xF0\x9F\x98\x80", PreeditStyle::Underline}, // 4 bytes, 2 UTF-16 units
+        {"ab", PreeditStyle::Underline},          // 2 bytes, 2 UTF-16 units
+    };
+
+    // 継続バイト途中 (byte 7 は 😀 の 2 バイト目) は先頭バイト (byte 6) へ丸められ 2 UTF-16 units
+    snap.preeditCursorByte = 7;
+    EXPECT_EQ(computePreeditCaretUtf16Offset(snap), 2u);
+
+    // byte 10 ("今日😀") -> 4 UTF-16 units
+    snap.preeditCursorByte = 10;
+    EXPECT_EQ(computePreeditCaretUtf16Offset(snap), 4u);
+
+    // byte 11 ("今日😀a") -> 5 UTF-16 units
+    snap.preeditCursorByte = 11;
+    EXPECT_EQ(computePreeditCaretUtf16Offset(snap), 5u);
+
+    // ConvertStage2 は常に末尾 (6 UTF-16 units)
+    snap.mode              = ImeMode::ConvertStage2;
+    snap.preeditCursorByte = 1;
+    EXPECT_EQ(computePreeditCaretUtf16Offset(snap), 6u);
 }
 
 MOKZ_TEST_MAIN()

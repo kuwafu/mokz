@@ -13,10 +13,14 @@ namespace mokz::tsf {
 
 class CEditSession final : public ITfEditSession {
 public:
-    using Callback = std::function<HRESULT(TfEditCookie)>;
+    using Callback        = std::function<HRESULT(TfEditCookie)>;
+    using OnAbortCallback = std::function<void()>;
 
-    explicit CEditSession(Callback cb) noexcept;
+    explicit CEditSession(Callback cb, OnAbortCallback onAbort = {}) noexcept;
     ~CEditSession() noexcept;
+
+    bool wasExecuted() const noexcept { return executed_.load(std::memory_order_acquire); }
+    void disarmAbort() noexcept { abortDisarmed_.store(true, std::memory_order_release); }
 
     // IUnknown
     STDMETHODIMP QueryInterface(REFIID riid, void** ppvObj) override;
@@ -28,7 +32,10 @@ public:
 
 private:
     std::atomic<LONG> refCount_{1};
+    std::atomic<bool> executed_{false};
+    std::atomic<bool> abortDisarmed_{false};
     Callback          callback_;
+    OnAbortCallback   onAbort_;
 };
 
 } // namespace mokz::tsf

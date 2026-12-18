@@ -314,11 +314,13 @@ CompartmentSyncValues computeCompartmentSyncValues(bool imeOpen, bool hasComposi
 }
 
 std::uint32_t computePreeditCaretUtf16Offset(const ipc::SessionSnapshot& snap) noexcept {
-    std::string fullPreedit;
+    // M-2: noexcept 関数内でのヒープ確保 (std::string 連結) を完全に排し、
+    // snap.preedit の各文節をゼロアロケーションで走査して UTF-16 オフセットを算出する。
+    std::size_t totalBytes = 0;
     for (const auto& seg : snap.preedit) {
-        fullPreedit += seg.text;
+        totalBytes += seg.text.size();
     }
-    if (fullPreedit.empty()) {
+    if (totalBytes == 0) {
         return 0u;
     }
 
@@ -326,23 +328,64 @@ std::uint32_t computePreeditCaretUtf16Offset(const ipc::SessionSnapshot& snap) n
     // - 状態 β・γ (CONVERT_STAGE2: 候補窓非表示・表示とも):
     //   縦棒キャレットは常にコンポジション全体の末尾（一番右端）へ配置し、選択文節は Display Attribute で強調する。
     // - 状態 α (INPUTTING) 等: サーバーが返す preeditCursorByte（文字編集位置）を UTF-16 コードユニット単位へ変換する。
-    std::size_t targetByte = 0;
-    if (snap.mode == ipc::ImeMode::ConvertStage2) {
-        targetByte = fullPreedit.size();
-    } else {
-        targetByte = snap.preeditCursorByte;
-        if (targetByte > fullPreedit.size()) {
-            targetByte = fullPreedit.size();
-        }
+    std::size_t targetByte = totalBytes;
+    if (snap.mode != ipc::ImeMode::ConvertStage2) {
+        targetByte = (snap.preeditCursorByte < totalBytes)
+                         ? static_cast<std::size_t>(snap.preeditCursorByte)
+                         : totalBytes;
         // UTF-8 継続バイトの途中で切らないよう先頭バイトまで戻す
-        while (targetByte > 0 && (static_cast<unsigned char>(fullPreedit[targetByte]) & 0xC0u) == 0x80u) {
-            --targetByte;
+        if (targetByte > 0 && targetByte < totalBytes) {
+            std::size_t segIdx = 0;
+            std::size_t offset = 0;
+            while (segIdx < snap.preedit.size() &&
+                   offset + snap.preedit[segIdx].text.size() <= targetByte) {
+                offset += snap.preedit[segIdx].text.size();
+                ++segIdx;
+            }
+            std::size_t inSeg = targetByte - offset;
+            while (targetByte > 0 && segIdx < snap.preedit.size() &&
+                   (static_cast<unsigned char>(snap.preedit[segIdx].text[inSeg]) & 0xC0u) == 0x80u) {
+                --targetByte;
+                if (inSeg > 0) {
+                    --inSeg;
+                } else {
+                    while (segIdx > 0) {
+                        --segIdx;
+                        if (!snap.preedit[segIdx].text.empty()) {
+                            inSeg = snap.preedit[segIdx].text.size() - 1;
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
 
     std::uint32_t utf16Units = 0;
-    for (std::size_t i = 0; i < targetByte;) {
-        const unsigned char b = static_cast<unsigned char>(fullPreedit[i]);
+    std::size_t   consumed   = 0;
+    std::size_t   segIdx     = 0;
+    std::size_t   inSeg      = 0;
+
+    auto advance = [&](std::size_t n) noexcept {
+        consumed += n;
+        while (n > 0 && segIdx < snap.preedit.size()) {
+            const std::size_t rem = snap.preedit[segIdx].text.size() - inSeg;
+            if (n < rem) {
+                inSeg += n;
+                return;
+            }
+            n -= rem;
+            ++segIdx;
+            inSeg = 0;
+        }
+    };
+
+    while (segIdx < snap.preedit.size() && snap.preedit[segIdx].text.empty()) {
+        ++segIdx;
+    }
+
+    while (consumed < targetByte && segIdx < snap.preedit.size()) {
+        const unsigned char b = static_cast<unsigned char>(snap.preedit[segIdx].text[inSeg]);
         std::size_t step = 1;
         if ((b & 0x80u) == 0u) {
             step = 1;
@@ -360,7 +403,12 @@ std::uint32_t computePreeditCaretUtf16Offset(const ipc::SessionSnapshot& snap) n
             step = 1;
             utf16Units += 1;
         }
-        i += (i + step <= targetByte) ? step : (targetByte - i);
+        const std::size_t delta = (consumed + step <= targetByte) ? step : (targetByte - consumed);
+        advance(delta);
+        while (segIdx < snap.preedit.size() && inSeg >= snap.preedit[segIdx].text.size()) {
+            ++segIdx;
+            inSeg = 0;
+        }
     }
     return utf16Units;
 }

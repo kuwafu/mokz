@@ -57,13 +57,15 @@ public:
 
 private:
     void notifyUpdate(DWORD dwFlags) noexcept;
-    void showContextMenu(POINT pt) noexcept;
+    void showContextMenu(POINT pt);
 
-    static constexpr UINT  kMenuIdHiragana = 1;
-    static constexpr UINT  kMenuIdAlphanumeric = 2;
+    static constexpr UINT        kMenuIdHiragana     = 1;
+    static constexpr UINT        kMenuIdAlphanumeric = 2;
+    static constexpr std::size_t kMaxLangBarSinks    = 16;
 
     std::atomic<LONG>  refCount_{1};
-    bool               imeOpen_ = true;
+    bool               imeOpen_        = true;
+    bool               detached_       = false;
     ModeChangeCallback onModeChange_;
     DWORD              nextSinkCookie_ = 1;
     std::vector<std::pair<DWORD, ComPtr<ITfLangBarItemSink>>> sinks_;

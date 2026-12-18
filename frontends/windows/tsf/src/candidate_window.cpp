@@ -3,6 +3,8 @@
 #include "mokz/ipc/pipe_security.hpp"
 
 #include <algorithm>
+#include <cstddef>
+#include <cstring>
 
 namespace mokz::tsf {
 
@@ -210,6 +212,45 @@ void drawRoundedFilledRect(HDC hdc,
     if (brush != nullptr) ::DeleteObject(brush);
 }
 
+// M-2: noexcept 描画・レイアウト関数内で std::wstring のヒープ確保を排除する固定長バッファ変換
+std::size_t formatUintToBuf(wchar_t* dst, std::size_t cap, std::uint32_t value) noexcept {
+    if (dst == nullptr || cap < 2u) {
+        if (dst != nullptr && cap > 0u) dst[0] = L'\0';
+        return 0u;
+    }
+    wchar_t rev[16]{};
+    std::size_t digits = 0u;
+    do {
+        rev[digits++] = static_cast<wchar_t>(L'0' + (value % 10u));
+        value /= 10u;
+    } while (value != 0u && digits < 16u);
+
+    const std::size_t count = (std::min)(digits, cap - 1u);
+    for (std::size_t i = 0u; i < count; ++i) {
+        dst[i] = rev[digits - 1u - i];
+    }
+    dst[count] = L'\0';
+    return count;
+}
+
+int formatFooterToBuf(wchar_t (&buf)[48],
+                      std::uint32_t pageNumber,
+                      std::uint32_t totalPages) noexcept {
+    constexpr wchar_t kPrefix[] = L"Mokz  ";
+    constexpr std::size_t kPrefixLen = (sizeof(kPrefix) / sizeof(kPrefix[0])) - 1u;
+    std::size_t pos = 0u;
+    for (std::size_t i = 0u; i < kPrefixLen; ++i) {
+        buf[pos++] = kPrefix[i];
+    }
+    pos += formatUintToBuf(buf + pos, 48u - pos, pageNumber);
+    if (pos + 1u < 48u) {
+        buf[pos++] = L'/';
+    }
+    pos += formatUintToBuf(buf + pos, 48u - pos, totalPages);
+    buf[pos] = L'\0';
+    return static_cast<int>(pos);
+}
+
 } // namespace
 
 CandidateWindow::~CandidateWindow() noexcept {
@@ -372,10 +413,10 @@ void CandidateWindow::computeLayoutAndPosition(const RECT& targetRect, int dpiY)
         }
         if (indexFont_ != nullptr) {
             ::SelectObject(hdc, indexFont_);
-            const std::wstring footerText =
-                L"Mokz  " + std::to_wstring(pageNumber_) + L"/" + std::to_wstring(totalPages_);
+            wchar_t footerBuf[48]{};
+            const int footerLen = formatFooterToBuf(footerBuf, pageNumber_, totalPages_);
             SIZE fsz{};
-            if (::GetTextExtentPoint32W(hdc, footerText.c_str(), static_cast<int>(footerText.size()), &fsz)) {
+            if (::GetTextExtentPoint32W(hdc, footerBuf, footerLen, &fsz)) {
                 footerWidth = fsz.cx;
             }
         }
@@ -593,9 +634,10 @@ void CandidateWindow::paint(HDC hdc) noexcept {
         RECT idxRc{rowRc.left + idxStartX, rowRc.top, rowRc.left + idxStartX + idxColW, rowRc.bottom};
         if (isActiveCol) {
             if (indexFont_ != nullptr) ::SelectObject(memDc, indexFont_);
-            const std::wstring idxLabel = std::to_wstring(row + 1u);
+            wchar_t idxBuf[16]{};
+            const int idxLen = static_cast<int>(formatUintToBuf(idxBuf, 16u, row + 1u));
             ::SetTextColor(memDc, isSelected ? pal.selIndexText : pal.indexText);
-            ::DrawTextW(memDc, idxLabel.c_str(), static_cast<int>(idxLabel.size()), &idxRc,
+            ::DrawTextW(memDc, idxBuf, idxLen, &idxRc,
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
 
@@ -623,8 +665,8 @@ void CandidateWindow::paint(HDC hdc) noexcept {
     ::DeleteObject(divPen);
 
     if (indexFont_ != nullptr) ::SelectObject(memDc, indexFont_);
-    const std::wstring footerText =
-        L"Mokz  " + std::to_wstring(pageNumber_) + L"/" + std::to_wstring(totalPages_);
+    wchar_t footerBuf[48]{};
+    const int footerLen = formatFooterToBuf(footerBuf, pageNumber_, totalPages_);
     RECT footerTextRc{
         footerRc.left + scaleByDpi(8, dpiY),
         footerRc.top,
@@ -632,7 +674,7 @@ void CandidateWindow::paint(HDC hdc) noexcept {
         footerRc.bottom,
     };
     ::SetTextColor(memDc, pal.footerText);
-    ::DrawTextW(memDc, footerText.c_str(), static_cast<int>(footerText.size()), &footerTextRc,
+    ::DrawTextW(memDc, footerBuf, footerLen, &footerTextRc,
                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     // 1px の繊細な外枠
@@ -663,6 +705,20 @@ LRESULT CALLBACK CandidateWindow::wndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
         return ::DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 
+    // M-7: WM_NCDESTROY で GWLP_USERDATA を 0 クリアし hwnd_ を nullptr 化して
+    // 破棄後メッセージでのダングリングポインタ参照を防ぐ。
+    if (msg == WM_NCDESTROY) {
+        ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        if (self->hwnd_ == hwnd) {
+            self->hwnd_           = nullptr;
+            self->visible_        = false;
+            self->hoverRow_       = -1;
+            self->trackingMouse_  = false;
+            self->dwmInitialized_ = false;
+        }
+        return ::DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
     try {
         return self->handleMessage(msg, wParam, lParam);
     } catch (...) {
@@ -670,7 +726,7 @@ LRESULT CALLBACK CandidateWindow::wndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
     }
 }
 
-LRESULT CandidateWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) noexcept {
+LRESULT CandidateWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case WM_MOUSEACTIVATE:
         // クリック時にホストアプリからフォーカスを奪わない
@@ -722,7 +778,11 @@ LRESULT CandidateWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) n
         if (row >= 0 && selectCallback_) {
             const std::uint32_t globalIdx = pageStart_ + static_cast<std::uint32_t>(row);
             try {
-                selectCallback_(globalIdx);
+                // コールバック内での Deactivate() 再入による selectCallback_ 破棄に備えてローカル保持する
+                const SelectCallback cb = selectCallback_;
+                if (cb) {
+                    cb(globalIdx);
+                }
             } catch (...) {}
         }
         return 0;

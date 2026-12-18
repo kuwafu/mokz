@@ -8,8 +8,10 @@
 
 #include <array>
 #include <cwchar>
+#include <limits>
 #include <new>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -111,6 +113,20 @@ bool isRecoverableDisconnect(ipc::RpcError err) noexcept {
            err == ipc::RpcError::PipeNotFound;
 }
 
+// M-2: applySegmentDisplayAttributes (noexcept) 内で std::wstring を確保せず、
+// ipc::utf8ToWide() と厳密一致する UTF-16 コードユニット長をゼロアロケーション計測する。
+LONG measureUtf8AsUtf16Length(std::string_view utf8) noexcept {
+    if (utf8.empty() || utf8.data() == nullptr) return 0;
+    if (utf8.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
+        return 0;
+    }
+    const int needed = ::MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS,
+        utf8.data(), static_cast<int>(utf8.size()),
+        nullptr, 0);
+    return needed > 0 ? static_cast<LONG>(needed) : 0;
+}
+
 void setCaretToEndOfRange(ITfContext* pic, TfEditCookie ec, ITfRange* range) noexcept {
     if (pic == nullptr || range == nullptr) return;
     ComPtr<ITfRange> caret;
@@ -153,7 +169,7 @@ void setCaretAtUtf16Offset(ITfContext* pic,
 
 } // namespace
 
-CTextService::CTextService() noexcept {
+CTextService::CTextService() {
     dllAddRef();
 }
 
@@ -282,6 +298,9 @@ STDMETHODIMP CTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD 
 
         active_ = true;
         return S_OK;
+    } catch (const std::bad_alloc&) {
+        Deactivate();
+        return E_OUTOFMEMORY;
     } catch (...) {
         Deactivate();
         return E_UNEXPECTED;
@@ -291,6 +310,7 @@ STDMETHODIMP CTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD 
 STDMETHODIMP CTextService::Deactivate() {
     try {
         active_ = false;
+        candidateWindow_.setSelectCallback(nullptr);
         candidateWindow_.destroy();
 
         if (pipeClient_) {
@@ -318,6 +338,8 @@ STDMETHODIMP CTextService::Deactivate() {
         clientId_      = TF_CLIENTID_NULL;
         activateFlags_ = 0;
         return S_OK;
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
     } catch (...) {
         return E_UNEXPECTED;
     }
@@ -492,7 +514,7 @@ void CTextService::uninitCompartmentSink() noexcept {
     conversionModeCompartment_.reset();
 }
 
-bool CTextService::initLangBarItem() noexcept {
+bool CTextService::initLangBarItem() {
     if (!threadMgr_) return false;
     if (FAILED(threadMgr_.queryInterface(IID_ITfLangBarItemMgr, langBarMgr_)) || !langBarMgr_) {
         if (FAILED(::CoCreateInstance(
@@ -502,10 +524,15 @@ bool CTextService::initLangBarItem() noexcept {
         }
     }
 
+    // M-1: コールバックは生 [this] のみ捕捉して循環参照（COM リーク）を避け、
+    // 実行時にスタックローカルで ComPtr<CTextService> を自己ピン留めする。
     auto* item = new (std::nothrow) CLangBarItemButton(
         mirror_.imeOpen,
         [this](bool nextOpen) {
-            this->setImeOpen(nextOpen, focusedContext_.get());
+            ComPtr<CTextService> selfRef(this, true);
+            if (!this->active_) return;
+            ComPtr<ITfContext> ctx = this->focusedContext_;
+            this->setImeOpen(nextOpen, ctx.get());
         });
     if (item == nullptr) {
         langBarMgr_.reset();
@@ -581,6 +608,11 @@ void CTextService::syncServerImeOpenState(bool open, ITfContext* pic) {
 
 void CTextService::applyExternalImeOpenChange(bool open, bool fromOpenClose) {
     (void)fromOpenClose;
+    // M-1: 外部コンパートメント通知経路での同期 RequestEditSession 再入による破棄 UAF を防ぐ
+    ComPtr<CTextService> selfRef(this, true);
+    if (!active_) {
+        return;
+    }
     // 外部からの Open/Close 変更（言語バークリック等）でも EndComposition は絶対に呼ばず、
     // コンポジションを維持したままサーバー・コンパートメント・タスクバーアイコンを同期する。
     mirror_.imeOpen = open;
@@ -588,6 +620,9 @@ void CTextService::applyExternalImeOpenChange(bool open, bool fromOpenClose) {
         mirror_.tempAsciiMode = false;
     }
     syncServerImeOpenState(open, nullptr);
+    if (!active_) {
+        return;
+    }
     writeKeyboardOpenClose(mirror_.effectiveImeOpen());
     updateLangBar();
 }
@@ -661,7 +696,7 @@ void CTextService::syncConversionModeCompartment(bool open) noexcept {
     syncingCompartments_ = prevSyncing;
 }
 
-void CTextService::syncStateFromCompartments(bool allowCommit) noexcept {
+void CTextService::syncStateFromCompartments(bool allowCommit) {
     if (syncingCompartments_ || !threadMgr_) return;
     if (mirror_.hasComposition || composition_) {
         // コンポジション中は強制終了防止のためコンパートメントを日本語 ON に保持しているため上書きしない
@@ -743,6 +778,8 @@ STDMETHODIMP CTextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr*
             candidateWindow_.hide();
         }
         return S_OK;
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
     } catch (...) {
         return E_UNEXPECTED;
     }
@@ -755,6 +792,8 @@ STDMETHODIMP CTextService::OnPushContext(ITfContext* pic) {
             syncStateFromCompartments(true);
         }
         return S_OK;
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
     } catch (...) {
         return E_UNEXPECTED;
     }
@@ -767,6 +806,8 @@ STDMETHODIMP CTextService::OnPopContext(ITfContext* pic) {
             focusedContext_.reset();
         }
         return S_OK;
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
     } catch (...) {
         return E_UNEXPECTED;
     }
@@ -803,6 +844,8 @@ STDMETHODIMP CTextService::OnChange(REFGUID rguid) {
             }
         }
         return S_OK;
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
     } catch (...) {
         return E_UNEXPECTED;
     }
@@ -851,6 +894,8 @@ STDMETHODIMP CTextService::OnCompositionTerminated(TfEditCookie, ITfComposition*
             }
         }
         return S_OK;
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
     } catch (...) {
         return E_UNEXPECTED;
     }
@@ -868,6 +913,8 @@ STDMETHODIMP CTextService::EnumDisplayAttributeInfo(IEnumTfDisplayAttributeInfo*
         if (enumerator == nullptr) return E_OUTOFMEMORY;
         *ppEnum = enumerator;
         return S_OK;
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
     } catch (...) {
         return E_UNEXPECTED;
     }
@@ -892,6 +939,8 @@ STDMETHODIMP CTextService::GetDisplayAttributeInfo(REFGUID guid, ITfDisplayAttri
         if (info == nullptr) return E_OUTOFMEMORY;
         *ppInfo = info;
         return S_OK;
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
     } catch (...) {
         return E_UNEXPECTED;
     }
@@ -910,6 +959,8 @@ STDMETHODIMP CTextService::OnSetFocus(BOOL fForeground) {
             syncStateFromCompartments(true);
         }
         return S_OK;
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
     } catch (...) {
         return E_UNEXPECTED;
     }
@@ -1000,7 +1051,7 @@ bool CTextService::ensureRemoteSession() noexcept {
 }
 
 ipc::RpcResult<ipc::SessionStateResponse> CTextService::sendTestKeyWithRecovery(
-    const ipc::KeyEvent& ipcKey) noexcept {
+    const ipc::KeyEvent& ipcKey) {
     ipc::RpcResult<ipc::SessionStateResponse> res;
     if (!ensureRemoteSession()) {
         res.error = ipc::RpcError::NotConnected;
@@ -1020,7 +1071,7 @@ ipc::RpcResult<ipc::SessionStateResponse> CTextService::sendTestKeyWithRecovery(
 }
 
 ipc::RpcResult<ipc::SessionStateResponse> CTextService::sendKeyWithRecovery(
-    const ipc::KeyEvent& ipcKey) noexcept {
+    const ipc::KeyEvent& ipcKey) {
     ipc::RpcResult<ipc::SessionStateResponse> res;
     if (!ensureRemoteSession()) {
         res.error = ipc::RpcError::NotConnected;
@@ -1040,20 +1091,37 @@ ipc::RpcResult<ipc::SessionStateResponse> CTextService::sendKeyWithRecovery(
 }
 
 void CTextService::setImeOpen(bool nextOpen, ITfContext* pic) {
+    // M-1: 言語バー／モード変更コールバック経路での同期 RequestEditSession 再入による破棄 UAF を防ぐ
+    ComPtr<CTextService> selfRef(this, true);
+    ComPtr<ITfContext>   ctxRef(pic, true);
+    if (!active_) {
+        return;
+    }
     // コンポジションを維持したまま（EndComposition を呼ばずに）日英モードを切り替える
     mirror_.imeOpen = nextOpen;
     if (nextOpen && mirror_.tempAsciiMode) {
         mirror_.tempAsciiMode = false;
     }
-    syncServerImeOpenState(nextOpen, pic);
+    syncServerImeOpenState(nextOpen, ctxRef.get());
+    if (!active_) {
+        return;
+    }
     writeKeyboardOpenClose(mirror_.effectiveImeOpen());
     updateLangBar();
 }
 
 void CTextService::toggleImeOpenClose(ITfContext* pic) {
+    ComPtr<CTextService> selfRef(this, true);
+    ComPtr<ITfContext>   ctxRef(pic, true);
+    if (!active_) {
+        return;
+    }
     const ipc::CommitActionKind action = applyCompositionPreservingToggle(mirror_);
     const bool nextOpen                = (action == ipc::CommitActionKind::SetImeOpen);
-    syncServerImeOpenState(nextOpen, pic);
+    syncServerImeOpenState(nextOpen, ctxRef.get());
+    if (!active_) {
+        return;
+    }
     writeKeyboardOpenClose(mirror_.effectiveImeOpen());
     updateLangBar();
 }
@@ -1323,15 +1391,22 @@ STDMETHODIMP CTextService::OnPreservedKey(ITfContext* pic, REFGUID rguid, BOOL* 
 }
 
 void CTextService::onCandidateClicked(std::uint32_t globalIndex) {
+    // M-1: CandidateWindow からのクリックコールバック経路でスタックローカル寿命の自己 COM 参照をピン留めし、
+    // 同期 RequestEditSession やフォーカス移動による Deactivate()/Release() 再入時の UAF を防止する。
+    ComPtr<CTextService> selfRef(this, true);
+    ComPtr<ITfContext>   ctxRef = focusedContext_;
     try {
-        if (!active_ || !focusedContext_ || !pipeClient_ || sessionId_ == 0) {
+        if (!active_ || !ctxRef || !pipeClient_ || sessionId_ == 0) {
             candidateWindow_.hide();
             return;
         }
 
         const auto res = pipeClient_->selectCandidate(sessionId_, globalIndex);
+        if (!active_) {
+            return;
+        }
         if (!res.ok() || res.value.status != ipc::Status::Ok) {
-            handleServerFailure(focusedContext_.get());
+            handleServerFailure(ctxRef.get());
             return;
         }
 
@@ -1342,14 +1417,19 @@ void CTextService::onCandidateClicked(std::uint32_t globalIndex) {
             writeKeyboardOpenClose(nextEffectiveOpen);
             updateLangBar();
         }
+        if (!active_) {
+            return;
+        }
         if (res.value.snapshot.consumed) {
             if (!res.value.snapshot.candidates.visible || res.value.snapshot.candidates.items.empty()) {
                 candidateWindow_.hide();
             }
-            scheduleApplySnapshot(focusedContext_.get(), res.value.snapshot);
+            scheduleApplySnapshot(ctxRef.get(), res.value.snapshot);
         }
     } catch (...) {
-        handleServerFailure(focusedContext_.get());
+        if (active_) {
+            handleServerFailure(ctxRef.get());
+        }
     }
 }
 
@@ -1381,11 +1461,15 @@ void CTextService::dispatchEditSession(ComPtr<ITfContext> ctx) noexcept {
     while (ctx && active_ && clientId_ != TF_CLIENTID_NULL) {
         try {
             ComPtr<CTextService> selfRef(this, true);
-            ComPtr<ITfContext>   ctxRef = ctx;
+            ComPtr<ITfContext>   ctxRef       = ctx;
+            const std::uint64_t  sessionToken = editQueue_.inFlightToken();
 
             auto* session = new (std::nothrow) CEditSession(
                 [selfRef, ctxRef](TfEditCookie ec) -> HRESULT {
                     return selfRef->drainEditSessionQueueInEditSession(ctxRef.get(), ec);
+                },
+                [selfRef, ctxRef, sessionToken]() noexcept {
+                    selfRef->onEditSessionAborted(ctxRef, sessionToken);
                 });
             if (session == nullptr) {
                 auto next = editQueue_.onRequestFailed(ctx);
@@ -1400,14 +1484,21 @@ void CTextService::dispatchEditSession(ComPtr<ITfContext> ctx) noexcept {
                 session,
                 TF_ES_ASYNCDONTCARE | TF_ES_READWRITE,
                 &hrSession);
-            session->Release();
+            const bool executed = session->wasExecuted();
 
-            if (FAILED(hr) || FAILED(hrSession)) {
+            // DoEditSession 未実行のまま同期失敗した場合のみ未実行破棄フックを無効化し、
+            // ここで即座に onRequestFailed() へフォールバックする。
+            // 既に DoEditSession が実行済みの場合は ScopedFinish が finishEditSession() を処理済み。
+            if (!executed && (FAILED(hr) || FAILED(hrSession))) {
+                session->disarmAbort();
+                session->Release();
                 auto next = editQueue_.onRequestFailed(ctx);
                 if (!mirror_.candidateVisible) candidateWindow_.hide();
                 ctx       = next ? std::move(*next) : ComPtr<ITfContext>{};
                 continue;
             }
+
+            session->Release();
             return;
         } catch (...) {
             auto next = editQueue_.onRequestFailed(ctx);
@@ -1417,7 +1508,35 @@ void CTextService::dispatchEditSession(ComPtr<ITfContext> ctx) noexcept {
     }
 }
 
+void CTextService::onEditSessionAborted(ComPtr<ITfContext> ctx, std::uint64_t expectedToken) noexcept {
+    if (!active_) {
+        editQueue_.clear();
+        return;
+    }
+    try {
+        auto next = editQueue_.onEditSessionAborted(ctx, expectedToken);
+        if (!mirror_.candidateVisible) {
+            candidateWindow_.hide();
+        }
+        if (next && *next) {
+            dispatchEditSession(std::move(*next));
+        }
+    } catch (...) {
+        editQueue_.clear();
+    }
+}
+
 HRESULT CTextService::drainEditSessionQueueInEditSession(ITfContext* pic, TfEditCookie ec) {
+    // I-5: applySnapshotInEditSession() 例外送出時を含め、あらゆる脱出経路で
+    // finishEditSession() を確実に実行して inFlight_ 恒久デッドロックを防ぐ。
+    auto finishGuard = editQueue_.makeFinishGuard([this](ComPtr<ITfContext> nextCtx) noexcept {
+        if (active_ && nextCtx) {
+            dispatchEditSession(std::move(nextCtx));
+        } else {
+            editQueue_.clear();
+        }
+    });
+
     if (!active_ || pic == nullptr) {
         editQueue_.clear();
         return S_OK;
@@ -1442,10 +1561,7 @@ HRESULT CTextService::drainEditSessionQueueInEditSession(ITfContext* pic, TfEdit
         }
     }
 
-    auto nextCtx = editQueue_.finishEditSession();
-    if (nextCtx && *nextCtx) {
-        dispatchEditSession(std::move(*nextCtx));
-    }
+    finishGuard.finish();
     return S_OK;
 }
 
@@ -1475,8 +1591,7 @@ void CTextService::applySegmentDisplayAttributes(ITfContext* pic,
 
     LONG offset = 0;
     for (const auto& seg : segments) {
-        const std::wstring segW = ipc::utf8ToWide(seg.text);
-        const LONG len          = static_cast<LONG>(segW.size());
+        const LONG len = measureUtf8AsUtf16Length(seg.text);
         if (len <= 0) continue;
 
         TfGuidAtom atom = atomInput_;

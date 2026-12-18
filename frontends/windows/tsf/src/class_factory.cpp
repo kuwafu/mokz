@@ -53,6 +53,8 @@ STDMETHODIMP CClassFactory::CreateInstance(IUnknown* pUnkOuter, REFIID riid, voi
         const HRESULT hr = svc->QueryInterface(riid, ppvObj);
         svc->Release();
         return hr;
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
     } catch (...) {
         return E_UNEXPECTED;
     }

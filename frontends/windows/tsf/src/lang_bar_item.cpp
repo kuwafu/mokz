@@ -3,8 +3,10 @@
 #include "guids.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include <utility>
 
 namespace mokz::tsf {
@@ -187,24 +189,31 @@ void CLangBarItemButton::setImeOpen(bool open) noexcept {
 }
 
 void CLangBarItemButton::clearCallback() noexcept {
+    detached_     = true;
     onModeChange_ = nullptr;
 }
 
 void CLangBarItemButton::notifyUpdate(DWORD dwFlags) noexcept {
-    // 通知中の UnadviseSink 再入に備えてスナップショット経由で呼び出す
-    std::vector<ComPtr<ITfLangBarItemSink>> targets;
-    targets.reserve(sinks_.size());
+    // M-1 / M-2: 通知中の UnadviseSink・Deactivate 再入に備え、自己 COM 参照をピン留めしつつ
+    // 固定長スタックバッファ経由でゼロアロケーション通知する（noexcept 内 std::vector 確保を排除）。
+    ComPtr<CLangBarItemButton> selfRef(this, true);
+    std::array<ComPtr<ITfLangBarItemSink>, kMaxLangBarSinks> targets{};
+    std::size_t count = 0u;
     for (const auto& entry : sinks_) {
-        if (entry.second) {
-            targets.push_back(entry.second);
+        if (entry.second && count < targets.size()) {
+            targets[count++] = entry.second;
         }
     }
-    for (const auto& sink : targets) {
-        (void)sink->OnUpdate(dwFlags);
+    for (std::size_t i = 0u; i < count; ++i) {
+        (void)targets[i]->OnUpdate(dwFlags);
     }
 }
 
-void CLangBarItemButton::showContextMenu(POINT pt) noexcept {
+void CLangBarItemButton::showContextMenu(POINT pt) {
+    // M-1: TrackPopupMenuEx() のモーダルループ中に Deactivate() -> uninitLangBarItem() が走っても
+    // 復帰後の OnMenuSelect() で UAF しないよう、スタックローカル寿命で自己 COM 参照をピン留めする。
+    ComPtr<CLangBarItemButton> selfRef(this, true);
+
     HMENU menu = ::CreatePopupMenu();
     if (menu == nullptr) return;
 
@@ -227,7 +236,7 @@ void CLangBarItemButton::showContextMenu(POINT pt) noexcept {
         nullptr);
     ::DestroyMenu(menu);
 
-    if (cmd == kMenuIdHiragana || cmd == kMenuIdAlphanumeric) {
+    if (!detached_ && (cmd == kMenuIdHiragana || cmd == kMenuIdAlphanumeric)) {
         (void)OnMenuSelect(cmd);
     }
 }
@@ -305,11 +314,17 @@ STDMETHODIMP CLangBarItemButton::GetTooltipString(BSTR* pbstrToolTip) {
 // ---------------------------------------------------------------------------
 
 STDMETHODIMP CLangBarItemButton::OnClick(TfLBIClick click, POINT pt, const RECT*) {
+    // M-1: コールバックや TrackPopupMenuEx モーダルループ中の Deactivate() 再入に対する自己ピン留め
+    ComPtr<CLangBarItemButton> selfRef(this, true);
     try {
+        if (detached_) {
+            return S_OK;
+        }
         if (click == TF_LBI_CLK_LEFT) {
             const bool nextOpen = !imeOpen_;
-            if (onModeChange_) {
-                onModeChange_(nextOpen);
+            const ModeChangeCallback cb = onModeChange_;
+            if (cb) {
+                cb(nextOpen);
             } else {
                 setImeOpen(nextOpen);
             }
@@ -317,6 +332,8 @@ STDMETHODIMP CLangBarItemButton::OnClick(TfLBIClick click, POINT pt, const RECT*
             showContextMenu(pt);
         }
         return S_OK;
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
     } catch (...) {
         return E_UNEXPECTED;
     }
@@ -347,16 +364,23 @@ STDMETHODIMP CLangBarItemButton::InitMenu(ITfMenu* pMenu) {
 }
 
 STDMETHODIMP CLangBarItemButton::OnMenuSelect(UINT wID) {
+    ComPtr<CLangBarItemButton> selfRef(this, true);
     try {
+        if (detached_) {
+            return S_OK;
+        }
         if (wID == kMenuIdHiragana || wID == kMenuIdAlphanumeric) {
             const bool nextOpen = (wID == kMenuIdHiragana);
-            if (onModeChange_) {
-                onModeChange_(nextOpen);
+            const ModeChangeCallback cb = onModeChange_;
+            if (cb) {
+                cb(nextOpen);
             } else {
                 setImeOpen(nextOpen);
             }
         }
         return S_OK;
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
     } catch (...) {
         return E_UNEXPECTED;
     }
@@ -389,6 +413,10 @@ STDMETHODIMP CLangBarItemButton::AdviseSink(REFIID riid, IUnknown* punk, DWORD* 
     ComPtr<ITfLangBarItemSink> sink;
     if (FAILED(punk->QueryInterface(IID_ITfLangBarItemSink, sink.putVoid())) || !sink) {
         return E_NOINTERFACE;
+    }
+
+    if (sinks_.size() >= kMaxLangBarSinks) {
+        return CONNECT_E_ADVISELIMIT;
     }
 
     const DWORD cookie = nextSinkCookie_++;

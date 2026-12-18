@@ -4,6 +4,7 @@
 #include "tsf_compat.hpp"
 
 #include <array>
+#include <new>
 #include <string>
 
 namespace {
@@ -89,7 +90,7 @@ HRESULT registerComServer(const std::wstring& dllPath) {
     return err == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(err);
 }
 
-void unregisterComServer() noexcept {
+void unregisterComServer() {
     const std::wstring clsidKeyPath =
         std::wstring(L"CLSID\\") + guids::kClsidRegistryGuidStr;
     const std::wstring inprocKeyPath = clsidKeyPath + L"\\InprocServer32";
@@ -188,6 +189,8 @@ STDAPI DllRegisterServer(void) {
         }
 
         return S_OK;
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
     } catch (...) {
         return E_UNEXPECTED;
     }
@@ -201,6 +204,8 @@ STDAPI DllUnregisterServer(void) {
         }
         unregisterComServer();
         return S_OK;
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
     } catch (...) {
         return E_UNEXPECTED;
     }

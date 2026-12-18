@@ -32,7 +32,7 @@ class CTextService final
       public ITfDisplayAttributeProvider,
       public ITfCompartmentEventSink {
 public:
-    CTextService() noexcept;
+    CTextService();
     ~CTextService() noexcept;
 
     CTextService(const CTextService&) = delete;
@@ -85,7 +85,7 @@ private:
     void uninitPreservedKeys() noexcept;
     bool initCompartmentSink() noexcept;
     void uninitCompartmentSink() noexcept;
-    bool initLangBarItem() noexcept;
+    bool initLangBarItem();
     void uninitLangBarItem() noexcept;
     void updateLangBar() noexcept;
     ComPtr<ITfContext> resolveActiveContext(ITfContext* preferred) const noexcept;
@@ -100,7 +100,7 @@ private:
                               std::uint32_t& outConv) const noexcept;
     void writeKeyboardOpenClose(bool open) noexcept;
     void syncConversionModeCompartment(bool open) noexcept;
-    void syncStateFromCompartments(bool allowCommit) noexcept;
+    void syncStateFromCompartments(bool allowCommit);
     bool isContextKeyboardDisabled(ITfContext* pic) const noexcept;
     bool isContextHardDisabled(ITfContext* pic) const noexcept;
 
@@ -108,8 +108,8 @@ private:
 
     // IPC セッション管理・フェイルセーフ
     bool ensureRemoteSession() noexcept;
-    ipc::RpcResult<ipc::SessionStateResponse> sendTestKeyWithRecovery(const ipc::KeyEvent& ipcKey) noexcept;
-    ipc::RpcResult<ipc::SessionStateResponse> sendKeyWithRecovery(const ipc::KeyEvent& ipcKey) noexcept;
+    ipc::RpcResult<ipc::SessionStateResponse> sendTestKeyWithRecovery(const ipc::KeyEvent& ipcKey);
+    ipc::RpcResult<ipc::SessionStateResponse> sendKeyWithRecovery(const ipc::KeyEvent& ipcKey);
     void setImeOpen(bool nextOpen, ITfContext* pic);
     void toggleImeOpenClose(ITfContext* pic);
     void commitOnFocusLoss(ITfContext* prevContext);
@@ -120,6 +120,7 @@ private:
     void scheduleApplySnapshot(ITfContext* pic, const ipc::SessionSnapshot& snap);
     void scheduleFailSafeEndComposition(ITfContext* pic) noexcept;
     void dispatchEditSession(ComPtr<ITfContext> ctx) noexcept;
+    void onEditSessionAborted(ComPtr<ITfContext> ctx, std::uint64_t expectedToken) noexcept;
 
     HRESULT drainEditSessionQueueInEditSession(ITfContext* pic, TfEditCookie ec);
     HRESULT applySnapshotInEditSession(ITfContext* pic,

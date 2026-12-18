@@ -157,6 +157,8 @@ STDMETHODIMP CEnumDisplayAttributeInfo::Clone(IEnumTfDisplayAttributeInfo** ppEn
         if (clone == nullptr) return E_OUTOFMEMORY;
         *ppEnum = clone;
         return S_OK;
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
     } catch (...) {
         return E_UNEXPECTED;
     }
@@ -183,6 +185,13 @@ STDMETHODIMP CEnumDisplayAttributeInfo::Next(ULONG ulCount,
             rgInfo[fetched++] = info;
             ++index_;
         }
+    } catch (const std::bad_alloc&) {
+        for (ULONG i = 0; i < fetched; ++i) {
+            rgInfo[i]->Release();
+            rgInfo[i] = nullptr;
+        }
+        if (pcFetched) *pcFetched = 0;
+        return E_OUTOFMEMORY;
     } catch (...) {
         for (ULONG i = 0; i < fetched; ++i) {
             rgInfo[i]->Release();

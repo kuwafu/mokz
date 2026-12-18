@@ -49,7 +49,7 @@ private:
 
     static bool registerWindowClass() noexcept;
     static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
-    LRESULT handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) noexcept;
+    LRESULT handleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
 
     HWND  hwnd_      = nullptr;
     HFONT font_      = nullptr;

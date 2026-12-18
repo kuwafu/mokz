@@ -41,6 +41,8 @@ STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv) {
         const HRESULT hr = factory->QueryInterface(riid, ppv);
         factory->Release();
         return hr;
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
     } catch (...) {
         return E_UNEXPECTED;
     }

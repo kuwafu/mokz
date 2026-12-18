@@ -28,6 +28,9 @@ if(MOKZ_BUILD_IPC)
             -Wextra
             -Wpedantic
         )
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+            target_compile_options(mokz_tsf_logic PRIVATE -Wstack-usage=8192)
+        endif()
     endif()
 endif()
 
@@ -96,6 +99,9 @@ if(MOKZ_BUILD_WIN_TSF)
             -Wextra
             -Wpedantic
         )
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+            target_compile_options(${_MOKZ_TSF_TARGET} PRIVATE -Wstack-usage=8192)
+        endif()
         if(CMAKE_SIZEOF_VOID_P EQUAL 4)
             target_link_options(${_MOKZ_TSF_TARGET} PRIVATE
                 -Wl,--kill-at

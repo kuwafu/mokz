@@ -14,6 +14,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 
 namespace mokz::tsf {
 
@@ -107,7 +108,7 @@ struct LocalMirrorState {
             !snap.candidates.visible || snap.candidates.items.empty()) {
             singleKanjiExpanded   = false;
             sawSingleKanjiTrigger = false;
-        } else if (snap.candidates.items.back() == "\xE5\x8D\x98\xE6\xBC\xA2\xE5\xAD\x97...") {
+        } else if (std::string_view(snap.candidates.items.back()) == "\xE5\x8D\x98\xE6\xBC\xA2\xE5\xAD\x97...") {
             singleKanjiExpanded   = false;
             sawSingleKanjiTrigger = true;
         } else if (sawSingleKanjiTrigger && snap.activeSegmentIndex == prevActiveSeg) {
