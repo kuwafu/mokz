@@ -58,9 +58,9 @@ public:
 
     // 学習履歴パージ対象キー判定（MokzSession / Windows Server 共通単一ソース）
     static bool isPurgeKeyEvent(const KeyEvent& ev) noexcept {
-        return (ev.hasShift() && ev.code == KeyCode::Delete) ||
-               (ev.hasShift() && ev.code == KeyCode::BackSpace) ||
-               (ev.hasCtrl() && ev.code == KeyCode::PrintableAscii &&
+        return (!ev.hasCtrl() && !ev.hasAlt() && ev.hasShift() &&
+                (ev.code == KeyCode::Delete || ev.code == KeyCode::BackSpace)) ||
+               (!ev.hasAlt() && ev.hasCtrl() && ev.code == KeyCode::PrintableAscii &&
                 (ev.ascii == 'd' || ev.ascii == 'D'));
     }
 
@@ -107,6 +107,7 @@ private:
         InputtingTempAsciiEscape,
         InputtingTempAsciiShiftUpper,
         InputtingTempAsciiPrintable,
+        InputtingTempAsciiNoOp,
         InputtingDigitSelect,
         InputtingEnterStage1Tab,
         InputtingEnterStage1DownOrPageDown,
@@ -130,6 +131,7 @@ private:
         Stage1Escape,
         Stage1ShiftUpper,
         Stage1PrintableCommitAndStart,
+        Stage1NoOp,
 
         // CONVERT_STAGE2
         Stage2Purge,

@@ -385,7 +385,13 @@ MOKZ_TEST(Issue15GridLeftRightColumnNavigationMatchesLayout) {
         out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));
         EXPECT_EQ(out.candidates.selectedIndex, 0);
         EXPECT_FALSE(session.isGridColumnNavigationActive());
-        EXPECT_FALSE(session.wouldConsume(specialKey(mokz::KeyCode::Left)));
+        // Issue #35 (S-5): 1 列目復帰後の Left はホストアプリへ漏らさず安全消費（no-op）する
+        EXPECT_TRUE(session.wouldConsume(specialKey(mokz::KeyCode::Left)));
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));
+        EXPECT_TRUE(out.consumed);
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE1);
+        EXPECT_EQ(out.candidates.selectedIndex, 0);
+        EXPECT_TRUE(out.committedText.empty());
         EXPECT_TRUE(session.wouldConsume(specialKey(mokz::KeyCode::Right)));
     }
 
@@ -1427,6 +1433,258 @@ MOKZ_TEST(Batch6AFrontendCapabilitiesSingleColumnVsTsfGridAndTypedCandidates) {
                 EXPECT_EQ(out.candidates.selectedIndex, 9);
             }
         }
+    }
+
+    std::filesystem::remove_all(synthDir, ec);
+}
+
+// Issue #35 (S-2 / S-3 / S-4):
+// - S-2: handleFnKey (F6..F10) が既存別区切り候補の charLength を上書き破壊しないこと
+// - S-3: CONVERT_STAGE2 状態 β で履歴削除が誤発火せず、γ でもアクション項目が本文へ書き込まれないこと
+// - S-4: Shift+Left/Right の無効端操作で singleKanjiExpanded_ が維持され、
+//        有効伸縮時は後続再分割へ tailDualPtr を引き継ぎ seg.isEnglishNode をリセットすること
+MOKZ_TEST(Issue35_S2FnCharLenS3PurgeProtectionS4ResizeEdgeAndDual) {
+    const auto synthDir = std::filesystem::temp_directory_path() / "mokz_test_issue35_s234";
+    std::error_code ec;
+    std::filesystem::remove_all(synthDir, ec);
+    EXPECT_TRUE(buildRichSyntheticModels(synthDir));
+
+    mokz::EngineRuntime runtime;
+    EXPECT_TRUE(runtime.init(synthDir, synthDir / "user"));
+    mokz::MokzSession session(runtime, mokz::FrontendCapabilities::windowsTsfGrid());
+
+    auto sendChecked = [&](const mokz::KeyEvent& ev) {
+        const bool pred = session.wouldConsume(ev);
+        auto out = session.handleKeyEvent(ev);
+        EXPECT_EQ(out.consumed, pred);
+        return out;
+    };
+    auto typeRaw = [&](std::string_view s) {
+        mokz::SessionOutput last;
+        for (char c : s) {
+            last = sendChecked(asciiKey(c));
+        }
+        return last;
+    };
+
+    // --- S-2: F7 実行後も既存の別区切り候補（文節長違い）の charLength が破壊されないこと ---
+    {
+        // "ここではきものをぬぐ" -> デフォルト ["ここでは"(len=4), "着物を", "脱ぐ"]
+        // 別区切り縮小 (-1): "ここで"(len=3) -> ["ここで", "履き物を", "脱ぐ"]
+        const auto altDir = synthDir / "alt_s2";
+        std::filesystem::create_directories(altDir, ec);
+        {
+            struct Entry { std::string yomi, surface; uint16_t lid, rid; int16_t cost; };
+            const std::vector<Entry> entries = {
+                {"ここ", "ここ", 1, 1, 100}, {"で", "で", 2, 2, 50}, {"は", "は", 2, 2, 50},
+                {"きもの", "着物", 1, 1, 100}, {"はきもの", "履き物", 1, 1, 2200},
+                {"を", "を", 2, 2, 50}, {"ぬぐ", "脱ぐ", 3, 3, 100},
+            };
+            marisa::Keyset ks;
+            std::map<std::string, std::vector<Entry>> grouped;
+            for (const auto& e : entries) grouped[e.yomi].push_back(e);
+            for (const auto& [y, _] : grouped) ks.push_back(y.c_str(), y.size());
+            marisa::Trie trie;
+            trie.build(ks);
+            const auto tp = altDir / "tmp_s2.marisa";
+            trie.save(tp.string().c_str());
+            std::ifstream tif(tp, std::ios::binary);
+            std::vector<char> trieBytes((std::istreambuf_iterator<char>(tif)), std::istreambuf_iterator<char>());
+            tif.close();
+            std::filesystem::remove(tp, ec);
+            std::vector<uint32_t> tokOffs(trie.size() + 1, 0);
+            std::vector<hp_ime::WordToken> toks;
+            std::string pool;
+            std::vector<std::vector<Entry>> byId(trie.size());
+            marisa::Agent ag;
+            for (const auto& [y, vec] : grouped) { ag.set_query(y.c_str(), y.size()); if (trie.lookup(ag)) byId[ag.key().id()] = vec; }
+            for (size_t id = 0; id < trie.size(); ++id) {
+                tokOffs[id] = static_cast<uint32_t>(toks.size());
+                for (const auto& e : byId[id]) {
+                    hp_ime::WordToken wt{};
+                    wt.string_offset = static_cast<uint32_t>(pool.size());
+                    pool.append(e.surface); pool.push_back('\0');
+                    wt.left_pos_id = e.lid; wt.right_pos_id = e.rid; wt.cost = e.cost;
+                    toks.push_back(wt);
+                }
+            }
+            tokOffs[trie.size()] = static_cast<uint32_t>(toks.size());
+            constexpr uint32_t kPosDim = 8;
+            std::vector<int16_t> pm(kPosDim * kPosDim, 200);
+            for (uint32_t r = 0; r < kPosDim; ++r) pm[r * kPosDim + 0] = 0;
+            pm[0 * kPosDim + 2] = 2500; pm[1 * kPosDim + 2] = 50; pm[2 * kPosDim + 2] = 50;
+            pm[2 * kPosDim + 1] = 80; pm[2 * kPosDim + 3] = 80; pm[3 * kPosDim + 1] = 80; pm[1 * kPosDim + 1] = 120;
+            hp_ime::DictHeader dh{};
+            std::memcpy(dh.magic, "MYIMEDIC", 8); dh.version = 1;
+            dh.marisa_size = static_cast<uint32_t>(trieBytes.size());
+            dh.marisa_offset = hp_ime::align64(sizeof(hp_ime::DictHeader));
+            const uint64_t tokOff = hp_ime::align64(dh.marisa_offset + dh.marisa_size);
+            const uint64_t tokOffBytes = (static_cast<uint64_t>(trie.size()) + 1ULL) * sizeof(uint32_t);
+            dh.token_table_offset = hp_ime::align64(tokOff + tokOffBytes);
+            dh.token_count = static_cast<uint32_t>(toks.size()); dh.token_stride = sizeof(hp_ime::WordToken);
+            dh.string_pool_offset = hp_ime::align64(dh.token_table_offset + toks.size() * sizeof(hp_ime::WordToken));
+            dh.string_pool_size = static_cast<uint32_t>(pool.size()); dh.pos_count = kPosDim;
+            dh.pos_matrix_offset = hp_ime::align64(dh.string_pool_offset + dh.string_pool_size);
+            std::vector<char> db(dh.pos_matrix_offset + pm.size() * sizeof(int16_t), 0);
+            std::memcpy(db.data(), &dh, sizeof(dh));
+            std::memcpy(db.data() + dh.marisa_offset, trieBytes.data(), trieBytes.size());
+            std::memcpy(db.data() + tokOff, tokOffs.data(), tokOffBytes);
+            std::memcpy(db.data() + dh.token_table_offset, toks.data(), toks.size() * sizeof(hp_ime::WordToken));
+            std::memcpy(db.data() + dh.string_pool_offset, pool.data(), pool.size());
+            std::memcpy(db.data() + dh.pos_matrix_offset, pm.data(), pm.size() * sizeof(int16_t));
+            std::ofstream(altDir / "dict.bin", std::ios::binary | std::ios::trunc).write(db.data(), static_cast<std::streamsize>(db.size()));
+            std::filesystem::copy_file(synthDir / "kenlm.binary", altDir / "kenlm.binary", std::filesystem::copy_options::overwrite_existing, ec);
+            std::filesystem::copy_file(synthDir / "reranker.bin", altDir / "reranker.bin", std::filesystem::copy_options::overwrite_existing, ec);
+        }
+
+        mokz::EngineRuntime altRt;
+        EXPECT_TRUE(altRt.init(altDir, altDir / "user"));
+        mokz::MokzSession altSession(altRt, mokz::FrontendCapabilities::windowsTsfGrid());
+        for (char c : std::string("kokodehakimonowonugu")) {
+            EXPECT_TRUE(altSession.handleKeyEvent(asciiKey(c)).consumed);
+        }
+        (void)altSession.handleKeyEvent(specialKey(mokz::KeyCode::Space)); // β: ["ここでは", "着物を", "脱ぐ"]
+        auto gamma = altSession.handleKeyEvent(specialKey(mokz::KeyCode::Space)); // γ (seg 0: len=4)
+        EXPECT_TRUE(gamma.candidates.visible);
+
+        // 別区切り候補 "ここで" (len=3) が存在することを確認
+        int altIdxBefore = -1;
+        for (size_t i = 0; i < gamma.candidates.items.size(); ++i) {
+            if (gamma.candidates.items[i] == "ここで") {
+                altIdxBefore = static_cast<int>(i);
+                break;
+            }
+        }
+        EXPECT_TRUE(altIdxBefore >= 0);
+
+        // Space (2回目) で γ 展開＋候補 1 ("ここで") に進んでいるため Up で候補 0 ("ここでは", len=4) に戻してから F7
+        (void)altSession.handleKeyEvent(specialKey(mokz::KeyCode::Up));
+
+        // F7 で先頭に "ココデハ" (len=4) を挿入しても、既存候補 "ここで" の charLength (=3) は破壊されない
+        auto afterF7 = altSession.handleKeyEvent(specialKey(mokz::KeyCode::F7));
+        EXPECT_TRUE(afterF7.candidates.visible);
+        EXPECT_EQ(afterF7.candidates.items[0], std::string("ココデハ"));
+
+        int altIdxAfter = -1;
+        for (size_t i = 0; i < afterF7.candidates.items.size(); ++i) {
+            if (afterF7.candidates.items[i] == "ここで") {
+                altIdxAfter = static_cast<int>(i);
+                break;
+            }
+        }
+        EXPECT_TRUE(altIdxAfter >= 1);
+        // Down で "ここで" まで移動したとき、元の 3 文字境界へ正しく再分割される（"は" が消えず "履き物を" になる）
+        mokz::SessionOutput moved = afterF7;
+        for (int step = 0; step < altIdxAfter; ++step) {
+            moved = altSession.handleKeyEvent(specialKey(mokz::KeyCode::Down));
+        }
+        EXPECT_EQ(moved.preeditSegments[0].text, std::string("ここで"));
+        EXPECT_EQ(moved.preeditSegments[1].text, std::string("履き物を"));
+        EXPECT_EQ(joinPreedit(moved), std::string("ここで履き物を脱ぐ"));
+    }
+
+    // --- S-3: 状態 β での誤パージ防止 & 状態 γ でのアクション項目保護 ---
+    {
+        session.reset();
+        runtime.history().recordCommit("かんじ", "特殊語");
+        (void)typeRaw("kanji");
+        auto beta = sendChecked(specialKey(mokz::KeyCode::Space));
+        EXPECT_EQ(beta.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_FALSE(beta.candidates.visible);
+
+        // 状態 β では Ctrl+D / Shift+Delete / Shift+BackSpace で誤パージされない
+        for (const auto& purgeEv : {
+                 asciiKey('d', mokz::KeyMod_Ctrl),
+                 specialKey(mokz::KeyCode::Delete, mokz::KeyMod_Shift),
+                 specialKey(mokz::KeyCode::BackSpace, mokz::KeyMod_Shift),
+             }) {
+            EXPECT_FALSE(session.wouldConsume(purgeEv));
+            auto res = session.handleKeyEvent(purgeEv);
+            EXPECT_FALSE(res.consumed);
+        }
+        const auto histBeforeGamma = runtime.history().getCommitExact("かんじ");
+        EXPECT_TRUE(std::find(histBeforeGamma.begin(), histBeforeGamma.end(), "特殊語") !=
+                    histBeforeGamma.end());
+
+        // 状態 γ を開き、アクション項目 (ExpandSingleKanji) 上で Ctrl+D を押しても本文へ混入しない
+        auto gamma = sendChecked(specialKey(mokz::KeyCode::Space));
+        EXPECT_TRUE(gamma.candidates.visible);
+        int actionIdx = -1;
+        for (size_t i = 0; i < gamma.candidates.itemKinds.size(); ++i) {
+            if (gamma.candidates.itemKinds[i] != mokz::CandidateKind::Normal) {
+                actionIdx = static_cast<int>(i);
+                break;
+            }
+        }
+        if (actionIdx >= 0) {
+            // Up で末尾のアクション項目へ移動
+            auto cur = gamma;
+            while (cur.candidates.selectedIndex != actionIdx) {
+                cur = sendChecked(specialKey(mokz::KeyCode::Down));
+            }
+            const std::string textBeforePurge = joinPreedit(cur);
+            auto purgedAction = sendChecked(asciiKey('d', mokz::KeyMod_Ctrl));
+            EXPECT_TRUE(purgedAction.consumed);
+            EXPECT_EQ(joinPreedit(purgedAction), textBeforePurge);
+            EXPECT_TRUE(joinPreedit(purgedAction).find("単漢字") == std::string::npos);
+        }
+
+        // 通常候補を末尾まで順にパージしてもアクションラベルが本文へ一切書き込まれないこと
+        session.reset();
+        (void)typeRaw("kanji");
+        (void)sendChecked(specialKey(mokz::KeyCode::Space));
+        auto g2 = sendChecked(specialKey(mokz::KeyCode::Space));
+        for (int guard = 0; guard < 16 && g2.candidates.visible; ++guard) {
+            g2 = sendChecked(asciiKey('d', mokz::KeyMod_Ctrl));
+            EXPECT_TRUE(joinPreedit(g2).find("単漢字") == std::string::npos);
+        }
+        EXPECT_FALSE(g2.candidates.visible);
+    }
+
+    // --- S-4: 無効端操作での singleKanjiExpanded_ 維持 & 有効伸縮時の tailDualPtr / isEnglishNode 整合 ---
+    {
+        // (a) 1 文字単一文節 ("あ") で単漢字展開 -> Shift+Left / Shift+Right の無効端操作でも維持
+        session.reset();
+        (void)typeRaw("a");
+        (void)sendChecked(specialKey(mokz::KeyCode::Space)); // β
+        auto g = sendChecked(specialKey(mokz::KeyCode::Space)); // γ
+        int skIdx = -1;
+        for (size_t i = 0; i < g.candidates.itemKinds.size(); ++i) {
+            if (g.candidates.itemKinds[i] == mokz::CandidateKind::ExpandSingleKanji) {
+                skIdx = static_cast<int>(i);
+                break;
+            }
+        }
+        EXPECT_TRUE(skIdx >= 0);
+        if (skIdx >= 0) {
+            auto sk = session.selectCandidate(skIdx);
+            EXPECT_TRUE(sk.singleKanjiExpanded);
+            const size_t skCount = sk.candidates.items.size();
+            EXPECT_TRUE(skCount >= 10u);
+
+            // 1 文字なのでこれ以上縮められず、全体末尾なのでこれ以上伸ばせない -> 状態破壊なし
+            auto afterShrink = sendChecked(specialKey(mokz::KeyCode::Left, mokz::KeyMod_Shift));
+            EXPECT_TRUE(afterShrink.singleKanjiExpanded);
+            EXPECT_EQ(afterShrink.candidates.items.size(), skCount);
+
+            auto afterExpand = sendChecked(specialKey(mokz::KeyCode::Right, mokz::KeyMod_Shift));
+            EXPECT_TRUE(afterExpand.singleKanjiExpanded);
+            EXPECT_EQ(afterExpand.candidates.items.size(), skCount);
+        }
+
+        // (b) 有効伸縮で後続の英語テキストが tailDualPtr 経由で保持されること
+        session.reset();
+        (void)typeRaw("kyouha");
+        (void)sendChecked(asciiKey('G', mokz::KeyMod_Shift));
+        (void)typeRaw("it");
+        auto conv = sendChecked(specialKey(mokz::KeyCode::Space)); // ["今日は", "Git"]
+        EXPECT_EQ(conv.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_EQ(conv.preeditSegments.size(), size_t{2});
+        EXPECT_EQ(conv.preeditSegments[1].text, std::string("Git"));
+
+        // seg 0 ("今日は", 3文字) を 2 文字へ縮小 -> 後続 ("はGit") の英語部分 "Git" が失われない
+        auto shrunk = sendChecked(specialKey(mokz::KeyCode::Left, mokz::KeyMod_Shift));
+        EXPECT_TRUE(joinPreedit(shrunk).find("Git") != std::string::npos);
     }
 
     std::filesystem::remove_all(synthDir, ec);

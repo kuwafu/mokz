@@ -2015,4 +2015,261 @@ MOKZ_TEST(Issue39SegmentEditingModeEpsilonComprehensive) {
     std::filesystem::remove_all(synthDir, ec);
 }
 
+// Issue #35 (S-1 / S-5):
+// - S-1: selectCandidate() で別区切り候補（文節長違い）をマウスクリック確定しても文字重複・誤学習しないこと
+// - S-5: INPUTTING 英語プレビュー中の Shift+大文字がかな巻き戻しを起こさないこと、
+//        tempAsciiMode_ / CONVERT_STAGE1 のキー漏れ防止、および Ctrl/Alt ショートカット透過整合
+MOKZ_TEST(Issue35_S1ClickResegmentAndS5EnglishPreviewAndKeyGuards) {
+    const auto synthDir = std::filesystem::temp_directory_path() / "mokz_test_issue35_s15";
+    std::error_code ec;
+    std::filesystem::remove_all(synthDir, ec);
+    EXPECT_TRUE(buildRichSyntheticModels(synthDir));
+
+    mokz::EngineRuntime runtime;
+    EXPECT_TRUE(runtime.init(synthDir, synthDir / "user"));
+    // リポジトリ内の en_dict.bin があればロードして "linux" 英語プレビューを実検証する
+    bool enDictLoaded = false;
+    {
+        namespace fs = std::filesystem;
+        fs::path cur = fs::current_path(ec);
+        for (int depth = 0; depth < 6; ++depth) {
+            const fs::path cand = cur / "dict_tools" / "en_dict.bin";
+            if (fs::is_regular_file(cand, ec)) {
+                enDictLoaded = runtime.loadEnDict(cand);
+                break;
+            }
+            if (!cur.has_parent_path() || cur == cur.parent_path()) break;
+            cur = cur.parent_path();
+        }
+    }
+
+    mokz::MokzSession session(runtime, mokz::FrontendCapabilities::singleColumnList());
+
+    auto sendChecked = [&](const mokz::KeyEvent& ev) {
+        const bool pred = session.wouldConsume(ev);
+        auto out = session.handleKeyEvent(ev);
+        EXPECT_EQ(out.consumed, pred);
+        return out;
+    };
+    auto typeRaw = [&](std::string_view s) {
+        mokz::SessionOutput last;
+        for (char c : s) {
+            last = sendChecked(asciiKey(c));
+        }
+        return last;
+    };
+
+    // --- S-1: selectCandidate() で別区切り候補 "ここで" (len=3) を直接クリック確定しても文字脱落・重複・誤学習なし ---
+    {
+        const auto altDir = synthDir / "alt_s1";
+        std::filesystem::create_directories(altDir, ec);
+        {
+            struct Entry { std::string yomi, surface; uint16_t lid, rid; int16_t cost; };
+            const std::vector<Entry> entries = {
+                {"ここ", "ここ", 1, 1, 100}, {"で", "で", 2, 2, 50}, {"は", "は", 2, 2, 50},
+                {"きもの", "着物", 1, 1, 100}, {"はきもの", "履き物", 1, 1, 2200},
+                {"を", "を", 2, 2, 50}, {"ぬぐ", "脱ぐ", 3, 3, 100},
+            };
+            marisa::Keyset ks;
+            std::map<std::string, std::vector<Entry>> grouped;
+            for (const auto& e : entries) grouped[e.yomi].push_back(e);
+            for (const auto& [y, _] : grouped) ks.push_back(y.c_str(), y.size());
+            marisa::Trie trie;
+            trie.build(ks);
+            const auto tp = altDir / "tmp_s1.marisa";
+            trie.save(tp.string().c_str());
+            std::ifstream tif(tp, std::ios::binary);
+            std::vector<char> trieBytes((std::istreambuf_iterator<char>(tif)), std::istreambuf_iterator<char>());
+            tif.close();
+            std::filesystem::remove(tp, ec);
+            std::vector<uint32_t> tokOffs(trie.size() + 1, 0);
+            std::vector<hp_ime::WordToken> toks;
+            std::string pool;
+            std::vector<std::vector<Entry>> byId(trie.size());
+            marisa::Agent ag;
+            for (const auto& [y, vec] : grouped) { ag.set_query(y.c_str(), y.size()); if (trie.lookup(ag)) byId[ag.key().id()] = vec; }
+            for (size_t id = 0; id < trie.size(); ++id) {
+                tokOffs[id] = static_cast<uint32_t>(toks.size());
+                for (const auto& e : byId[id]) {
+                    hp_ime::WordToken wt{};
+                    wt.string_offset = static_cast<uint32_t>(pool.size());
+                    pool.append(e.surface); pool.push_back('\0');
+                    wt.left_pos_id = e.lid; wt.right_pos_id = e.rid; wt.cost = e.cost;
+                    toks.push_back(wt);
+                }
+            }
+            tokOffs[trie.size()] = static_cast<uint32_t>(toks.size());
+            constexpr uint32_t kPosDim = 8;
+            std::vector<int16_t> pm(kPosDim * kPosDim, 200);
+            for (uint32_t r = 0; r < kPosDim; ++r) pm[r * kPosDim + 0] = 0;
+            pm[0 * kPosDim + 2] = 2500; pm[1 * kPosDim + 2] = 50; pm[2 * kPosDim + 2] = 50;
+            pm[2 * kPosDim + 1] = 80; pm[2 * kPosDim + 3] = 80; pm[3 * kPosDim + 1] = 80; pm[1 * kPosDim + 1] = 120;
+            hp_ime::DictHeader dh{};
+            std::memcpy(dh.magic, "MYIMEDIC", 8); dh.version = 1;
+            dh.marisa_size = static_cast<uint32_t>(trieBytes.size());
+            dh.marisa_offset = hp_ime::align64(sizeof(hp_ime::DictHeader));
+            const uint64_t tokOff = hp_ime::align64(dh.marisa_offset + dh.marisa_size);
+            const uint64_t tokOffBytes = (static_cast<uint64_t>(trie.size()) + 1ULL) * sizeof(uint32_t);
+            dh.token_table_offset = hp_ime::align64(tokOff + tokOffBytes);
+            dh.token_count = static_cast<uint32_t>(toks.size()); dh.token_stride = sizeof(hp_ime::WordToken);
+            dh.string_pool_offset = hp_ime::align64(dh.token_table_offset + toks.size() * sizeof(hp_ime::WordToken));
+            dh.string_pool_size = static_cast<uint32_t>(pool.size()); dh.pos_count = kPosDim;
+            dh.pos_matrix_offset = hp_ime::align64(dh.string_pool_offset + dh.string_pool_size);
+            std::vector<char> db(dh.pos_matrix_offset + pm.size() * sizeof(int16_t), 0);
+            std::memcpy(db.data(), &dh, sizeof(dh));
+            std::memcpy(db.data() + dh.marisa_offset, trieBytes.data(), trieBytes.size());
+            std::memcpy(db.data() + tokOff, tokOffs.data(), tokOffBytes);
+            std::memcpy(db.data() + dh.token_table_offset, toks.data(), toks.size() * sizeof(hp_ime::WordToken));
+            std::memcpy(db.data() + dh.string_pool_offset, pool.data(), pool.size());
+            std::memcpy(db.data() + dh.pos_matrix_offset, pm.data(), pm.size() * sizeof(int16_t));
+            std::ofstream(altDir / "dict.bin", std::ios::binary | std::ios::trunc).write(db.data(), static_cast<std::streamsize>(db.size()));
+            std::filesystem::copy_file(synthDir / "kenlm.binary", altDir / "kenlm.binary", std::filesystem::copy_options::overwrite_existing, ec);
+            std::filesystem::copy_file(synthDir / "reranker.bin", altDir / "reranker.bin", std::filesystem::copy_options::overwrite_existing, ec);
+        }
+
+        mokz::EngineRuntime altRt;
+        EXPECT_TRUE(altRt.init(altDir, altDir / "user"));
+        mokz::MokzSession altSession(altRt, mokz::FrontendCapabilities::singleColumnList());
+        for (char c : std::string("kokodehakimonowonugu")) {
+            EXPECT_TRUE(altSession.handleKeyEvent(asciiKey(c)).consumed);
+        }
+        (void)altSession.handleKeyEvent(specialKey(mokz::KeyCode::Space)); // β: ["ここでは", "着物を", "脱ぐ"]
+        auto gamma = altSession.handleKeyEvent(specialKey(mokz::KeyCode::Space)); // γ (seg 0: len=4)
+        EXPECT_TRUE(gamma.candidates.visible);
+
+        int altIdx = -1;
+        for (size_t i = 0; i < gamma.candidates.items.size(); ++i) {
+            if (gamma.candidates.items[i] == "ここで") {
+                altIdx = static_cast<int>(i);
+                break;
+            }
+        }
+        EXPECT_TRUE(altIdx >= 0);
+        // Down 等を経由せず直接マウスクリック確定
+        auto clicked = altSession.selectCandidate(altIdx);
+        EXPECT_TRUE(clicked.consumed);
+        EXPECT_FALSE(clicked.hasComposition);
+        // "は" が消えて "ここで着物を脱ぐ" にならず、正確に "ここで履き物を脱ぐ" が確定する
+        EXPECT_EQ(clicked.committedText, std::string("ここで履き物を脱ぐ"));
+
+        // 誤学習 ("ここでは" -> "ここで") が記録されていないこと
+        const auto wrongHist = altRt.history().getCommitExact("ここでは");
+        EXPECT_TRUE(std::find(wrongHist.begin(), wrongHist.end(), "ここで") == wrongHist.end());
+    }
+
+    // --- S-5a: INPUTTING 英語プレビュー中 ("linux" -> "Linux") に Shift+P -> "ぃぬxP" へ崩れず "LinuxP" になること ---
+    if (enDictLoaded) {
+        session.reset();
+        auto out = typeRaw("linux");
+        EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+        EXPECT_EQ(joinPreedit(out), std::string("Linux"));
+
+        out = sendChecked(asciiKey('P', mokz::KeyMod_Shift));
+        EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+        EXPECT_TRUE(out.tempAsciiMode);
+        EXPECT_EQ(joinPreedit(out), std::string("LinuxP"));
+    }
+
+    // --- S-5b: tempAsciiMode_ 中の Tab / Up / Down / PageUp / PageDown が未消費漏れしないこと ---
+    {
+        session.reset();
+        auto out = sendChecked(asciiKey('G', mokz::KeyMod_Shift));
+        out = typeRaw("it");
+        EXPECT_TRUE(out.tempAsciiMode);
+        EXPECT_EQ(joinPreedit(out), std::string("Git"));
+
+        for (const auto& nav : {
+                 specialKey(mokz::KeyCode::Tab),
+                 specialKey(mokz::KeyCode::Up),
+                 specialKey(mokz::KeyCode::Down),
+                 specialKey(mokz::KeyCode::PageUp),
+                 specialKey(mokz::KeyCode::PageDown),
+             }) {
+            out = sendChecked(nav);
+            EXPECT_TRUE(out.consumed);
+            EXPECT_TRUE(out.tempAsciiMode);
+            EXPECT_EQ(joinPreedit(out), std::string("Git"));
+        }
+    }
+
+    // --- S-5c: CONVERT_STAGE1 1 列目の Left / Delete が未消費漏れしないこと ---
+    {
+        session.reset();
+        (void)typeRaw("kanji");
+        auto st1 = sendChecked(specialKey(mokz::KeyCode::Tab));
+        EXPECT_EQ(st1.mode, mokz::ImeMode::CONVERT_STAGE1);
+        const int selBefore = st1.candidates.selectedIndex;
+
+        auto leftOut = sendChecked(specialKey(mokz::KeyCode::Left));
+        EXPECT_TRUE(leftOut.consumed);
+        EXPECT_EQ(leftOut.mode, mokz::ImeMode::CONVERT_STAGE1);
+        EXPECT_EQ(leftOut.candidates.selectedIndex, selBefore);
+
+        auto delOut = sendChecked(specialKey(mokz::KeyCode::Delete));
+        EXPECT_TRUE(delOut.consumed);
+        EXPECT_EQ(delOut.mode, mokz::ImeMode::CONVERT_STAGE1);
+        EXPECT_EQ(delOut.candidates.selectedIndex, selBefore);
+    }
+
+    // --- S-5d: Ctrl / Alt 修飾付きキーが全モード（INPUTTING / tempAscii / STAGE1 / STAGE2 / SEGMENT_EDITING）で誤消費されないこと ---
+    {
+        const std::vector<mokz::KeyEvent> ctrlAltShortcuts = {
+            specialKey(mokz::KeyCode::F6, mokz::KeyMod_Ctrl),
+            specialKey(mokz::KeyCode::F7, mokz::KeyMod_Alt),
+            specialKey(mokz::KeyCode::Space, mokz::KeyMod_Ctrl),
+            specialKey(mokz::KeyCode::Space, mokz::KeyMod_Alt),
+            specialKey(mokz::KeyCode::Enter, mokz::KeyMod_Ctrl),
+            specialKey(mokz::KeyCode::Enter, mokz::KeyMod_Alt),
+            specialKey(mokz::KeyCode::Escape, mokz::KeyMod_Ctrl),
+            specialKey(mokz::KeyCode::Escape, mokz::KeyMod_Alt),
+            specialKey(mokz::KeyCode::Tab, mokz::KeyMod_Ctrl),
+            specialKey(mokz::KeyCode::Tab, mokz::KeyMod_Alt),
+            specialKey(mokz::KeyCode::Down, mokz::KeyMod_Ctrl),
+            specialKey(mokz::KeyCode::Up, mokz::KeyMod_Alt),
+            specialKey(mokz::KeyCode::PageDown, mokz::KeyMod_Ctrl),
+            specialKey(mokz::KeyCode::PageUp, mokz::KeyMod_Alt),
+            specialKey(mokz::KeyCode::Left, mokz::KeyMod_Ctrl),
+            specialKey(mokz::KeyCode::Right, mokz::KeyMod_Alt),
+        };
+
+        auto assertAllPassThrough = [&]() {
+            for (const auto& ev : ctrlAltShortcuts) {
+                EXPECT_FALSE(session.wouldConsume(ev));
+                const auto out = session.handleKeyEvent(ev);
+                EXPECT_FALSE(out.consumed);
+            }
+        };
+
+        // INPUTTING
+        session.reset();
+        (void)typeRaw("kanji");
+        assertAllPassThrough();
+
+        // CONVERT_STAGE1
+        (void)sendChecked(specialKey(mokz::KeyCode::Tab));
+        EXPECT_EQ(session.mode(), mokz::ImeMode::CONVERT_STAGE1);
+        assertAllPassThrough();
+
+        // CONVERT_STAGE2 (β & γ)
+        (void)sendChecked(specialKey(mokz::KeyCode::Space));
+        EXPECT_EQ(session.mode(), mokz::ImeMode::CONVERT_STAGE2);
+        assertAllPassThrough();
+        (void)sendChecked(specialKey(mokz::KeyCode::Space));
+        assertAllPassThrough();
+
+        // SEGMENT_EDITING (ε)
+        (void)sendChecked(specialKey(mokz::KeyCode::BackSpace));
+        EXPECT_EQ(session.mode(), mokz::ImeMode::SEGMENT_EDITING);
+        assertAllPassThrough();
+
+        // tempAsciiMode_
+        session.reset();
+        (void)sendChecked(asciiKey('A', mokz::KeyMod_Shift));
+        EXPECT_TRUE(session.tempAsciiMode());
+        assertAllPassThrough();
+    }
+
+    std::filesystem::remove_all(synthDir, ec);
+}
+
 MOKZ_TEST_MAIN()
