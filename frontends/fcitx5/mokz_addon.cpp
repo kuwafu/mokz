@@ -3,13 +3,17 @@
 #include <fcitx/addonmanager.h>
 #include <fcitx/event.h>
 #include <fcitx/inputcontext.h>
+#include <fcitx/inputcontextmanager.h>
+#include <fcitx/inputcontextproperty.h>
 #include <fcitx/inputmethodengine.h>
 #include <fcitx/inputpanel.h>
+#include <fcitx/instance.h>
 #include <fcitx-utils/key.h>
 #include <fcitx-utils/log.h>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <memory>
 #include <string_view>
 #include <vector>
 
@@ -202,20 +206,71 @@ mokz::KeyEvent translateFcitxKey(const fcitx::Key& rawKey, bool tabHeld) noexcep
     return ev;
 }
 
+// I-7: InputContext ごとに独立した MokzSession と Tab 押下状態を保持し、
+// 入力欄切替時の LeftContextBuffer / 候補状態漏洩を防ぐ。
+// 重い EngineRuntime（mmap 辞書・推論モデル）は std::shared_ptr で全 IC 共有しつつ寿命も安全に保証する。
+class MokzIcState : public fcitx::InputContextProperty {
+public:
+    explicit MokzIcState(std::shared_ptr<mokz::EngineRuntime> runtime)
+        : runtime_(std::move(runtime)),
+          session_(*runtime_, mokz::FrontendCapabilities::singleColumnList()) {}
+
+    mokz::MokzSession& session() noexcept { return session_; }
+    bool               tabHeld = false;
+
+private:
+    std::shared_ptr<mokz::EngineRuntime> runtime_;
+    mokz::MokzSession                    session_;
+};
+
 } // namespace
 
 class MokzAddon : public fcitx::InputMethodEngineV2 {
 public:
-    explicit MokzAddon(fcitx::AddonManager*)
-        : session_(runtime_, mokz::FrontendCapabilities::singleColumnList()) {
-        if (!runtime_.init(resolveFcitxSystemDataDir(),
-                           mokz::platform::defaultUserDataDir())) {
-            FCITX_ERROR() << "[MokzAddon] Failed to initialize hp-ime Stage1/Reranker engines";
+    explicit MokzAddon(fcitx::AddonManager* manager)
+        : instance_(manager ? manager->instance() : nullptr),
+          runtime_(std::make_shared<mokz::EngineRuntime>()),
+          factory_([runtime = runtime_](fcitx::InputContext&) {
+              return new MokzIcState(runtime);
+          }),
+          aliveRef_(std::make_shared<AddonLifetimeRef>(AddonLifetimeRef{this})) {
+        try {
+            if (!runtime_->init(resolveFcitxSystemDataDir(),
+                                mokz::platform::defaultUserDataDir())) {
+                FCITX_ERROR() << "[MokzAddon] Failed to initialize hp-ime Stage1/Reranker engines";
+            }
+        } catch (const std::exception& e) {
+            FCITX_ERROR() << "[MokzAddon] Exception during EngineRuntime init: " << e.what();
+        } catch (...) {
+            FCITX_ERROR() << "[MokzAddon] Unknown exception during EngineRuntime init.";
+        }
+
+        if (instance_) {
+            propertyRegistered_ =
+                instance_->inputContextManager().registerProperty("mokzState", &factory_);
+            if (!propertyRegistered_) {
+                FCITX_ERROR() << "[MokzAddon] Failed to register InputContextProperty 'mokzState'";
+            }
+        } else {
+            FCITX_ERROR() << "[MokzAddon] AddonManager::instance() returned nullptr";
         }
     }
 
     ~MokzAddon() override {
-        runtime_.saveHistory();
+        // I-7: SuggestWord 側が保持する weak_ptr 経由のコールバックを即座に無効化する
+        if (aliveRef_) {
+            aliveRef_->addon = nullptr;
+            aliveRef_.reset();
+        }
+        try {
+            if (runtime_) {
+                runtime_->saveHistory();
+            }
+        } catch (const std::exception& e) {
+            FCITX_ERROR() << "[MokzAddon] Exception caught in ~MokzAddon saveHistory: " << e.what();
+        } catch (...) {
+            FCITX_ERROR() << "[MokzAddon] Unknown exception caught in ~MokzAddon saveHistory.";
+        }
     }
 
     std::vector<fcitx::InputMethodEntry> listInputMethods() override {
@@ -226,46 +281,66 @@ public:
         return entries;
     }
 
-    void activate(const fcitx::InputMethodEntry&, fcitx::InputContextEvent&) override {
-        tabHeld_ = false;
+    void activate(const fcitx::InputMethodEntry&, fcitx::InputContextEvent& event) override try {
+        if (auto* state = stateFor(event.inputContext())) {
+            state->tabHeld = false;
+        }
+    } catch (const std::exception& e) {
+        FCITX_ERROR() << "[MokzAddon] Exception caught in activate firewall: " << e.what();
+    } catch (...) {
+        FCITX_ERROR() << "[MokzAddon] Unknown exception caught in activate firewall.";
     }
 
-    void deactivate(const fcitx::InputMethodEntry&, fcitx::InputContextEvent& event) override {
-        tabHeld_ = false;
+    void deactivate(const fcitx::InputMethodEntry&, fcitx::InputContextEvent& event) override try {
         auto* ic = event.inputContext();
-        const auto out = session_.commitOnDeactivate();
+        auto* state = stateFor(ic);
+        if (!state) return;
+        state->tabHeld = false;
+        const auto out = state->session().commitOnDeactivate();
         renderOutput(ic, out);
+    } catch (const std::exception& e) {
+        FCITX_ERROR() << "[MokzAddon] Exception caught in deactivate firewall: " << e.what();
+    } catch (...) {
+        FCITX_ERROR() << "[MokzAddon] Unknown exception caught in deactivate firewall.";
     }
 
-    void reset(const fcitx::InputMethodEntry&, fcitx::InputContextEvent& event) override {
-        tabHeld_ = false;
+    void reset(const fcitx::InputMethodEntry&, fcitx::InputContextEvent& event) override try {
         auto* ic = event.inputContext();
-        const auto out = session_.reset();
+        auto* state = stateFor(ic);
+        if (!state) return;
+        state->tabHeld = false;
+        const auto out = state->session().reset();
         renderOutput(ic, out);
+    } catch (const std::exception& e) {
+        FCITX_ERROR() << "[MokzAddon] Exception caught in reset firewall: " << e.what();
+    } catch (...) {
+        FCITX_ERROR() << "[MokzAddon] Unknown exception caught in reset firewall.";
     }
 
     void keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEvent& event) override try {
+        auto* ic = event.inputContext();
+        auto* state = stateFor(ic);
+        if (!state) return;
+
         const auto rawSym = event.rawKey().sym();
         if (event.isRelease()) {
             if (rawSym == FcitxKey_Tab || rawSym == FcitxKey_KP_Tab ||
                 rawSym == FcitxKey_ISO_Left_Tab) {
-                tabHeld_ = false;
+                state->tabHeld = false;
             }
             return;
         }
-        auto* ic = event.inputContext();
-        if (!ic) return;
 
         if (rawSym == FcitxKey_Tab || rawSym == FcitxKey_KP_Tab) {
-            tabHeld_ = true;
+            state->tabHeld = true;
         }
 
         // rawKey を参照し、Shift+英字を正規化前に確実に捕捉する
-        const mokz::KeyEvent coreEv = translateFcitxKey(event.rawKey(), tabHeld_);
+        const mokz::KeyEvent coreEv = translateFcitxKey(event.rawKey(), state->tabHeld);
         if (coreEv.code == mokz::KeyCode::Unknown) return;
 
-        const bool expectedConsume = session_.wouldConsume(coreEv);
-        const auto out = session_.handleKeyEvent(coreEv);
+        const bool expectedConsume = state->session().wouldConsume(coreEv);
+        const auto out = state->session().handleKeyEvent(coreEv);
         if (expectedConsume != out.consumed) {
             FCITX_WARN() << "[MokzAddon] wouldConsume mismatch: expected="
                          << expectedConsume << " actual=" << out.consumed;
@@ -281,12 +356,39 @@ public:
     }
 
 private:
+    struct AddonLifetimeRef {
+        MokzAddon* addon = nullptr;
+    };
+
+    MokzIcState* stateFor(fcitx::InputContext* ic) {
+        if (!ic || !propertyRegistered_) {
+            return nullptr;
+        }
+        return ic->propertyFor(&factory_);
+    }
+
+    void handleCandidateSelect(fcitx::InputContext* ic, int index) try {
+        auto* state = stateFor(ic);
+        if (!state) return;
+        const auto out = state->session().selectCandidate(index);
+        if (out.consumed) {
+            renderOutput(ic, out);
+        }
+    } catch (const std::exception& e) {
+        FCITX_ERROR() << "[MokzAddon] Exception caught in select firewall: " << e.what();
+    } catch (...) {
+        FCITX_ERROR() << "[MokzAddon] Unknown exception caught in select firewall.";
+    }
+
     mokz::fcitx5_ui::SuggestWord::SelectCallback makeSelectCallback() {
-        return [this](fcitx::InputContext* ic, int index) {
-            const auto out = session_.selectCandidate(index);
-            if (out.consumed) {
-                renderOutput(ic, out);
+        // I-7: 生 this ではなく weak_ptr 経由で Addon 生存を検証してから選択処理を実行する
+        std::weak_ptr<AddonLifetimeRef> weakRef = aliveRef_;
+        return [weakRef = std::move(weakRef)](fcitx::InputContext* ic, int index) {
+            const auto ref = weakRef.lock();
+            if (!ref || !ref->addon || !ic) {
+                return;
             }
+            ref->addon->handleCandidateSelect(ic, index);
         };
     }
 
@@ -294,9 +396,11 @@ private:
         mokz::fcitx5_ui::PreeditRenderer::renderSessionOutput(ic, out, makeSelectCallback());
     }
 
-    mokz::EngineRuntime  runtime_;
-    mokz::MokzSession    session_;
-    bool                 tabHeld_ = false;
+    fcitx::Instance*                     instance_ = nullptr;
+    std::shared_ptr<mokz::EngineRuntime> runtime_;
+    fcitx::FactoryFor<MokzIcState>       factory_;
+    bool                                 propertyRegistered_ = false;
+    std::shared_ptr<AddonLifetimeRef>    aliveRef_;
 };
 
 class MokzAddonFactory : public fcitx::AddonFactory {

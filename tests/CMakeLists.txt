@@ -36,6 +36,15 @@ if(MOKZ_BUILD_CORE)
         target_compile_options(test_english_noun_boundary PRIVATE -Wstack-usage=8192)
     endif()
     mokz_add_core_test(test_viterbi_mt test_viterbi_mt.cpp)
+
+    # Issue #34: Linux フロントエンド（IBus / Fcitx5）の境界ガード・IC 分離ロジック単体テスト（全 OS 共通実行）
+    add_executable(test_linux_frontend_guards test_linux_frontend_guards.cpp)
+    target_include_directories(test_linux_frontend_guards PRIVATE "${CMAKE_SOURCE_DIR}/frontends/ibus")
+    target_link_libraries(test_linux_frontend_guards PRIVATE mokz_core)
+    mokz_configure_test_target(test_linux_frontend_guards)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(test_linux_frontend_guards PRIVATE -Wstack-usage=8192)
+    endif()
 endif()
 
 if(MOKZ_BUILD_IPC)

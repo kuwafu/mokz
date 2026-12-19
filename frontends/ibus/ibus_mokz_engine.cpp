@@ -70,13 +70,21 @@ SharedRuntimeState& runtimeState() {
 bool initSharedEngineRuntime() {
     auto& state = runtimeState();
     std::call_once(state.initFlag, [&state]() {
-        const auto dataDir = resolveSystemDataDir();
-        const auto userDir = resolveUserDataDir();
-        state.enginesOk = state.runtime.init(dataDir, userDir);
-        state.initialized = true;
-        if (!state.enginesOk) {
-            g_warning("[ibus-engine-mokz] Failed to load engine assets from '%s' (continuing in fallback mode)",
-                      dataDir.c_str());
+        try {
+            const auto dataDir = resolveSystemDataDir();
+            const auto userDir = resolveUserDataDir();
+            state.enginesOk = state.runtime.init(dataDir, userDir);
+            state.initialized = true;
+            if (!state.enginesOk) {
+                g_warning("[ibus-engine-mokz] Failed to load engine assets from '%s' (continuing in fallback mode)",
+                          dataDir.c_str());
+            }
+        } catch (const std::exception& e) {
+            state.enginesOk = false;
+            g_warning("[ibus-engine-mokz] Exception during shared runtime init: %s", e.what());
+        } catch (...) {
+            state.enginesOk = false;
+            g_warning("[ibus-engine-mokz] Unknown exception during shared runtime init");
         }
     });
     return state.enginesOk;
@@ -88,9 +96,15 @@ mokz::EngineRuntime& sharedEngineRuntime() {
 }
 
 void shutdownSharedEngineRuntime() {
-    auto& state = runtimeState();
-    if (state.initialized) {
-        state.runtime.saveHistory();
+    try {
+        auto& state = runtimeState();
+        if (state.initialized) {
+            state.runtime.saveHistory();
+        }
+    } catch (const std::exception& e) {
+        g_warning("[ibus-engine-mokz] Exception during shared runtime shutdown: %s", e.what());
+    } catch (...) {
+        g_warning("[ibus-engine-mokz] Unknown exception during shared runtime shutdown");
     }
 }
 
@@ -136,6 +150,7 @@ void ensureLookupTableLabels(IBusLookupTable* table) {
 }
 
 void hideUiElements(IBusMokzEngine* self) {
+    if (!self) return;
     IBusEngine* engine = IBUS_ENGINE(self);
     ibus_engine_hide_preedit_text(engine);
     ibus_engine_hide_lookup_table(engine);
@@ -422,10 +437,12 @@ void ibus_mokz_engine_candidate_clicked(IBusEngine* engine,
     if (!self || !self->session) return;
 
     try {
-        const guint pageSize  = (self->lookup_page_size > 0u) ? self->lookup_page_size : 9u;
-        const guint pageStart = (self->lookup_cursor_pos / pageSize) * pageSize;
-        const int globalIndex = static_cast<int>(pageStart + index);
-        const auto out = self->session->selectCandidate(globalIndex);
+        const auto globalIndex = mokz::ibus_fe::resolveCandidateClickIndex(
+            self->lookup_page_size, self->lookup_cursor_pos, index);
+        if (!globalIndex.has_value()) {
+            return;
+        }
+        const auto out = self->session->selectCandidate(*globalIndex);
         if (out.consumed) {
             renderSessionOutput(self, out);
         }
@@ -469,21 +486,41 @@ static void ibus_mokz_engine_class_init(IBusMokzEngineClass* klass) {
 }
 
 static void ibus_mokz_engine_init(IBusMokzEngine* self) {
-    self->session = new mokz::MokzSession(
-        mokz::ibus_fe::sharedEngineRuntime(),
-        mokz::FrontendCapabilities::singleColumnList());
-    const int pageSize = self->session->capabilities().pageSize;
-    self->table             = ibus_lookup_table_new(static_cast<guint>(pageSize), 0, TRUE, TRUE);
-    self->lookup_page_size  = static_cast<guint>(pageSize);
-    self->lookup_cursor_pos = 0;
+    if (!self) return;
+
+    // M-5: C/GObject ABI 境界を越える C++ 例外送出によるデーモンクラッシュを防ぐため、
+    // 事前に全メンバを安全値で初期化したうえで本体を try/catch で完全に保護する。
+    self->session           = nullptr;
+    self->table             = nullptr;
+    self->lookup_page_size  = mokz::ibus_fe::kDefaultLookupPageSize;
+    self->lookup_cursor_pos = 0u;
     self->preedit_visible   = FALSE;
     self->lookup_visible    = FALSE;
     self->aux_visible       = FALSE;
     self->tab_held          = FALSE;
 
-    if (self->table) {
-        g_object_ref_sink(self->table);
-        ibus_lookup_table_set_orientation(self->table, IBUS_ORIENTATION_VERTICAL);
-        ensureLookupTableLabels(self->table);
+    try {
+        self->session = new mokz::MokzSession(
+            mokz::ibus_fe::sharedEngineRuntime(),
+            mokz::FrontendCapabilities::singleColumnList());
+        const int pageSize = std::max(1, self->session->capabilities().pageSize);
+        self->table            = ibus_lookup_table_new(static_cast<guint>(pageSize), 0, TRUE, TRUE);
+        self->lookup_page_size = static_cast<guint>(pageSize);
+
+        if (self->table) {
+            g_object_ref_sink(self->table);
+            ibus_lookup_table_set_orientation(self->table, IBUS_ORIENTATION_VERTICAL);
+            ensureLookupTableLabels(self->table);
+        }
+    } catch (const std::exception& e) {
+        delete self->session;
+        self->session = nullptr;
+        g_clear_object(&self->table);
+        g_warning("[ibus-engine-mokz] Exception in ibus_mokz_engine_init: %s", e.what());
+    } catch (...) {
+        delete self->session;
+        self->session = nullptr;
+        g_clear_object(&self->table);
+        g_warning("[ibus-engine-mokz] Unknown exception in ibus_mokz_engine_init");
     }
 }

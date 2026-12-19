@@ -983,4 +983,55 @@ MOKZ_TEST(IBusE2E_SingleColumnCapabilitiesDirectSegmentMove) {
     }
 }
 
+MOKZ_TEST(Issue34_IBusCandidateClickBoundsAndSegmentEditingCaret) {
+    // I-8: 正常ページ内クリック（page 0 / page 1 / pageSize=0 フォールバック）
+    {
+        const auto r0 = resolveCandidateClickIndex(9u, 0u, 0u);
+        EXPECT_TRUE(r0.has_value());
+        EXPECT_EQ(*r0, 0);
+
+        const auto r1 = resolveCandidateClickIndex(9u, 9u, 8u);
+        EXPECT_TRUE(r1.has_value());
+        EXPECT_EQ(*r1, 17);
+
+        const auto rFallback = resolveCandidateClickIndex(0u, 18u, 2u);
+        EXPECT_TRUE(rFallback.has_value());
+        EXPECT_EQ(*rFallback, 20);
+    }
+
+    // I-8: index >= pageSize および符号なしラップアラウンド拒否
+    EXPECT_FALSE(resolveCandidateClickIndex(9u, 0u, 9u).has_value());
+    EXPECT_FALSE(resolveCandidateClickIndex(9u, 0u, 100u).has_value());
+    EXPECT_FALSE(resolveCandidateClickIndex(9u, 9u, std::numeric_limits<std::uint32_t>::max()).has_value());
+    EXPECT_FALSE(resolveCandidateClickIndex(0u, 0u, kDefaultLookupPageSize).has_value());
+
+    // I-8: INT_MAX 境界（ちょうど INT_MAX は許容、INT_MAX + 1 以上および UINT32_MAX カーソルは拒否）
+    constexpr std::uint32_t kIntMax = static_cast<std::uint32_t>(std::numeric_limits<int>::max());
+    // kIntMax == 2147483647 = 9 * 238609294 + 1 -> pageStart = 2147483646
+    {
+        const auto exactMax = resolveCandidateClickIndex(9u, kIntMax, 1u);
+        EXPECT_TRUE(exactMax.has_value());
+        EXPECT_EQ(*exactMax, std::numeric_limits<int>::max());
+
+        const auto overMax = resolveCandidateClickIndex(9u, kIntMax, 2u);
+        EXPECT_FALSE(overMax.has_value());
+
+        const auto hugeCursor = resolveCandidateClickIndex(9u, std::numeric_limits<std::uint32_t>::max(), 0u);
+        EXPECT_FALSE(hugeCursor.has_value());
+    }
+
+    // #39 互換: SEGMENT_EDITING モードでも buildPreeditLayout が文節内キャレットを正確に反映すること
+    {
+        mokz::SessionOutput out;
+        out.mode              = mokz::ImeMode::SEGMENT_EDITING;
+        out.hasComposition    = true;
+        out.preeditSegments   = {{"今日", mokz::PreeditStyle::Highlight}, {"天気", mokz::PreeditStyle::Underline}};
+        out.preeditCursorByte = static_cast<int>(std::string("今日").size());
+        const auto layout     = buildPreeditLayout(out);
+        EXPECT_TRUE(layout.showCaret);
+        EXPECT_EQ(layout.totalChars, 4u);
+        EXPECT_EQ(layout.cursorChar, 2u);
+    }
+}
+
 MOKZ_TEST_MAIN()

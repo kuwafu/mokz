@@ -1,0 +1,168 @@
+#include "test_framework.hpp"
+
+#include "key_translator.hpp"
+#include "mokz/engine_runtime.hpp"
+#include "mokz/session/mokz_session.hpp"
+
+#include <filesystem>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <string>
+
+namespace {
+
+mokz::KeyEvent asciiKey(char c) {
+    return mokz::KeyEvent{mokz::KeyCode::PrintableAscii, mokz::KeyMod_None, c};
+}
+
+mokz::KeyEvent specialKey(mokz::KeyCode code) {
+    return mokz::KeyEvent{code, mokz::KeyMod_None, 0};
+}
+
+std::string joinPreedit(const mokz::SessionOutput& out) {
+    std::string s;
+    for (const auto& seg : out.preeditSegments) {
+        s += seg.text;
+    }
+    return s;
+}
+
+} // namespace
+
+// Issue #34 (I-8): IBus CandidateClicked のページ内範囲外・ラップアラウンド・INT_MAX 超過ガード検証
+MOKZ_TEST(Issue34_IBusCandidateClickIndexBoundsAndOverflow) {
+    using mokz::ibus_fe::kDefaultLookupPageSize;
+    using mokz::ibus_fe::resolveCandidateClickIndex;
+
+    // 正常ケース: 各ページの先頭〜末尾
+    {
+        const auto p0First = resolveCandidateClickIndex(9u, 0u, 0u);
+        EXPECT_TRUE(p0First.has_value());
+        EXPECT_EQ(*p0First, 0);
+
+        const auto p0Last = resolveCandidateClickIndex(9u, 4u, 8u);
+        EXPECT_TRUE(p0Last.has_value());
+        EXPECT_EQ(*p0Last, 8);
+
+        const auto p2Mid = resolveCandidateClickIndex(9u, 22u, 3u);
+        EXPECT_TRUE(p2Mid.has_value());
+        EXPECT_EQ(*p2Mid, 21);
+
+        // lookupPageSize == 0 は既定値 (9) へフォールバック
+        const auto fallbackPage = resolveCandidateClickIndex(0u, 9u, 5u);
+        EXPECT_TRUE(fallbackPage.has_value());
+        EXPECT_EQ(*fallbackPage, 14);
+    }
+
+    // 範囲外 index >= pageSize は拒否
+    EXPECT_FALSE(resolveCandidateClickIndex(9u, 0u, 9u).has_value());
+    EXPECT_FALSE(resolveCandidateClickIndex(9u, 18u, 9u).has_value());
+    EXPECT_FALSE(resolveCandidateClickIndex(5u, 10u, 5u).has_value());
+    EXPECT_FALSE(resolveCandidateClickIndex(0u, 0u, kDefaultLookupPageSize).has_value());
+    EXPECT_FALSE(resolveCandidateClickIndex(9u, 9u, std::numeric_limits<std::uint32_t>::max()).has_value());
+
+    // INT_MAX 境界 & 符号なしラップアラウンド保護
+    constexpr std::uint32_t kIntMax = static_cast<std::uint32_t>(std::numeric_limits<int>::max());
+    // 2147483647 = 9 * 238609294 + 1 -> pageStart = 2147483646
+    {
+        const auto exactIntMax = resolveCandidateClickIndex(9u, kIntMax, 1u);
+        EXPECT_TRUE(exactIntMax.has_value());
+        EXPECT_EQ(*exactIntMax, std::numeric_limits<int>::max());
+
+        const auto overflowByOne = resolveCandidateClickIndex(9u, kIntMax, 2u);
+        EXPECT_FALSE(overflowByOne.has_value());
+
+        const auto uintMaxCursor = resolveCandidateClickIndex(9u, std::numeric_limits<std::uint32_t>::max(), 0u);
+        EXPECT_FALSE(uintMaxCursor.has_value());
+    }
+}
+
+// Issue #34 (M-5): IBus 初期化例外フォールバック後の session == nullptr 耐性契約
+MOKZ_TEST(Issue34_IBusNullSessionCallbackGuard) {
+    struct MockIBusEngineState {
+        mokz::MokzSession* session = nullptr;
+
+        bool processKey(const mokz::KeyEvent& ev) {
+            if (!session) return false;
+            return session->handleKeyEvent(ev).consumed;
+        }
+        bool clickCandidate(std::uint32_t pageSize, std::uint32_t cursorPos, std::uint32_t index) {
+            if (!session) return false;
+            const auto idx = mokz::ibus_fe::resolveCandidateClickIndex(pageSize, cursorPos, index);
+            if (!idx.has_value()) return false;
+            return session->selectCandidate(*idx).consumed;
+        }
+        void reset() {
+            if (!session) return;
+            (void)session->reset();
+        }
+    };
+
+    MockIBusEngineState failedInitEngine{};
+    EXPECT_FALSE(failedInitEngine.processKey(asciiKey('a')));
+    EXPECT_FALSE(failedInitEngine.clickCandidate(9u, 0u, 0u));
+    failedInitEngine.reset();
+}
+
+// Issue #34 (I-7): Fcitx5 共有 EngineRuntime + IC 別 MokzSession 分離と弱参照コールバック保護
+MOKZ_TEST(Issue34_Fcitx5PerIcSessionIsolationAndWeakCallbackGuard) {
+    const auto tmpDir = std::filesystem::temp_directory_path() / "mokz_test_issue34_ic_isolation";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+
+    {
+        auto sharedRuntime = std::make_shared<mokz::EngineRuntime>();
+        sharedRuntime->initHistoryOnly(tmpDir / "user");
+
+        // 2 つの入力コンテキストが同一 EngineRuntime を共有しつつ独立した singleColumnList セッションを保持
+        mokz::MokzSession ic1(*sharedRuntime, mokz::FrontendCapabilities::singleColumnList());
+        mokz::MokzSession ic2(*sharedRuntime, mokz::FrontendCapabilities::singleColumnList());
+
+        EXPECT_FALSE(ic1.capabilities().supportsGridNavigation);
+        EXPECT_EQ(ic1.capabilities().maxGridCols, 1);
+        EXPECT_FALSE(ic2.capabilities().supportsGridNavigation);
+        EXPECT_EQ(ic2.capabilities().maxGridCols, 1);
+
+        // IC1 で入力・確定を行っても IC2 の未確定状態・LeftContext に一切漏洩しない
+        for (char c : std::string("nihongo")) {
+            EXPECT_TRUE(ic1.handleKeyEvent(asciiKey(c)).consumed);
+        }
+        EXPECT_TRUE(ic1.hasComposition());
+        EXPECT_FALSE(ic2.hasComposition());
+
+        const auto ic1Commit = ic1.handleKeyEvent(specialKey(mokz::KeyCode::Enter));
+        EXPECT_EQ(ic1Commit.committedText, std::string("にほんご"));
+        EXPECT_FALSE(ic1.leftContext().empty());
+        EXPECT_TRUE(ic2.leftContext().empty());
+
+        // IC2 で独立して未確定入力しても IC1 に影響しない
+        for (char c : std::string("tesuto")) {
+            EXPECT_TRUE(ic2.handleKeyEvent(asciiKey(c)).consumed);
+        }
+        EXPECT_EQ(joinPreedit(ic2.snapshot(true)), std::string("てすと"));
+        EXPECT_FALSE(ic1.hasComposition());
+
+        // 弱参照コールバック保護: 所有者破棄後に SuggestWord 相当コールバックを呼んでも安全に無操作
+        struct OwnerRef {
+            int calls = 0;
+        };
+        auto owner = std::make_shared<OwnerRef>();
+        std::weak_ptr<OwnerRef> weakOwner = owner;
+        std::function<void(int)> selectCb = [weakOwner](int) {
+            if (auto locked = weakOwner.lock()) {
+                ++locked->calls;
+            }
+        };
+
+        selectCb(0);
+        EXPECT_EQ(owner->calls, 1);
+        owner.reset();
+        EXPECT_TRUE(weakOwner.expired());
+        selectCb(0); // 所有者破棄後も UAF せず安全にリターン
+    }
+
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
+MOKZ_TEST_MAIN()

@@ -5,6 +5,8 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <limits>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -94,6 +96,31 @@ struct PreeditLayout {
     bool                     showCaret  = true;
     std::vector<PreeditSpan> spans;
 };
+
+// IBus 候補ページサイズの既定値（ラベル '1'..'9' に対応）
+inline constexpr std::uint32_t kDefaultLookupPageSize = 9u;
+
+// I-8: IBus CandidateClicked の (lookupPageSize, lookupCursorPos, index) から
+// 符号なしラップアラウンドおよび signed int オーバーフローを防いでグローバル候補インデックスを算出する。
+// index >= pageSize または pageStart + index > INT_MAX の場合は std::nullopt を返す。
+[[nodiscard]] inline std::optional<int> resolveCandidateClickIndex(
+    std::uint32_t lookupPageSize,
+    std::uint32_t lookupCursorPos,
+    std::uint32_t index) noexcept
+{
+    const std::uint32_t pageSize = (lookupPageSize > 0u) ? lookupPageSize : kDefaultLookupPageSize;
+    if (index >= pageSize) {
+        return std::nullopt;
+    }
+    const std::uint64_t pageStart =
+        (static_cast<std::uint64_t>(lookupCursorPos) / static_cast<std::uint64_t>(pageSize)) *
+        static_cast<std::uint64_t>(pageSize);
+    const std::uint64_t globalIndex = pageStart + static_cast<std::uint64_t>(index);
+    if (globalIndex > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) {
+        return std::nullopt;
+    }
+    return static_cast<int>(globalIndex);
+}
 
 // SessionOutput から IBus 向けの UTF-8 文字インデックス基準のプレエディット情報を構築する純粋関数
 PreeditLayout buildPreeditLayout(const mokz::SessionOutput& out);

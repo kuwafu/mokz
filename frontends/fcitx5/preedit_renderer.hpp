@@ -2,6 +2,8 @@
 
 #include "mokz/session/session_types.hpp"
 #include <algorithm>
+#include <exception>
+#include <fcitx-utils/log.h>
 #include <fcitx/candidatelist.h>
 #include <fcitx/inputcontext.h>
 #include <fcitx/inputpanel.h>
@@ -23,8 +25,13 @@ public:
           onSelect_(std::move(onSelect)) {}
 
     void select(fcitx::InputContext* ic) const override {
-        if (ic && onSelect_) {
+        if (!ic || !onSelect_) return;
+        try {
             onSelect_(ic, index_);
+        } catch (const std::exception& e) {
+            FCITX_ERROR() << "[MokzAddon] Exception caught in SuggestWord::select: " << e.what();
+        } catch (...) {
+            FCITX_ERROR() << "[MokzAddon] Unknown exception caught in SuggestWord::select.";
         }
     }
 

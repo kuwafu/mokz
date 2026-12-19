@@ -50,7 +50,12 @@ void onBusDisconnected(IBusBus*, gpointer) {
     ibus_quit();
 }
 
-gboolean onUnixSignal(gpointer) {
+gboolean onUnixSignal(gpointer userData) {
+    // M-7: G_SOURCE_REMOVE 返却で GLib 側が当該 GSource を自動解除するため、
+    // 呼び出し元のソース ID を 0 化して終了時の g_source_remove() 二重解除を防ぐ。
+    if (auto* sourceId = static_cast<guint*>(userData)) {
+        *sourceId = 0u;
+    }
     ibus_quit();
     return G_SOURCE_REMOVE;
 }
@@ -96,10 +101,33 @@ int main(int argc, char* argv[]) {
     }
 
     g_signal_connect(bus, "disconnected", G_CALLBACK(onBusDisconnected), nullptr);
-    const guint sigTermId = g_unix_signal_add(SIGTERM, onUnixSignal, nullptr);
-    const guint sigIntId  = g_unix_signal_add(SIGINT, onUnixSignal, nullptr);
+    guint sigTermId = 0u;
+    guint sigIntId  = 0u;
+    sigTermId = g_unix_signal_add(SIGTERM, onUnixSignal, &sigTermId);
+    sigIntId  = g_unix_signal_add(SIGINT, onUnixSignal, &sigIntId);
 
-    IBusFactory* factory = ibus_factory_new(ibus_bus_get_connection(bus));
+    auto removeSignalSources = [&]() {
+        if (sigTermId != 0u) {
+            const guint id = sigTermId;
+            sigTermId      = 0u;
+            g_source_remove(id);
+        }
+        if (sigIntId != 0u) {
+            const guint id = sigIntId;
+            sigIntId       = 0u;
+            g_source_remove(id);
+        }
+    };
+
+    GDBusConnection* conn    = ibus_bus_get_connection(bus);
+    IBusFactory*     factory = conn ? ibus_factory_new(conn) : nullptr;
+    if (!factory) {
+        g_warning("[ibus-engine-mokz] Failed to create IBusFactory");
+        removeSignalSources();
+        mokz::ibus_fe::shutdownSharedEngineRuntime();
+        g_object_unref(bus);
+        return 1;
+    }
     g_object_ref_sink(factory);
     ibus_factory_add_engine(factory, "mokz", IBUS_TYPE_MOKZ_ENGINE);
 
@@ -118,25 +146,28 @@ int main(int argc, char* argv[]) {
             "https://github.com/kuwafu/mokz",
             MOKZ_IBUS_EXEC_PATH " --ibus",
             "ibus-mokz");
-        g_object_ref_sink(component);
-        IBusEngineDesc* desc = ibus_engine_desc_new(
-            "mokz",
-            "Mokz",
-            "Mokz Japanese Input Method",
-            "ja",
-            "MIT",
-            "Mokz Contributors",
-            "input-keyboard",
-            "default");
-        ibus_component_add_engine(component, desc);
-        ibus_bus_register_component(bus, component);
-        g_object_unref(component);
+        if (component) {
+            g_object_ref_sink(component);
+            IBusEngineDesc* desc = ibus_engine_desc_new(
+                "mokz",
+                "Mokz",
+                "Mokz Japanese Input Method",
+                "ja",
+                "MIT",
+                "Mokz Contributors",
+                "input-keyboard",
+                "default");
+            if (desc) {
+                ibus_component_add_engine(component, desc);
+            }
+            ibus_bus_register_component(bus, component);
+            g_object_unref(component);
+        }
     }
 
     ibus_main();
 
-    if (sigTermId != 0u) g_source_remove(sigTermId);
-    if (sigIntId != 0u)  g_source_remove(sigIntId);
+    removeSignalSources();
 
     mokz::ibus_fe::shutdownSharedEngineRuntime();
     g_object_unref(factory);
