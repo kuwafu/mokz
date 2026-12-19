@@ -42,20 +42,6 @@ static_assert(static_cast<std::uint8_t>(ipc::CandidateKind::Normal) == static_ca
 static_assert(static_cast<std::uint8_t>(ipc::CandidateKind::ExpandSingleKanji) == static_cast<std::uint8_t>(mokz::CandidateKind::ExpandSingleKanji));
 static_assert(static_cast<std::uint8_t>(ipc::CandidateKind::ReconvertJapanese) == static_cast<std::uint8_t>(mokz::CandidateKind::ReconvertJapanese));
 
-namespace {
-
-bool isPurgeKeyEvent(const mokz::KeyEvent& ev) noexcept {
-    if (ev.code == mokz::KeyCode::Delete) return true;
-    if (ev.hasShift() && ev.code == mokz::KeyCode::BackSpace) return true;
-    if (ev.hasCtrl() && ev.code == mokz::KeyCode::PrintableAscii &&
-        (ev.ascii == 'd' || ev.ascii == 'D')) {
-        return true;
-    }
-    return false;
-}
-
-} // namespace
-
 mokz::KeyEvent toCoreKeyEvent(const ipc::KeyEvent& ev) noexcept {
     mokz::KeyEvent out;
     out.code      = static_cast<mokz::KeyCode>(static_cast<std::uint16_t>(ev.code));
@@ -382,7 +368,8 @@ std::vector<std::uint8_t> ServerDispatcher::handleMessage(std::uint64_t connecti
                 return buildErrorFrame(header.requestId, st, req.sessionId);
             }
             if (type == ipc::MsgType::KeyEvent &&
-                (!out.committedText.empty() || (out.consumed && isPurgeKeyEvent(coreEv)))) {
+                (!out.committedText.empty() ||
+                 (out.consumed && mokz::MokzSession::isPurgeKeyEvent(coreEv)))) {
                 markHistoryDirty();
             }
             return buildStateResponseFrame(header.requestId, ipc::Status::Ok, req.sessionId, toIpcSnapshot(out, imeOpen));

@@ -20,10 +20,8 @@ enum class InputIntent : uint8_t {
 };
 
 struct IntentEvaluation {
-    InputIntent intent             = InputIntent::LikelyJapanese;
-    bool        canImmediateCommit = false; // Issue #24: 状態 α の Space 即確定は完全廃止（常に false）
-    std::string displayText;                // 非破壊プレエディット表示文字列（先行ひらがなを巻き戻さない）
-    std::string commitSurface;              // 英語表記（Enter 確定・補助用途）
+    InputIntent intent = InputIntent::LikelyJapanese;
+    std::string displayText; // 非破壊プレエディット表示文字列（先行ひらがなを巻き戻さない）
 };
 
 class InputIntentEvaluator {
@@ -197,15 +195,11 @@ public:
         const DualBufferView& dualView,
         const std::string& defaultDisplayText,
         int charPos,
-        bool tempAsciiMode,
-        bool lastCommitWasAsciiSpace)
+        bool tempAsciiMode)
     {
-        (void)lastCommitWasAsciiSpace;
-
         IntentEvaluation res{};
-        res.intent             = InputIntent::LikelyJapanese;
-        res.canImmediateCommit = false;
-        res.displayText        = defaultDisplayText;
+        res.intent      = InputIntent::LikelyJapanese;
+        res.displayText = defaultDisplayText;
 
         if (tempAsciiMode) {
             return res;
@@ -251,10 +245,8 @@ public:
         const bool isIdent         = allFromRaw && pureAsciiRaw && !unenclosedPunct && isIdentifierLike(fullRaw);
 
         if (isIdent) {
-            res.intent             = InputIntent::LikelyEnglish;
-            res.displayText        = fullRaw;
-            res.commitSurface      = fullRaw;
-            res.canImmediateCommit = false;
+            res.intent      = InputIntent::LikelyEnglish;
+            res.displayText = fullRaw;
             return res;
         }
 
@@ -305,9 +297,8 @@ public:
                             SymbolDict::lookupView(kanaSub).highPriority;
                         if (protectedSymbol) {
                             if (i == 0 && !matchedAnyEnglish) {
-                                res.intent             = InputIntent::Ambiguous;
-                                res.displayText        = defaultDisplayText;
-                                res.canImmediateCommit = false;
+                                res.intent      = InputIntent::Ambiguous;
+                                res.displayText = defaultDisplayText;
                                 return res;
                             }
                         } else if (exact.tier == hp_ime::kEnDictTier1Safe) {
@@ -322,9 +313,8 @@ public:
                             break;
                         } else if (i == 0 && !matchedAnyEnglish && !subHasBroken && !subHasUpper) {
                             // Tier 2 曖昧語 (node / sudo / make): ひらがな維持・Ambiguous
-                            res.intent             = InputIntent::Ambiguous;
-                            res.displayText        = defaultDisplayText;
-                            res.canImmediateCommit = false;
+                            res.intent      = InputIntent::Ambiguous;
+                            res.displayText = defaultDisplayText;
                             return res;
                         }
                     }
@@ -411,14 +401,8 @@ public:
             return res;
         }
 
-        res.displayText        = std::move(localDisplay);
-        res.canImmediateCommit = false;
-        if (wholeEnglish) {
-            res.intent        = InputIntent::LikelyEnglish;
-            res.commitSurface = res.displayText;
-        } else {
-            res.intent = InputIntent::MixedEnJaPreview;
-        }
+        res.displayText = std::move(localDisplay);
+        res.intent      = wholeEnglish ? InputIntent::LikelyEnglish : InputIntent::MixedEnJaPreview;
         return res;
     }
 };

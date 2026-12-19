@@ -119,8 +119,6 @@ private:
         bool                               imeOpen       = true;
         std::string                        pausedPreedit;
         int                                pausedCharPos = 0;
-        std::string                        pausedLeft;
-        std::string                        pausedRight;
         std::uint32_t                      inFlight      = 0; // SessionManager::mutex_ 保護下
         Clock::time_point                  lastActive{}; // SessionManager::mutex_ 保護下
     };

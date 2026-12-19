@@ -1062,4 +1062,26 @@ MOKZ_TEST(Batch6AServerIpcSingleKanjiExpandedAndShiftFnNoFalseGrid) {
     std::filesystem::remove_all(tmpDir, ec);
 }
 
+MOKZ_TEST(Batch6BPurgeKeyEventUnifiedParity) {
+    // Batch 6B: MokzSession::isPurgeKeyEvent の共通判定検証
+    // Shift+Delete / Shift+BackSpace / Ctrl+D(d) のみをパージ対象とし、単体 Delete / BackSpace / d は非対象
+    EXPECT_TRUE(mokz::MokzSession::isPurgeKeyEvent(
+        mokz::KeyEvent{mokz::KeyCode::Delete, mokz::KeyMod_Shift, 0}));
+    EXPECT_TRUE(mokz::MokzSession::isPurgeKeyEvent(
+        mokz::KeyEvent{mokz::KeyCode::BackSpace, mokz::KeyMod_Shift, 0}));
+    EXPECT_TRUE(mokz::MokzSession::isPurgeKeyEvent(
+        mokz::KeyEvent{mokz::KeyCode::PrintableAscii, mokz::KeyMod_Ctrl, 'd'}));
+    EXPECT_TRUE(mokz::MokzSession::isPurgeKeyEvent(
+        mokz::KeyEvent{mokz::KeyCode::PrintableAscii, mokz::KeyMod_Ctrl, 'D'}));
+
+    EXPECT_FALSE(mokz::MokzSession::isPurgeKeyEvent(
+        mokz::KeyEvent{mokz::KeyCode::Delete, mokz::KeyMod_None, 0}));
+    EXPECT_FALSE(mokz::MokzSession::isPurgeKeyEvent(
+        mokz::KeyEvent{mokz::KeyCode::BackSpace, mokz::KeyMod_None, 0}));
+    EXPECT_FALSE(mokz::MokzSession::isPurgeKeyEvent(
+        mokz::KeyEvent{mokz::KeyCode::PrintableAscii, mokz::KeyMod_None, 'd'}));
+    EXPECT_FALSE(mokz::MokzSession::isPurgeKeyEvent(
+        mokz::KeyEvent{mokz::KeyCode::PrintableAscii, mokz::KeyMod_Ctrl, 'c'}));
+}
+
 MOKZ_TEST_MAIN()

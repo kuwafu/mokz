@@ -136,48 +136,6 @@ mokz::SessionOutput handlePausedKeyEvent(std::string& preedit,
     return buildPausedSnapshot(preedit, charPos, true);
 }
 
-void mergePausedPartsIntoOutput(const std::string& left,
-                                const std::string& right,
-                                mokz::SessionOutput& out) {
-    if (left.empty() && right.empty()) return;
-
-    if (!out.committedText.empty()) {
-        out.committedText = left + out.committedText + right;
-        return;
-    }
-
-    if (out.hasComposition) {
-        if (!left.empty()) {
-            const int leftChars = static_cast<int>(mokz::KanaUtils::countUtf8Chars(left));
-            out.preeditSegments.insert(
-                out.preeditSegments.begin(),
-                mokz::PreeditSegment{left, mokz::PreeditStyle::Underline});
-            out.charPos           += leftChars;
-            out.preeditCursorByte += static_cast<int>(left.size());
-            if (out.mode != mokz::ImeMode::INPUTTING) {
-                out.activeSegmentIndex += 1;
-            }
-        }
-        if (!right.empty()) {
-            out.preeditSegments.push_back(
-                mokz::PreeditSegment{right, mokz::PreeditStyle::Underline});
-            if (out.mode == mokz::ImeMode::CONVERT_STAGE2) {
-                out.charPos           += static_cast<int>(mokz::KanaUtils::countUtf8Chars(right));
-                out.preeditCursorByte += static_cast<int>(right.size());
-            }
-        }
-        return;
-    }
-
-    const std::string combined = left + right;
-    if (!combined.empty()) {
-        out = buildPausedSnapshot(
-            combined,
-            static_cast<int>(mokz::KanaUtils::countUtf8Chars(left)),
-            out.consumed);
-    }
-}
-
 } // namespace
 
 SessionManager::SessionManager(mokz::EngineRuntime& runtime, SessionManagerConfig config)
@@ -390,18 +348,8 @@ ipc::Status SessionManager::testKeyEvent(std::uint64_t connectionId,
             }
             return;
         }
-        const bool hasPaused = !e.pausedLeft.empty() || !e.pausedRight.empty();
-        if (hasPaused && !e.session->hasComposition()) {
-            const bool consumed = wouldConsumePausedKey(ev) || e.session->wouldConsume(ev);
-            outSnapshot = buildPausedSnapshot(
-                e.pausedLeft + e.pausedRight,
-                static_cast<int>(mokz::KanaUtils::countUtf8Chars(e.pausedLeft)),
-                consumed);
-            return;
-        }
         const bool consumed = e.session->wouldConsume(ev);
         outSnapshot         = e.session->snapshot(consumed);
-        mergePausedPartsIntoOutput(e.pausedLeft, e.pausedRight, outSnapshot);
     });
 }
 
@@ -421,87 +369,7 @@ ipc::Status SessionManager::handleKeyEvent(std::uint64_t connectionId,
             }
             return;
         }
-
-        const bool hasPaused = !e.pausedLeft.empty() || !e.pausedRight.empty();
-        if (hasPaused && !e.session->hasComposition()) {
-            if (ev.code == mokz::KeyCode::Escape) {
-                e.pausedLeft.clear();
-                e.pausedRight.clear();
-                outSnapshot = e.session->snapshot(true);
-                return;
-            }
-            if (ev.code == mokz::KeyCode::Enter && !ev.hasCtrl() && !ev.hasAlt()) {
-                std::string committed = e.pausedLeft + e.pausedRight;
-                e.pausedLeft.clear();
-                e.pausedRight.clear();
-                outSnapshot = e.session->snapshot(true, std::move(committed));
-                return;
-            }
-            if (ev.code == mokz::KeyCode::BackSpace && !ev.hasCtrl() && !ev.hasAlt()) {
-                if (!e.pausedLeft.empty()) {
-                    mokz::KanaUtils::popBackUtf8(e.pausedLeft);
-                }
-                outSnapshot = buildPausedSnapshot(
-                    e.pausedLeft + e.pausedRight,
-                    static_cast<int>(mokz::KanaUtils::countUtf8Chars(e.pausedLeft)),
-                    true);
-                return;
-            }
-            if (ev.code == mokz::KeyCode::Delete && !ev.hasCtrl() && !ev.hasAlt()) {
-                if (!e.pausedRight.empty()) {
-                    mokz::KanaUtils::eraseUtf8CharAt(e.pausedRight, 0);
-                }
-                outSnapshot = buildPausedSnapshot(
-                    e.pausedLeft + e.pausedRight,
-                    static_cast<int>(mokz::KanaUtils::countUtf8Chars(e.pausedLeft)),
-                    true);
-                return;
-            }
-            if (ev.code == mokz::KeyCode::Space && !ev.hasCtrl() && !ev.hasAlt()) {
-                const std::string_view sp = ev.hasShift()
-                                                ? std::string_view(" ", 1)
-                                                : std::string_view("\xE3\x80\x80", 3);
-                const size_t curBytes = e.pausedLeft.size() + e.pausedRight.size();
-                const size_t curChars = mokz::KanaUtils::countUtf8Chars(e.pausedLeft) +
-                                        mokz::KanaUtils::countUtf8Chars(e.pausedRight);
-                if (canAppendPausedPreedit(curBytes, curChars, sp.size(), 1u)) {
-                    e.pausedLeft.append(sp.data(), sp.size());
-                }
-                outSnapshot = buildPausedSnapshot(
-                    e.pausedLeft + e.pausedRight,
-                    static_cast<int>(mokz::KanaUtils::countUtf8Chars(e.pausedLeft)),
-                    true);
-                return;
-            }
-            if ((ev.code == mokz::KeyCode::Left || ev.code == mokz::KeyCode::Right) &&
-                !ev.hasCtrl() && !ev.hasAlt()) {
-                std::string combined = e.pausedLeft + e.pausedRight;
-                const int total      = static_cast<int>(mokz::KanaUtils::countUtf8Chars(combined));
-                const int cur        = static_cast<int>(mokz::KanaUtils::countUtf8Chars(e.pausedLeft));
-                const int next       = std::clamp(cur + (ev.code == mokz::KeyCode::Right ? 1 : -1), 0, total);
-                const std::size_t b  = mokz::KanaUtils::charIndexToByteOffset(combined, next);
-                e.pausedLeft         = combined.substr(0, b);
-                e.pausedRight        = combined.substr(b);
-                outSnapshot          = buildPausedSnapshot(combined, next, true);
-                return;
-            }
-        }
-
         outSnapshot = e.session->handleKeyEvent(ev);
-        if (hasPaused) {
-            if (ev.code == mokz::KeyCode::Escape && outSnapshot.consumed && !outSnapshot.hasComposition) {
-                e.pausedLeft.clear();
-                e.pausedRight.clear();
-                return;
-            }
-            if (!outSnapshot.committedText.empty()) {
-                outSnapshot.committedText = e.pausedLeft + outSnapshot.committedText + e.pausedRight;
-                e.pausedLeft.clear();
-                e.pausedRight.clear();
-                return;
-            }
-            mergePausedPartsIntoOutput(e.pausedLeft, e.pausedRight, outSnapshot);
-        }
     });
 }
 
@@ -517,15 +385,6 @@ ipc::Status SessionManager::selectCandidate(std::uint64_t connectionId,
     return withSession(connectionId, sessionId, [&](SessionEntry& e) {
         if (outImeOpen) *outImeOpen = e.imeOpen;
         outSnapshot = e.session->selectCandidate(static_cast<int>(index));
-        if (!e.pausedLeft.empty() || !e.pausedRight.empty()) {
-            if (!outSnapshot.committedText.empty()) {
-                outSnapshot.committedText = e.pausedLeft + outSnapshot.committedText + e.pausedRight;
-                e.pausedLeft.clear();
-                e.pausedRight.clear();
-            } else {
-                mergePausedPartsIntoOutput(e.pausedLeft, e.pausedRight, outSnapshot);
-            }
-        }
     });
 }
 
@@ -545,19 +404,11 @@ ipc::Status SessionManager::commitAction(std::uint64_t connectionId,
                 outSnapshot = e.session->snapshot(true, std::move(committed));
             } else {
                 outSnapshot = e.session->commitOnDeactivate();
-                if (!e.pausedLeft.empty() || !e.pausedRight.empty()) {
-                    outSnapshot.committedText = e.pausedLeft + outSnapshot.committedText + e.pausedRight;
-                    outSnapshot.consumed      = true;
-                    e.pausedLeft.clear();
-                    e.pausedRight.clear();
-                }
             }
             break;
         case ipc::CommitActionKind::Cancel:
             e.pausedPreedit.clear();
             e.pausedCharPos = 0;
-            e.pausedLeft.clear();
-            e.pausedRight.clear();
             outSnapshot = e.session->reset();
             break;
         case ipc::CommitActionKind::QueryState:
@@ -565,7 +416,6 @@ ipc::Status SessionManager::commitAction(std::uint64_t connectionId,
                 outSnapshot = buildPausedSnapshot(e.pausedPreedit, e.pausedCharPos, false);
             } else {
                 outSnapshot = e.session->snapshot(false);
-                mergePausedPartsIntoOutput(e.pausedLeft, e.pausedRight, outSnapshot);
             }
             break;
         case ipc::CommitActionKind::SetImeOpen:
@@ -576,13 +426,10 @@ ipc::Status SessionManager::commitAction(std::uint64_t connectionId,
                     e.pausedPreedit.clear();
                     e.pausedCharPos = 0;
                 }
-                e.pausedLeft.clear();
-                e.pausedRight.clear();
             } else if (e.session->tempAsciiMode()) {
                 e.session->exitTempAsciiMode();
             }
             outSnapshot = e.session->snapshot(false);
-            mergePausedPartsIntoOutput(e.pausedLeft, e.pausedRight, outSnapshot);
             break;
         case ipc::CommitActionKind::SetImeClose:
             if (e.imeOpen) {
@@ -591,17 +438,10 @@ ipc::Status SessionManager::commitAction(std::uint64_t connectionId,
                     e.session->flushPending();
                     const mokz::SessionOutput snap = e.session->snapshot(false);
                     const std::string inner = joinPreeditSegments(snap);
-                    e.pausedPreedit         = truncatePausedPreedit(e.pausedLeft + inner + e.pausedRight);
+                    e.pausedPreedit         = truncatePausedPreedit(inner);
                     // 半角英数モードへ切替後は生の ASCII を常に末尾（一番右）へ追記できるようにする
                     e.pausedCharPos = static_cast<int>(mokz::KanaUtils::countUtf8Chars(e.pausedPreedit));
-                    e.pausedLeft.clear();
-                    e.pausedRight.clear();
                     (void)e.session->reset();
-                } else if (!e.pausedLeft.empty() || !e.pausedRight.empty()) {
-                    e.pausedPreedit = truncatePausedPreedit(e.pausedLeft + e.pausedRight);
-                    e.pausedCharPos = static_cast<int>(mokz::KanaUtils::countUtf8Chars(e.pausedPreedit));
-                    e.pausedLeft.clear();
-                    e.pausedRight.clear();
                 }
             }
             if (!e.pausedPreedit.empty()) {

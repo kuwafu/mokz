@@ -10,7 +10,6 @@
 #include "mokz/session/left_context.hpp"
 #include "mokz/session/session_types.hpp"
 #include <memory>
-#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -54,17 +53,27 @@ public:
     void exitTempAsciiMode();
 
     // handleKeyEvent(ev) を呼んだ場合に consumed == true となるかを、状態を一切変更せずに判定する。
-    // TSF の ITfKeyEventSink::OnTestKeyDown（TEST_KEY_EVENT）用。handleKeyEvent の分岐と厳密に一致させること。
+    // TSF の ITfKeyEventSink::OnTestKeyDown（TEST_KEY_EVENT）用。resolveKeyAction() の単一判定を共有する。
     bool wouldConsume(const KeyEvent& ev) const noexcept;
+
+    // 学習履歴パージ対象キー判定（MokzSession / Windows Server 共通単一ソース）
+    static bool isPurgeKeyEvent(const KeyEvent& ev) noexcept {
+        return (ev.hasShift() && ev.code == KeyCode::Delete) ||
+               (ev.hasShift() && ev.code == KeyCode::BackSpace) ||
+               (ev.hasCtrl() && ev.code == KeyCode::PrintableAscii &&
+                (ev.ascii == 'd' || ev.ascii == 'D'));
+    }
 
     bool hasComposition() const noexcept;
     ImeMode mode() const noexcept { return currentMode_; }
     int charPos() const noexcept { return charPos_; }
-    int cursorCharPos() const noexcept { return cursor_char_pos_; }
-    bool isCharCaretMode() const noexcept { return charCaretMode_; }
+    int cursorCharPos() const noexcept;
+    bool isCharCaretMode() const noexcept {
+        return currentMode_ == ImeMode::CONVERT_STAGE2 && showCandidatePopup_;
+    }
     int activeSegmentIndex() const noexcept { return focusedSegmentIndex_; }
     bool tempAsciiMode() const noexcept { return tempAsciiMode_; }
-    bool lastCommitWasAsciiSpace() const noexcept { return lastCommitWasAsciiSpace_; }
+    bool lastCommitWasAsciiSpace() const noexcept { return false; }
     InputIntent currentInputIntent() const;
     bool singleKanjiExpanded() const noexcept { return singleKanjiExpanded_; }
     bool isGridColumnNavigationActive() const noexcept;
@@ -77,13 +86,88 @@ public:
     hp_ime::LeftContextView leftContextView() const noexcept {
         return leftContext_.makeView(&runtime_.stage1());
     }
-    void clearLeftContext() noexcept { leftContext_.clear(); }
     void appendLeftContextForTest(std::string_view utf8) noexcept {
         leftContext_.appendCommitted(utf8, &runtime_.stage1());
     }
     SessionOutput snapshot(bool consumed = false, std::string committedText = {}) const;
 
 private:
+    enum class KeyActionKind : uint8_t {
+        PassThrough = 0,
+        IdleEnterClearContext,
+        FnConvert,
+
+        // INPUTTING / IDLE
+        InputtingPurge,
+        InputtingBackSpace,
+        InputtingDelete,
+        InputtingMoveCaret,
+        InputtingTempAsciiSpace,
+        InputtingTempAsciiEnter,
+        InputtingTempAsciiEscape,
+        InputtingTempAsciiShiftUpper,
+        InputtingTempAsciiPrintable,
+        InputtingDigitSelect,
+        InputtingEnterStage1Tab,
+        InputtingEnterStage1DownOrPageDown,
+        IdleSpace,
+        InputtingStartConversion,
+        InputtingEnter,
+        InputtingEscape,
+        InputtingShiftUpper,
+        InputtingPrintable,
+
+        // CONVERT_STAGE1
+        Stage1Purge,
+        Stage1DigitSelect,
+        Stage1PageMove,
+        Stage1BackSpace,
+        Stage1StartConversion,
+        Stage1NextCandidate,
+        Stage1PrevCandidate,
+        Stage1GridMove,
+        Stage1Commit,
+        Stage1Escape,
+        Stage1ShiftUpper,
+        Stage1PrintableCommitAndStart,
+
+        // CONVERT_STAGE2
+        Stage2Purge,
+        Stage2DigitSelect,
+        Stage2PageMove,
+        Stage2BackSpace,
+        Stage2Delete,
+        Stage2ResizeSegment,
+        Stage2HorizontalMove,
+        Stage2NextCandidate,
+        Stage2PrevCandidate,
+        Stage2Enter,
+        Stage2Escape,
+        Stage2ShiftUpper,
+        Stage2PrintableCommitAndStart,
+    };
+
+    struct ResolvedKeyAction {
+        KeyActionKind kind               = KeyActionKind::PassThrough;
+        FnKey         fnKey              = FnKey::None;
+        char          shiftUppercaseChar = 0;
+        int           digitSelectIndex   = -1;
+
+        bool consumed() const noexcept {
+            return kind != KeyActionKind::PassThrough &&
+                   kind != KeyActionKind::IdleEnterClearContext;
+        }
+    };
+
+    ResolvedKeyAction resolveKeyAction(const KeyEvent& ev) const noexcept;
+    SessionOutput handleFnKey(FnKey fnKey);
+    SessionOutput handleTempAsciiKey(const KeyEvent& ev, const ResolvedKeyAction& action);
+    SessionOutput handleInputtingKey(const KeyEvent& ev, const ResolvedKeyAction& action);
+    SessionOutput handleStage1Key(const KeyEvent& ev, const ResolvedKeyAction& action);
+    SessionOutput handleStage2Key(const KeyEvent& ev, const ResolvedKeyAction& action);
+    void resizeFocusedSegmentInStage2(bool expand);
+    void cancelSingleKanjiOrGammaInStage2();
+
     std::string makeDisplayedTextForCommit() const;
     std::string makeRawInputtingDisplayText() const;
     std::string makeInputtingDisplayText() const;
@@ -106,9 +190,7 @@ private:
     bool tryPromotePrecedingAsciiPunctuation(char nextAscii);
     void reabsorbTrailingRomajiPrefix();
     void updateInputtingSuggestions();
-    void syncForcedBoundaries();
     int totalConvertedChars() const noexcept;
-    void syncCaretToCompositionEnd() noexcept;
     void saveGammaBackup();
     void clearGammaBackup();
     bool restoreGammaBackup();
@@ -118,10 +200,6 @@ private:
     bool tryMoveGammaGridColumn(bool moveRight);
     void deleteTrailingCharInBeta();
     void closeGammaPopupToBeta(int segmentDelta);
-    int segmentIndexForCursorPos(int cursorPos) const noexcept;
-    void syncCursorAfterCandidateChange(int prevTotalConv) noexcept;
-    void syncFocusedSegmentFromCursor(bool rebuildCandidates);
-    void prepareEnterPhase3AtEnd();
     void reconvertInStage2();
     void resegmentFromFocused(int chosenCharLen, const std::string& chosenWord);
     void buildSegmentCandidateList(bool showPopup);
@@ -140,16 +218,12 @@ private:
     DualInputBuffer   dualBuffer_;
     LeftContextBuffer leftContext_;
 
-    bool segmentEdited_       = false;
     bool showCandidatePopup_  = false;
-    bool charCaretMode_       = false;
-    bool tempAsciiMode_           = false;
-    bool lastCommitWasAsciiSpace_ = false;
-    bool stage1FromPending_       = false;
-    bool singleKanjiExpanded_     = false;
-    bool betaTailDeleted_         = false;
+    bool tempAsciiMode_       = false;
+    bool stage1FromPending_   = false;
+    bool singleKanjiExpanded_ = false;
+    bool betaTailDeleted_     = false;
     int  charPos_             = 0;
-    int  cursor_char_pos_     = 0;
     int  selectedIndex_       = 0;
     int  focusedSegmentIndex_ = 0;
 
@@ -157,12 +231,9 @@ private:
     std::string                 currentPreedit_;
     std::string                 preSingleKanjiWord_;
     std::vector<ViterbiSegment> currentSegments_;
-    std::set<int>               forcedBoundaries_;
-    bool                        hasGammaBackup_              = false;
-    bool                        gammaBackupSegmentEdited_    = false;
-    int                         gammaBackupFocusedIndex_     = 0;
+    bool                        hasGammaBackup_          = false;
+    int                         gammaBackupFocusedIndex_ = 0;
     std::vector<ViterbiSegment> gammaBackupSegments_;
-    std::set<int>               gammaBackupForcedBoundaries_;
     ImeMode                     currentMode_ = ImeMode::INPUTTING;
     std::vector<CandidateEntry> currentCandidates_;
 };

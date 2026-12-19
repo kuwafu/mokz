@@ -472,14 +472,12 @@ public:
         const std::string& rawInput,
         const std::vector<ViterbiSegment>& currentSegments,
         int focusedSegmentIndex,
-        bool segmentEdited,
         std::vector<CandidateEntry>& outEntries,
         const DualBufferView* dualView = nullptr,
         const hp_ime::LeftContextView* leftCtx = nullptr)
     {
         (void)currentPreedit;
         (void)rawInput;
-        (void)segmentEdited;
         outEntries.clear();
         if (currentSegments.empty()) return;
 
@@ -806,10 +804,11 @@ public:
         const DualBufferView* dualView = nullptr,
         const hp_ime::LeftContextView* leftCtx = nullptr)
     {
+        (void)segmentEdited;
         std::vector<CandidateEntry> entries;
         buildConversionCandidatesDynamic(
             runtime, ws, currentPreedit, rawInput, currentSegments,
-            focusedSegmentIndex, segmentEdited, entries, dualView, leftCtx);
+            focusedSegmentIndex, entries, dualView, leftCtx);
         outCandidates.clear();
         outCandidateCharLengths.clear();
         outIsWhole.clear();
