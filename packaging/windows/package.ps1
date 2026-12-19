@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "2.0.3",
+    [string]$Version = "2.1.0",
     [string]$X64BuildDir = "build\win-x64",
     [string]$X86BuildDir = "build\win-x86",
     [string]$DataDir = "",
