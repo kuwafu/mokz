@@ -5,70 +5,16 @@
 
 $ErrorActionPreference = "Stop"
 
+$helperPath = Join-Path $PSScriptRoot "mokz_deploy_helpers.ps1"
+if (-not (Test-Path -LiteralPath $helperPath)) {
+    throw "必須ヘルパースクリプトが見つかりません: $helperPath"
+}
+. $helperPath
+
 function Wait-ExitPause {
     if ($PauseOnExit) {
         Write-Host ""
         Read-Host "Enter キーを押すとウィンドウを閉じます" | Out-Null
-    }
-}
-
-function Test-IsAdministrator {
-    $identity  = [Security.Principal.WindowsIdentity]::GetCurrent()
-    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
-    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-}
-
-function Stop-MokzServer {
-    param([string[]]$CliCandidates)
-
-    foreach ($cli in $CliCandidates) {
-        if ($cli -and (Test-Path -LiteralPath $cli)) {
-            try {
-                & $cli --shutdown --no-autostart 2>$null | Out-Null
-            } catch {
-            }
-            break
-        }
-    }
-
-    $deadline = (Get-Date).AddSeconds(5)
-    while ((Get-Date) -lt $deadline) {
-        $procs = Get-Process -Name "mokz_server" -ErrorAction SilentlyContinue
-        if (-not $procs) { break }
-        Start-Sleep -Milliseconds 250
-    }
-
-    $remaining = Get-Process -Name "mokz_server" -ErrorAction SilentlyContinue
-    if ($remaining) {
-        $remaining | Stop-Process -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Milliseconds 500
-    }
-}
-
-function Copy-FileHandlingLock {
-    param(
-        [string]$Source,
-        [string]$Destination,
-        [ref]$HadLockedReplace
-    )
-
-    if (-not (Test-Path -LiteralPath $Source)) {
-        throw "必須ファイルが見つかりません: $Source"
-    }
-
-    try {
-        Copy-Item -LiteralPath $Source -Destination $Destination -Force -ErrorAction Stop
-    } catch {
-        if (Test-Path -LiteralPath $Destination) {
-            $ts = Get-Date -Format "yyyyMMddHHmmss"
-            $backup = "$Destination.old.$ts"
-            Move-Item -LiteralPath $Destination -Destination $backup -Force -ErrorAction Stop
-            Copy-Item -LiteralPath $Source -Destination $Destination -Force -ErrorAction Stop
-            $HadLockedReplace.Value = $true
-            Write-Host "  [補足] 使用中の旧ファイルを退避して差し替えました: $(Split-Path -Leaf $Destination)" -ForegroundColor Yellow
-        } else {
-            throw
-        }
     }
 }
 
@@ -110,8 +56,8 @@ function Set-MokzDefaultInputMethod {
 
 $exitCode = 0
 try {
-    if (-not (Test-IsAdministrator)) {
-        throw "管理者権限が必要です。install.bat を実行するか、管理者 PowerShell から実行してください。"
+    if (-not (Test-MokzIsAdministrator)) {
+        throw "管理者権限が必要です（配置先: $InstallDir）。install.bat を実行するか、管理者として起動した PowerShell から実行してください。"
     }
 
     $srcBinDir = $PSScriptRoot
@@ -125,33 +71,60 @@ try {
     Get-ChildItem -LiteralPath $srcBinDir -Recurse -File -ErrorAction SilentlyContinue |
         Unblock-File -ErrorAction SilentlyContinue
 
-    Write-Host "=== Mokz Japanese IME for Windows インストール ===" -ForegroundColor Cyan
+    $isUpgrade = (Test-Path -LiteralPath (Join-Path $InstallDir "mokz_server.exe")) -or
+                 (Test-Path -LiteralPath (Join-Path $InstallDir "mokz_tsf_x64.dll"))
+
+    if ($isUpgrade) {
+        Write-Host "=== Mokz Japanese IME for Windows 更新インストール ===" -ForegroundColor Cyan
+    } else {
+        Write-Host "=== Mokz Japanese IME for Windows インストール ===" -ForegroundColor Cyan
+    }
     Write-Host "インストール先: $InstallDir"
 
     Write-Host "[1/7] 稼働中の変換サーバーを停止しています..."
-    Stop-MokzServer -CliCandidates @(
-        (Join-Path $InstallDir "mokz_ipc_cli.exe"),
-        (Join-Path $srcBinDir "mokz_ipc_cli.exe")
-    )
+    $stopResult = Stop-MokzServerSafely `
+        -CliCandidates @(
+            (Join-Path $InstallDir "mokz_ipc_cli.exe"),
+            (Join-Path $srcBinDir "mokz_ipc_cli.exe")
+        ) `
+        -InstallDir $InstallDir
 
-    Write-Host "[2/7] 実行ファイルおよび TSF DLL を配置しています..."
+    if (-not $stopResult.Success) {
+        throw "既存の mokz_server.exe (PID: $($stopResult.RemainingPids -join ', ')) を停止できませんでした。タスク マネージャーで終了してから再実行してください。"
+    }
+    if ($stopResult.InitialCount -gt 0) {
+        if ($stopResult.UsedForceKill) {
+            Write-Host "  旧 mokz_server.exe を強制終了フォールバックで停止しました（IPC バージョン差異・応答不能含む）。" -ForegroundColor Yellow
+        } else {
+            Write-Host "  旧 mokz_server.exe を正常終了（ShutdownServer）しました。" -ForegroundColor Green
+        }
+    }
+
+    Write-Host "[2/7] 実行ファイルおよび TSF DLL をセットで安全差し替えしています..."
     $destDataDir = Join-Path $InstallDir "data"
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     New-Item -ItemType Directory -Path $destDataDir -Force | Out-Null
 
-    # 過去の差し替えで残った使用終了済み .old.* ファイルを掃除
-    Get-ChildItem -LiteralPath $InstallDir -Filter "*.old.*" -ErrorAction SilentlyContinue | ForEach-Object {
-        Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+    # mokz_server.exe と TSF DLL (x64/x86) および CLI を同一セットでトランザクション風に更新し、
+    # 途中失敗時は旧バイナリへロールバックして IPC v1/v2 混在を防ぐ。
+    $binaryPairs = @(
+        @{ Source = (Join-Path $srcBinDir "mokz_server.exe");  Destination = (Join-Path $InstallDir "mokz_server.exe");  Required = $true },
+        @{ Source = (Join-Path $srcBinDir "mokz_tsf_x64.dll"); Destination = (Join-Path $InstallDir "mokz_tsf_x64.dll"); Required = $true },
+        @{ Source = (Join-Path $srcBinDir "mokz_tsf_x86.dll"); Destination = (Join-Path $InstallDir "mokz_tsf_x86.dll"); Required = $true },
+        @{ Source = (Join-Path $srcBinDir "mokz_ipc_cli.exe"); Destination = (Join-Path $InstallDir "mokz_ipc_cli.exe"); Required = $true }
+    )
+    $swapResult = Invoke-MokzAtomicBinarySwap `
+        -FilePairs $binaryPairs `
+        -TargetDir $InstallDir `
+        -ScheduleDeleteOnRebootForLocked
+    $hadLocked = $swapResult.HadLockedReplace
+    if ($hadLocked) {
+        foreach ($lockedPath in $swapResult.LockedBackups) {
+            Write-Host "  [補足] 使用中の旧ファイルを退避して差し替えました: $(Split-Path -Leaf $lockedPath)" -ForegroundColor Yellow
+        }
     }
 
-    $hadLocked = $false
-    foreach ($file in @("mokz_server.exe", "mokz_tsf_x64.dll", "mokz_tsf_x86.dll", "mokz_ipc_cli.exe")) {
-        Copy-FileHandlingLock `
-            -Source (Join-Path $srcBinDir $file) `
-            -Destination (Join-Path $InstallDir $file) `
-            -HadLockedReplace ([ref]$hadLocked)
-    }
-    foreach ($optFile in @("uninstall.ps1", "LICENSE", "THIRD_PARTY_LICENSES.md")) {
+    foreach ($optFile in @("mokz_deploy_helpers.ps1", "uninstall.ps1", "LICENSE", "THIRD_PARTY_LICENSES.md")) {
         $optSrc = Join-Path $srcBinDir $optFile
         if (Test-Path -LiteralPath $optSrc) {
             Copy-Item -LiteralPath $optSrc -Destination (Join-Path $InstallDir $optFile) -Force
@@ -218,10 +191,10 @@ try {
     try {
         # explorer.exe 経由でユーザーの通常権限 (Medium IL) セッションとして起動を試行
         Start-Process -FilePath "explorer.exe" -ArgumentList "`"$serverExe`"" | Out-Null
-        for ($i = 0; $i -lt 12; $i++) {
-            Start-Sleep -Milliseconds 250
-            & $cliExe --ping --no-autostart 2>$null | Out-Null
-            if ($LASTEXITCODE -eq 0) {
+        for ($i = 0; $i -lt $script:MokzServerStartPingRetries; $i++) {
+            Start-Sleep -Milliseconds $script:MokzServerStartPingIntervalMs
+            $pingRc = Invoke-MokzCliWithTimeout -CliPath $cliExe -Arguments "--ping --no-autostart" -TimeoutMs $script:MokzGracefulCliTimeoutMs
+            if ($pingRc -eq 0) {
                 $started = $true
                 break
             }
@@ -231,10 +204,10 @@ try {
 
     if (-not $started) {
         Start-Process -FilePath $serverExe | Out-Null
-        for ($i = 0; $i -lt 12; $i++) {
-            Start-Sleep -Milliseconds 250
-            & $cliExe --ping --no-autostart 2>$null | Out-Null
-            if ($LASTEXITCODE -eq 0) {
+        for ($i = 0; $i -lt $script:MokzServerStartPingRetries; $i++) {
+            Start-Sleep -Milliseconds $script:MokzServerStartPingIntervalMs
+            $pingRc = Invoke-MokzCliWithTimeout -CliPath $cliExe -Arguments "--ping --no-autostart" -TimeoutMs $script:MokzGracefulCliTimeoutMs
+            if ($pingRc -eq 0) {
                 $started = $true
                 break
             }
@@ -242,9 +215,13 @@ try {
     }
 
     Write-Host ""
-    Write-Host "インストールが完了しました！" -ForegroundColor Green
+    if ($isUpgrade) {
+        Write-Host "更新インストールが完了しました！" -ForegroundColor Green
+    } else {
+        Write-Host "インストールが完了しました！" -ForegroundColor Green
+    }
     if ($started) {
-        Write-Host "  変換サーバー起動確認: OK" -ForegroundColor Green
+        Write-Host "  新変換サーバー起動確認: OK" -ForegroundColor Green
     } else {
         Write-Host "  変換サーバーは初回入力時または次回サインイン時に自動起動します。" -ForegroundColor Yellow
     }
@@ -253,8 +230,9 @@ try {
     } else {
         Write-Host "  タスクバーの言語切替または Win + Space で「Mokz Japanese IME」を選択してください。"
     }
-    if ($hadLocked) {
-        Write-Host "  ※ インストール前から起動していたアプリに最新 DLL を反映するには、該当アプリを再起動してください。" -ForegroundColor Yellow
+    if ($hadLocked -or $isUpgrade) {
+        Write-Host "  ※ 更新前から起動していたアプリ（Explorer / ブラウザ / メモ帳等）が旧 DLL をメモリ上に保持している場合があります。" -ForegroundColor Yellow
+        Write-Host "     最新 DLL を反映するには、該当アプリを再起動するか Windows から一度サインアウトして再サインインしてください。" -ForegroundColor Yellow
     }
 } catch {
     $exitCode = 1

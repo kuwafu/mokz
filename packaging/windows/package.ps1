@@ -90,8 +90,9 @@ try {
     Copy-Item -LiteralPath $tsfX64Dll -Destination (Join-Path $stageBinDir "mokz_tsf_x64.dll") -Force
     Copy-Item -LiteralPath $tsfX86Dll -Destination (Join-Path $stageBinDir "mokz_tsf_x86.dll") -Force
     Copy-Item -LiteralPath $cliExe    -Destination (Join-Path $stageBinDir "mokz_ipc_cli.exe") -Force
-    Copy-Item -LiteralPath (Join-Path $scriptDir "install.ps1")   -Destination (Join-Path $stageBinDir "install.ps1")   -Force
-    Copy-Item -LiteralPath (Join-Path $scriptDir "uninstall.ps1") -Destination (Join-Path $stageBinDir "uninstall.ps1") -Force
+    Copy-Item -LiteralPath (Join-Path $scriptDir "mokz_deploy_helpers.ps1") -Destination (Join-Path $stageBinDir "mokz_deploy_helpers.ps1") -Force
+    Copy-Item -LiteralPath (Join-Path $scriptDir "install.ps1")             -Destination (Join-Path $stageBinDir "install.ps1")             -Force
+    Copy-Item -LiteralPath (Join-Path $scriptDir "uninstall.ps1")           -Destination (Join-Path $stageBinDir "uninstall.ps1")           -Force
 
     foreach ($lic in @("LICENSE", "THIRD_PARTY_LICENSES.md")) {
         $licPath = Join-Path $repoRoot $lic
