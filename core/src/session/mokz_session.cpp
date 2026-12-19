@@ -60,80 +60,93 @@ void appendRawInputBounded(std::string& rawInput, char c) {
 
 } // namespace
 
-MokzSession::MokzSession(EngineRuntime& runtime)
+MokzSession::MokzSession(EngineRuntime& runtime, FrontendCapabilities capabilities)
     : runtime_(runtime),
       ownedWorkspace_(std::make_unique<EngineWorkspace>()),
-      workspace_(*ownedWorkspace_) {}
+      workspace_(*ownedWorkspace_),
+      capabilities_(capabilities.normalized()) {}
 
-MokzSession::MokzSession(EngineRuntime& runtime, EngineWorkspace& externalWorkspace)
+MokzSession::MokzSession(EngineRuntime& runtime,
+                         EngineWorkspace& externalWorkspace,
+                         FrontendCapabilities capabilities)
     : runtime_(runtime),
       ownedWorkspace_(),
-      workspace_(externalWorkspace) {}
+      workspace_(externalWorkspace),
+      capabilities_(capabilities.normalized()) {}
 
 bool MokzSession::hasComposition() const noexcept {
     return !currentPreedit_.empty() || !romajiConverter_.pending().empty() || !currentSegments_.empty();
 }
 
 bool MokzSession::isCurrentSelectionWhole() const noexcept {
-    if (selectedIndex_ >= 0 && selectedIndex_ < static_cast<int>(currentCandidateIsWhole_.size())) {
-        return currentCandidateIsWhole_[static_cast<size_t>(selectedIndex_)];
+    if (selectedIndex_ >= 0 && selectedIndex_ < static_cast<int>(currentCandidates_.size())) {
+        return currentCandidates_[static_cast<size_t>(selectedIndex_)].isWhole;
     }
     return false;
 }
 
 bool MokzSession::isSingleKanjiTriggerIndex(int idx) const noexcept {
     if (singleKanjiExpanded_) return false;
-    if (idx < 0 || idx >= static_cast<int>(currentSegmentCandidates_.size())) return false;
-    return currentSegmentCandidates_[static_cast<size_t>(idx)] == CandidateBuilder::kSingleKanjiTriggerLabel;
+    if (idx < 0 || idx >= static_cast<int>(currentCandidates_.size())) return false;
+    return currentCandidates_[static_cast<size_t>(idx)].kind == CandidateKind::ExpandSingleKanji;
 }
 
 bool MokzSession::isReconvertJapaneseTriggerIndex(int idx) const noexcept {
-    if (idx < 0 || idx >= static_cast<int>(currentSegmentCandidates_.size())) return false;
-    return currentSegmentCandidates_[static_cast<size_t>(idx)] == CandidateBuilder::kReconvertJapaneseTriggerLabel;
+    if (idx < 0 || idx >= static_cast<int>(currentCandidates_.size())) return false;
+    return currentCandidates_[static_cast<size_t>(idx)].kind == CandidateKind::ReconvertJapanese;
 }
 
 bool MokzSession::isActionTriggerIndex(int idx) const noexcept {
-    return isSingleKanjiTriggerIndex(idx) || isReconvertJapaneseTriggerIndex(idx);
+    if (idx < 0 || idx >= static_cast<int>(currentCandidates_.size())) return false;
+    return currentCandidates_[static_cast<size_t>(idx)].isAction();
+}
+
+int MokzSession::findNormalCandidateIndex(std::string_view text) const noexcept {
+    for (size_t i = 0; i < currentCandidates_.size(); ++i) {
+        if (currentCandidates_[i].kind == CandidateKind::Normal &&
+            currentCandidates_[i].text == text) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
 }
 
 bool MokzSession::isGridColumnNavigationActive() const noexcept {
-    // 表示側 (computeCandidateGridLayout / isCandidateGridExpanded) と完全一致する判定条件:
-    // 候補ポップアップが表示中かつ総候補数が 1 列 (9 件) を超えており、
-    // 2 列目以降へ進んでいるか「単漢字...」展開中の場合に複数列グリッド列移動を有効化する。
-    const int count = static_cast<int>(currentSegmentCandidates_.size());
-    if (!showCandidatePopup_ || count <= CANDIDATE_PAGE_SIZE) {
+    // A-1: フロントエンド能力 (supportsGridNavigation / pageSize / maxGridCols) に基づき判定する。
+    // Fcitx5 / IBus などの 1 列リスト UI では常に false とし、Left/Right で即前後文節へ直接移行する。
+    if (!capabilities_.supportsGridNavigation || capabilities_.maxGridCols <= kSingleColumnGridMaxCols) {
+        return false;
+    }
+    const int count = static_cast<int>(currentCandidates_.size());
+    if (!showCandidatePopup_ || count <= capabilities_.pageSize) {
         return false;
     }
     if (singleKanjiExpanded_) {
         return true;
     }
     const int sel = std::clamp(selectedIndex_, 0, count - 1);
-    return sel >= CANDIDATE_PAGE_SIZE;
+    return sel >= capabilities_.pageSize;
 }
 
 bool MokzSession::expandSingleKanjiCandidates() {
     if (currentSegments_.empty()) return false;
     const int prevTotalConv = totalConvertedChars();
-    std::vector<std::string> expanded;
-    std::vector<int>         lengths;
-    std::vector<bool>        wholes;
+    std::vector<CandidateEntry> expanded;
     const DualBufferView dualView = dualBufferView();
     CandidateBuilder::buildSingleKanjiCandidates(
         runtime_, workspace_, currentSegments_, focusedSegmentIndex_,
-        expanded, lengths, wholes, &dualView);
+        expanded, &dualView);
     if (expanded.empty()) return false;
 
-    currentSegmentCandidates_ = std::move(expanded);
-    candidateCharLengths_     = std::move(lengths);
-    currentCandidateIsWhole_  = std::move(wholes);
-    singleKanjiExpanded_      = true;
-    selectedIndex_            = 0;
-    showCandidatePopup_       = true;
-    charCaretMode_            = true;
+    currentCandidates_   = std::move(expanded);
+    singleKanjiExpanded_ = true;
+    selectedIndex_       = 0;
+    showCandidatePopup_  = true;
+    charCaretMode_       = true;
     if (focusedSegmentIndex_ >= 0 &&
         focusedSegmentIndex_ < static_cast<int>(currentSegments_.size())) {
         preSingleKanjiWord_ = currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].word;
-        currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].word = currentSegmentCandidates_[0];
+        currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].word = currentCandidates_[0].text;
         currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].candidateIndex = 0;
     }
     syncCursorAfterCandidateChange(prevTotalConv);
@@ -328,9 +341,9 @@ bool MokzSession::reconvertFocusedSegmentAsJapanese() {
 
     selectedIndex_ = 0;
     buildSegmentCandidateList(charCaretMode_);
-    if (!currentSegmentCandidates_.empty() &&
+    if (!currentCandidates_.empty() &&
         !isActionTriggerIndex(0)) {
-        currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].word           = currentSegmentCandidates_[0];
+        currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].word           = currentCandidates_[0].text;
         currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].candidateIndex = 0;
     }
     syncCursorAfterCandidateChange(prevTotalConv);
@@ -635,13 +648,11 @@ void MokzSession::reabsorbTrailingRomajiPrefix() {
 std::string MokzSession::makeDisplayedTextForCommit() const {
     std::string display;
     const bool hasSelectedCandidate =
-        !currentSegmentCandidates_.empty() && selectedIndex_ >= 0 &&
-        selectedIndex_ < static_cast<int>(currentSegmentCandidates_.size());
-    std::string chosen =
-        hasSelectedCandidate ? currentSegmentCandidates_[static_cast<size_t>(selectedIndex_)] : std::string();
-    if (CandidateBuilder::isActionTriggerLabel(chosen)) {
-        chosen.clear();
-    }
+        !currentCandidates_.empty() && selectedIndex_ >= 0 &&
+        selectedIndex_ < static_cast<int>(currentCandidates_.size()) &&
+        !currentCandidates_[static_cast<size_t>(selectedIndex_)].isAction();
+    const std::string& chosen =
+        hasSelectedCandidate ? currentCandidates_[static_cast<size_t>(selectedIndex_)].text : std::string();
 
     if (currentMode_ == ImeMode::INPUTTING) {
         display = makeInputtingDisplayText();
@@ -698,9 +709,9 @@ SessionOutput MokzSession::snapshot(bool consumed, std::string committedText) co
             out.preeditSegments.push_back({display, PreeditStyle::Underline});
         }
     } else if (currentMode_ == ImeMode::CONVERT_STAGE1) {
-        if (!currentSegmentCandidates_.empty()) {
-            const int idx = std::clamp(selectedIndex_, 0, static_cast<int>(currentSegmentCandidates_.size()) - 1);
-            const std::string& chosen = currentSegmentCandidates_[static_cast<size_t>(idx)];
+        if (!currentCandidates_.empty()) {
+            const int idx = std::clamp(selectedIndex_, 0, static_cast<int>(currentCandidates_.size()) - 1);
+            const std::string& chosen = currentCandidates_[static_cast<size_t>(idx)].text;
             out.charPos           = static_cast<int>(KanaUtils::countUtf8Chars(chosen));
             out.preeditCursorByte = static_cast<int>(chosen.size());
             out.preeditSegments.push_back({chosen, PreeditStyle::Highlight});
@@ -718,13 +729,11 @@ SessionOutput MokzSession::snapshot(bool consumed, std::string committedText) co
         // 状態 β（候補窓非表示）・状態 γ（候補窓表示）の双方で常にコンポジション全体の末尾（一番右端）へ配置する。
         // 選択中の文節 (focusedSegmentIndex_) は Highlight 属性のみで強調表示する。
         std::string chosen;
-        if (!currentSegmentCandidates_.empty() &&
+        if (!currentCandidates_.empty() &&
             selectedIndex_ >= 0 &&
-            selectedIndex_ < static_cast<int>(currentSegmentCandidates_.size())) {
-            chosen = currentSegmentCandidates_[static_cast<size_t>(selectedIndex_)];
-            if (CandidateBuilder::isActionTriggerLabel(chosen)) {
-                chosen.clear();
-            }
+            selectedIndex_ < static_cast<int>(currentCandidates_.size()) &&
+            !currentCandidates_[static_cast<size_t>(selectedIndex_)].isAction()) {
+            chosen = currentCandidates_[static_cast<size_t>(selectedIndex_)].text;
         }
 
         out.activeSegmentIndex = currentSegments_.empty()
@@ -755,12 +764,17 @@ SessionOutput MokzSession::snapshot(bool consumed, std::string committedText) co
         out.preeditCursorByte = static_cast<int>(fullConverted.size());
     }
 
-    out.candidates.pageSize = CANDIDATE_PAGE_SIZE;
-    if (showCandidatePopup_ && !currentSegmentCandidates_.empty()) {
+    out.candidates.pageSize = capabilities_.pageSize;
+    if (showCandidatePopup_ && !currentCandidates_.empty()) {
         out.candidates.visible       = true;
         out.candidates.selectedIndex = std::clamp(
-            selectedIndex_, 0, static_cast<int>(currentSegmentCandidates_.size()) - 1);
-        out.candidates.items         = currentSegmentCandidates_;
+            selectedIndex_, 0, static_cast<int>(currentCandidates_.size()) - 1);
+        out.candidates.items.reserve(currentCandidates_.size());
+        out.candidates.itemKinds.reserve(currentCandidates_.size());
+        for (const auto& entry : currentCandidates_) {
+            out.candidates.items.push_back(entry.text);
+            out.candidates.itemKinds.push_back(entry.kind);
+        }
     } else {
         out.candidates.visible       = false;
         out.candidates.selectedIndex = 0;
@@ -772,8 +786,7 @@ SessionOutput MokzSession::snapshot(bool consumed, std::string committedText) co
 void MokzSession::updateInputtingSuggestions() {
     const std::string display = makeInputtingDisplayText();
     if (display.empty()) {
-        currentSegmentCandidates_.clear();
-        currentCandidateIsWhole_.clear();
+        currentCandidates_.clear();
         showCandidatePopup_ = false;
         selectedIndex_      = 0;
         return;
@@ -800,10 +813,10 @@ void MokzSession::updateInputtingSuggestions() {
     const hp_ime::LeftContextView leftCtx = leftContextView();
     CandidateBuilder::buildInputtingSuggestions(
         runtime_, workspace_, evalYomi, expandedPrefixes, rawInput_, forcedBoundaries_,
-        currentSegmentCandidates_, currentCandidateIsWhole_, dualPtr, &leftCtx);
+        currentCandidates_, dualPtr, &leftCtx);
 
     selectedIndex_      = 0;
-    showCandidatePopup_ = !currentSegmentCandidates_.empty();
+    showCandidatePopup_ = !currentCandidates_.empty();
 }
 
 void MokzSession::syncForcedBoundaries() {
@@ -866,23 +879,21 @@ bool MokzSession::restoreGammaBackup() {
 }
 
 void MokzSession::applySelectedCandidateToFocused() {
-    if (currentSegments_.empty() || currentSegmentCandidates_.empty()) return;
+    if (currentSegments_.empty() || currentCandidates_.empty()) return;
     if (selectedIndex_ < 0 ||
-        selectedIndex_ >= static_cast<int>(currentSegmentCandidates_.size())) {
+        selectedIndex_ >= static_cast<int>(currentCandidates_.size())) {
         return;
     }
     if (isActionTriggerIndex(selectedIndex_)) return;
 
     focusedSegmentIndex_ = std::clamp(
         focusedSegmentIndex_, 0, static_cast<int>(currentSegments_.size()) - 1);
-    if (selectedIndex_ < static_cast<int>(candidateCharLengths_.size())) {
+    const auto& chosen = currentCandidates_[static_cast<size_t>(selectedIndex_)];
+    if (chosen.charLength > 0) {
         segmentEdited_ = true;
-        resegmentFromFocused(
-            candidateCharLengths_[static_cast<size_t>(selectedIndex_)],
-            currentSegmentCandidates_[static_cast<size_t>(selectedIndex_)]);
+        resegmentFromFocused(chosen.charLength, chosen.text);
     } else {
-        currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].word =
-            currentSegmentCandidates_[static_cast<size_t>(selectedIndex_)];
+        currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].word = chosen.text;
     }
     if (focusedSegmentIndex_ >= 0 &&
         focusedSegmentIndex_ < static_cast<int>(currentSegments_.size())) {
@@ -906,52 +917,53 @@ void MokzSession::enterGammaPopup() {
     const std::string savedWord = targetSeg.word;
     selectedIndex_ = 0;
     buildSegmentCandidateList(/*showPopup=*/true);
-    auto it = std::find(currentSegmentCandidates_.begin(), currentSegmentCandidates_.end(), savedWord);
-    if (it != currentSegmentCandidates_.end()) {
-        selectedIndex_ = static_cast<int>(it - currentSegmentCandidates_.begin());
-    } else if (!currentSegmentCandidates_.empty()) {
+    const int matchIdx = findNormalCandidateIndex(savedWord);
+    if (matchIdx >= 0) {
+        selectedIndex_ = matchIdx;
+    } else if (!currentCandidates_.empty()) {
         selectedIndex_ = std::clamp(
             targetSeg.candidateIndex, 0,
-            static_cast<int>(currentSegmentCandidates_.size()) - 1);
+            static_cast<int>(currentCandidates_.size()) - 1);
     }
     targetSeg.candidateIndex = selectedIndex_;
-    showCandidatePopup_      = !currentSegmentCandidates_.empty();
+    showCandidatePopup_      = !currentCandidates_.empty();
     charCaretMode_           = showCandidatePopup_;
     syncCaretToCompositionEnd();
 }
 
 void MokzSession::moveGammaCandidateByColumnOrPage(bool moveRight) {
-    if (!currentSegmentCandidates_.empty()) {
-        const int count = static_cast<int>(currentSegmentCandidates_.size());
+    if (!currentCandidates_.empty()) {
+        const int count = static_cast<int>(currentCandidates_.size());
         const int cur   = std::clamp(selectedIndex_, 0, count - 1);
-        const int delta = moveRight ? CANDIDATE_PAGE_SIZE : -CANDIDATE_PAGE_SIZE;
+        const int delta = moveRight ? capabilities_.pageSize : -capabilities_.pageSize;
         selectedIndex_  = std::clamp(cur + delta, 0, count - 1);
         if (!isActionTriggerIndex(selectedIndex_)) {
             applySelectedCandidateToFocused();
         }
     }
-    showCandidatePopup_ = !currentSegmentCandidates_.empty();
+    showCandidatePopup_ = !currentCandidates_.empty();
     charCaretMode_      = showCandidatePopup_;
     syncCaretToCompositionEnd();
 }
 
 bool MokzSession::tryMoveGammaGridColumn(bool moveRight) {
-    // Issue #29: 複数列グリッド表示中（candidate_layout.hpp の computeCandidateGridLayout と完全一致）に限り
+    // Issue #29 / A-1: フロントエンドが複数列グリッドをサポートし実際に展開中である場合に限り
     // グリッド内の左右列移動を行う。1列リスト時および左端列での Left / 右端列での Right は false を返し、
     // 呼び出し側で選択候補反映＋前／次文節への直接移行 (γ -> β) を行う。
     if (!isGridColumnNavigationActive()) {
         return false;
     }
-    const int count = static_cast<int>(currentSegmentCandidates_.size());
+    const int count = static_cast<int>(currentCandidates_.size());
     const int sel   = std::clamp(selectedIndex_, 0, count - 1);
 
-    const int rowsPerCol = CANDIDATE_PAGE_SIZE;
-    const int gridCap    = rowsPerCol * CANDIDATE_GRID_MAX_COLS;
+    const int rowsPerCol = capabilities_.pageSize;
+    const int maxCols    = capabilities_.maxGridCols;
+    const int gridCap    = rowsPerCol * maxCols;
     const int gridIndex  = sel / gridCap;
     const int gridStart  = gridIndex * gridCap;
     const int gridEnd    = std::min(gridStart + gridCap, count);
     const int pageCount  = gridEnd - gridStart;
-    const int cols       = std::min(CANDIDATE_GRID_MAX_COLS, (pageCount + rowsPerCol - 1) / rowsPerCol);
+    const int cols       = std::min(maxCols, (pageCount + rowsPerCol - 1) / rowsPerCol);
     const int localSel   = sel - gridStart;
     const int activeCol  = localSel / rowsPerCol;
 
@@ -970,7 +982,7 @@ bool MokzSession::tryMoveGammaGridColumn(bool moveRight) {
     if (!isActionTriggerIndex(selectedIndex_)) {
         applySelectedCandidateToFocused();
     }
-    showCandidatePopup_ = !currentSegmentCandidates_.empty();
+    showCandidatePopup_ = !currentCandidates_.empty();
     charCaretMode_      = showCandidatePopup_;
     syncCaretToCompositionEnd();
     return true;
@@ -1050,9 +1062,7 @@ void MokzSession::deleteTrailingCharInBeta() {
         return;
     }
 
-    currentSegmentCandidates_.clear();
-    candidateCharLengths_.clear();
-    currentCandidateIsWhole_.clear();
+    currentCandidates_.clear();
     selectedIndex_       = 0;
     focusedSegmentIndex_ = std::clamp(
         focusedSegmentIndex_, 0, static_cast<int>(currentSegments_.size()) - 1);
@@ -1078,7 +1088,7 @@ void MokzSession::closeGammaPopupToBeta(int segmentDelta) {
     focusedSegmentIndex_ = std::clamp(
         focusedSegmentIndex_, 0, static_cast<int>(currentSegments_.size()) - 1);
     if (selectedIndex_ >= 0 &&
-        selectedIndex_ < static_cast<int>(currentSegmentCandidates_.size()) &&
+        selectedIndex_ < static_cast<int>(currentCandidates_.size()) &&
         !isActionTriggerIndex(selectedIndex_)) {
         applySelectedCandidateToFocused();
     }
@@ -1098,17 +1108,17 @@ void MokzSession::closeGammaPopupToBeta(int segmentDelta) {
 
     auto& targetSeg = currentSegments_[static_cast<size_t>(focusedSegmentIndex_)];
     const std::string savedWord = targetSeg.word;
-    if (moved || currentSegmentCandidates_.empty()) {
+    if (moved || currentCandidates_.empty()) {
         selectedIndex_ = 0;
         buildSegmentCandidateList(/*showPopup=*/false);
     }
-    auto it = std::find(currentSegmentCandidates_.begin(), currentSegmentCandidates_.end(), savedWord);
-    if (it != currentSegmentCandidates_.end()) {
-        selectedIndex_ = static_cast<int>(it - currentSegmentCandidates_.begin());
-    } else if (!currentSegmentCandidates_.empty()) {
+    const int matchIdx = findNormalCandidateIndex(savedWord);
+    if (matchIdx >= 0) {
+        selectedIndex_ = matchIdx;
+    } else if (!currentCandidates_.empty()) {
         selectedIndex_ = std::clamp(
             targetSeg.candidateIndex, 0,
-            static_cast<int>(currentSegmentCandidates_.size()) - 1);
+            static_cast<int>(currentCandidates_.size()) - 1);
     }
     targetSeg.candidateIndex = selectedIndex_;
     charPos_                 = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
@@ -1153,13 +1163,13 @@ void MokzSession::syncFocusedSegmentFromCursor(bool rebuildCandidates) {
             const std::string savedWord = targetSeg.word;
             selectedIndex_ = 0;
             buildSegmentCandidateList(charCaretMode_);
-            auto it = std::find(currentSegmentCandidates_.begin(), currentSegmentCandidates_.end(), savedWord);
-            if (it != currentSegmentCandidates_.end()) {
-                selectedIndex_ = static_cast<int>(it - currentSegmentCandidates_.begin());
-            } else if (!currentSegmentCandidates_.empty()) {
+            const int matchIdx = findNormalCandidateIndex(savedWord);
+            if (matchIdx >= 0) {
+                selectedIndex_ = matchIdx;
+            } else if (!currentCandidates_.empty()) {
                 selectedIndex_ = std::clamp(
                     targetSeg.candidateIndex, 0,
-                    static_cast<int>(currentSegmentCandidates_.size()) - 1);
+                    static_cast<int>(currentCandidates_.size()) - 1);
             }
             targetSeg.candidateIndex = selectedIndex_;
         }
@@ -1184,9 +1194,7 @@ void MokzSession::reconvertInStage2() {
 
     if (currentPreedit_.empty()) {
         currentSegments_.clear();
-        currentSegmentCandidates_.clear();
-        currentCandidateIsWhole_.clear();
-        candidateCharLengths_.clear();
+        currentCandidates_.clear();
         focusedSegmentIndex_ = 0;
         currentMode_ = ImeMode::INPUTTING;
         updateInputtingSuggestions();
@@ -1195,9 +1203,7 @@ void MokzSession::reconvertInStage2() {
 
     currentSegments_ = segmentCurrentPreedit();
     if (currentSegments_.empty()) {
-        currentSegmentCandidates_.clear();
-        currentCandidateIsWhole_.clear();
-        candidateCharLengths_.clear();
+        currentCandidates_.clear();
         focusedSegmentIndex_ = 0;
         currentMode_ = ImeMode::INPUTTING;
         updateInputtingSuggestions();
@@ -1319,15 +1325,13 @@ void MokzSession::buildSegmentCandidateList(bool showPopup) {
     CandidateBuilder::buildConversionCandidatesDynamic(
         runtime_, workspace_, currentPreedit_, rawInput_, currentSegments_,
         focusedSegmentIndex_, segmentEdited_,
-        currentSegmentCandidates_, candidateCharLengths_, currentCandidateIsWhole_, &dualView, &leftCtx);
-    showCandidatePopup_ = showPopup && !currentSegmentCandidates_.empty();
+        currentCandidates_, &dualView, &leftCtx);
+    showCandidatePopup_ = showPopup && !currentCandidates_.empty();
 }
 
 void MokzSession::cancelConversionToInputting() {
     currentSegments_.clear();
-    currentSegmentCandidates_.clear();
-    currentCandidateIsWhole_.clear();
-    candidateCharLengths_.clear();
+    currentCandidates_.clear();
     forcedBoundaries_.clear();
     clearGammaBackup();
     focusedSegmentIndex_ = 0;
@@ -1352,9 +1356,7 @@ void MokzSession::resetInternal() {
     romajiConverter_.clear();
     dualBuffer_.clear();
     currentSegments_.clear();
-    currentSegmentCandidates_.clear();
-    currentCandidateIsWhole_.clear();
-    candidateCharLengths_.clear();
+    currentCandidates_.clear();
     forcedBoundaries_.clear();
     clearGammaBackup();
     focusedSegmentIndex_ = 0;
@@ -1380,9 +1382,7 @@ void MokzSession::enterTempAsciiWithUppercase(char c) {
     if (currentMode_ == ImeMode::CONVERT_STAGE1 || currentMode_ == ImeMode::CONVERT_STAGE2) {
         std::string preserved = makeDisplayedTextForCommit();
         currentSegments_.clear();
-        currentSegmentCandidates_.clear();
-        candidateCharLengths_.clear();
-        currentCandidateIsWhole_.clear();
+        currentCandidates_.clear();
         forcedBoundaries_.clear();
         focusedSegmentIndex_ = 0;
         cursor_char_pos_     = 0;
@@ -1402,8 +1402,7 @@ void MokzSession::enterTempAsciiWithUppercase(char c) {
         charPos_        = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
     } else {
         flushPendingAtCursor();
-        currentSegmentCandidates_.clear();
-        currentCandidateIsWhole_.clear();
+        currentCandidates_.clear();
         showCandidatePopup_ = false;
         selectedIndex_      = 0;
     }
@@ -1447,9 +1446,7 @@ void MokzSession::startViterbiConversion() {
     flushPendingAtCursor();
     forcedBoundaries_.clear();
     currentSegments_.clear();
-    currentSegmentCandidates_.clear();
-    candidateCharLengths_.clear();
-    currentCandidateIsWhole_.clear();
+    currentCandidates_.clear();
     focusedSegmentIndex_ = 0;
     selectedIndex_       = 0;
     segmentEdited_       = false;
@@ -1478,8 +1475,8 @@ void MokzSession::startViterbiConversion() {
         currentMode_         = ImeMode::CONVERT_STAGE2;
         buildSegmentCandidateList(/*showPopup=*/false);
         selectedIndex_ = 0;
-        if (!currentSegmentCandidates_.empty() && !isActionTriggerIndex(0)) {
-            currentSegments_[0].word           = currentSegmentCandidates_[0];
+        if (!currentCandidates_.empty() && !isActionTriggerIndex(0)) {
+            currentSegments_[0].word           = currentCandidates_[0].text;
             currentSegments_[0].candidateIndex = 0;
         }
         showCandidatePopup_  = false;
@@ -1492,9 +1489,10 @@ std::string MokzSession::commitStage1Selection() {
     const bool wasPending = stage1FromPending_ || !romajiConverter_.pending().empty();
     flushPendingAtCursor();
     std::string yomi = currentPreedit_;
-    std::string chosen = (!currentSegmentCandidates_.empty() && selectedIndex_ >= 0 &&
-                          selectedIndex_ < static_cast<int>(currentSegmentCandidates_.size()))
-                             ? currentSegmentCandidates_[static_cast<size_t>(selectedIndex_)]
+    std::string chosen = (!currentCandidates_.empty() && selectedIndex_ >= 0 &&
+                          selectedIndex_ < static_cast<int>(currentCandidates_.size()) &&
+                          !currentCandidates_[static_cast<size_t>(selectedIndex_)].isAction())
+                             ? currentCandidates_[static_cast<size_t>(selectedIndex_)].text
                              : yomi;
     if (!wasPending) {
         runtime_.history().recordCommit(yomi, chosen);
@@ -1521,11 +1519,10 @@ std::string MokzSession::commitCurrentSelection() {
             insertUnitsAtCursor(flushedUnits);
         }
     }
-    const std::string chosen = (!currentSegmentCandidates_.empty() && selectedIndex_ >= 0 &&
-                                selectedIndex_ < static_cast<int>(currentSegmentCandidates_.size()) &&
-                                !CandidateBuilder::isActionTriggerLabel(
-                                    currentSegmentCandidates_[static_cast<size_t>(selectedIndex_)]))
-                                   ? currentSegmentCandidates_[static_cast<size_t>(selectedIndex_)]
+    const std::string chosen = (!currentCandidates_.empty() && selectedIndex_ >= 0 &&
+                                selectedIndex_ < static_cast<int>(currentCandidates_.size()) &&
+                                !currentCandidates_[static_cast<size_t>(selectedIndex_)].isAction())
+                                   ? currentCandidates_[static_cast<size_t>(selectedIndex_)].text
                                    : currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].word;
 
     auto learnSegment = [&](const ViterbiSegment& seg) {
@@ -1566,7 +1563,7 @@ std::string MokzSession::commitCurrentSelection() {
 }
 
 SessionOutput MokzSession::selectCandidate(int index) {
-    if (index < 0 || index >= static_cast<int>(currentSegmentCandidates_.size())) {
+    if (index < 0 || index >= static_cast<int>(currentCandidates_.size())) {
         return snapshot(false);
     }
     if (currentMode_ == ImeMode::CONVERT_STAGE2 && isSingleKanjiTriggerIndex(index)) {
@@ -1690,19 +1687,17 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
             cursor_char_pos_     = static_cast<int>(KanaUtils::countUtf8Chars(converted));
             charPos_             = totalChars;
 
-            currentSegmentCandidates_.clear();
-            currentSegmentCandidates_.push_back(converted);
-            candidateCharLengths_.clear();
-            candidateCharLengths_.push_back(totalChars);
-            currentCandidateIsWhole_.clear();
-            currentCandidateIsWhole_.push_back(true);
-            selectedIndex_      = 0;
-            segmentEdited_      = true;
-            betaTailDeleted_    = false;
-            stage1FromPending_  = false;
-            showCandidatePopup_ = false;
-            charCaretMode_      = false;
-            currentMode_        = ImeMode::CONVERT_STAGE2;
+            currentCandidates_.clear();
+            currentCandidates_.push_back(CandidateEntry{converted, CandidateKind::Normal, totalChars, true});
+            selectedIndex_       = 0;
+            segmentEdited_       = true;
+            betaTailDeleted_     = false;
+            stage1FromPending_   = false;
+            singleKanjiExpanded_ = false;
+            preSingleKanjiWord_.clear();
+            showCandidatePopup_  = false;
+            charCaretMode_       = false;
+            currentMode_         = ImeMode::CONVERT_STAGE2;
         } else if (!currentSegments_.empty()) {
             const int prevTotalConv = totalConvertedChars();
             focusedSegmentIndex_ = std::clamp(
@@ -1738,24 +1733,32 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                     seg.stemYomi = seg.yomi;
                 }
             }
-            segmentEdited_   = true;
-            betaTailDeleted_ = false;
+            const bool wasSingleKanjiExpanded = singleKanjiExpanded_;
+            segmentEdited_       = true;
+            betaTailDeleted_     = false;
+            singleKanjiExpanded_ = false;
+            preSingleKanjiWord_.clear();
 
-            auto it = std::find(currentSegmentCandidates_.begin(), currentSegmentCandidates_.end(), converted);
-            if (it != currentSegmentCandidates_.end()) {
-                currentSegmentCandidates_.erase(it);
+            if (wasSingleKanjiExpanded) {
+                // 単漢字展開中に F6..F10 が押された場合、単漢字一覧の残留を防ぎ通常候補一覧へ戻す
+                buildSegmentCandidateList(charCaretMode_);
             }
-            currentSegmentCandidates_.insert(currentSegmentCandidates_.begin(), converted);
-            candidateCharLengths_.clear();
-            currentCandidateIsWhole_.clear();
-            const int segLen = std::max(1, seg.endChar - seg.startChar);
+
+            const int  segLen  = std::max(1, seg.endChar - seg.startChar);
             const bool isWhole = (currentSegments_.size() <= 1);
-            for (size_t k = 0; k < currentSegmentCandidates_.size(); ++k) {
-                candidateCharLengths_.push_back(segLen);
-                currentCandidateIsWhole_.push_back(isWhole);
+            const int  existingIdx = findNormalCandidateIndex(converted);
+            if (existingIdx >= 0) {
+                currentCandidates_.erase(currentCandidates_.begin() + existingIdx);
+            }
+            currentCandidates_.insert(
+                currentCandidates_.begin(),
+                CandidateEntry{converted, CandidateKind::Normal, segLen, isWhole});
+            for (auto& entry : currentCandidates_) {
+                entry.charLength = segLen;
+                entry.isWhole    = isWhole;
             }
             selectedIndex_      = 0;
-            showCandidatePopup_ = charCaretMode_ && !currentSegmentCandidates_.empty();
+            showCandidatePopup_ = charCaretMode_ && !currentCandidates_.empty();
             syncCursorAfterCandidateChange(prevTotalConv);
         }
         return snapshot(true);
@@ -1763,8 +1766,10 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
 
     // --- 状態 1: INPUTTING ---
     if (currentMode_ == ImeMode::INPUTTING) {
-        if (isPurgeKey && !currentSegmentCandidates_.empty()) {
-            runtime_.history().purgeWord(currentSegmentCandidates_[0]);
+        if (isPurgeKey && !currentCandidates_.empty()) {
+            if (!currentCandidates_[0].isAction()) {
+                runtime_.history().purgeWord(currentCandidates_[0].text);
+            }
             updateInputtingSuggestions();
             return snapshot(true);
         }
@@ -1931,10 +1936,11 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
         }
 
         // Issue #14: INPUTTING 予測候補表示中の Tab+1..9 同時押しで直接選択確定
-        if (digitSelectIndex >= 0 && showCandidatePopup_ && !currentSegmentCandidates_.empty()) {
-            const int pageOffset = (selectedIndex_ / CANDIDATE_PAGE_SIZE) * CANDIDATE_PAGE_SIZE;
+        if (digitSelectIndex >= 0 && showCandidatePopup_ && !currentCandidates_.empty()) {
+            const int pageSize   = capabilities_.pageSize;
+            const int pageOffset = (selectedIndex_ / pageSize) * pageSize;
             const int targetIdx  = pageOffset + digitSelectIndex;
-            if (targetIdx < static_cast<int>(currentSegmentCandidates_.size())) {
+            if (digitSelectIndex < pageSize && targetIdx < static_cast<int>(currentCandidates_.size())) {
                 selectedIndex_ = targetIdx;
                 return snapshot(true, commitStage1Selection());
             }
@@ -1945,22 +1951,22 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
         if (isTab && (!currentPreedit_.empty() || !romajiConverter_.pending().empty())) {
             tempAsciiMode_     = false;
             stage1FromPending_ = !romajiConverter_.pending().empty() && romajiConverter_.pending() != "n";
-            if (currentSegmentCandidates_.empty()) {
+            if (currentCandidates_.empty()) {
                 flushPendingAtCursor();
                 updateInputtingSuggestions();
             } else if (!romajiConverter_.pending().empty() && !stage1FromPending_) {
                 flushPendingAtCursor();
             }
-            if (!currentSegmentCandidates_.empty()) {
+            if (!currentCandidates_.empty()) {
                 currentMode_        = ImeMode::CONVERT_STAGE1;
-                const int n         = static_cast<int>(currentSegmentCandidates_.size());
+                const int n         = static_cast<int>(currentCandidates_.size());
                 selectedIndex_      = hasShift ? (n - 1) : 0;
                 showCandidatePopup_ = true;
             }
             return snapshot(true);
         }
 
-        if ((isDown || isPageDown) && !currentSegmentCandidates_.empty()) {
+        if ((isDown || isPageDown) && !currentCandidates_.empty()) {
             tempAsciiMode_     = false;
             stage1FromPending_ = !romajiConverter_.pending().empty() && romajiConverter_.pending() != "n";
             if (!romajiConverter_.pending().empty() && !stage1FromPending_) {
@@ -1968,11 +1974,11 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
             }
             currentMode_        = ImeMode::CONVERT_STAGE1;
             showCandidatePopup_ = true;
-            const int n = static_cast<int>(currentSegmentCandidates_.size());
+            const int n = static_cast<int>(currentCandidates_.size());
             if (isDown) {
                 selectedIndex_ = (n > 1) ? 1 : 0;
             } else {
-                selectedIndex_ = std::min(CANDIDATE_PAGE_SIZE, n - 1);
+                selectedIndex_ = std::min(capabilities_.pageSize, n - 1);
             }
             return snapshot(true);
         }
@@ -2073,37 +2079,37 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
 
     // --- 状態 2: CONVERT_STAGE1 (Tab サジェスト選択) ---
     if (currentMode_ == ImeMode::CONVERT_STAGE1) {
-        if (isPurgeKey && !currentSegmentCandidates_.empty()) {
-            const int delIdx = std::clamp(selectedIndex_, 0, static_cast<int>(currentSegmentCandidates_.size()) - 1);
-            runtime_.history().purgeWord(currentSegmentCandidates_[static_cast<size_t>(delIdx)]);
-            currentSegmentCandidates_.erase(currentSegmentCandidates_.begin() + delIdx);
-            if (delIdx < static_cast<int>(currentCandidateIsWhole_.size())) {
-                currentCandidateIsWhole_.erase(currentCandidateIsWhole_.begin() + delIdx);
+        if (isPurgeKey && !currentCandidates_.empty()) {
+            const int delIdx = std::clamp(selectedIndex_, 0, static_cast<int>(currentCandidates_.size()) - 1);
+            if (!currentCandidates_[static_cast<size_t>(delIdx)].isAction()) {
+                runtime_.history().purgeWord(currentCandidates_[static_cast<size_t>(delIdx)].text);
+                currentCandidates_.erase(currentCandidates_.begin() + delIdx);
             }
-            if (currentSegmentCandidates_.empty()) {
+            if (currentCandidates_.empty()) {
                 currentMode_       = ImeMode::INPUTTING;
                 stage1FromPending_ = false;
                 updateInputtingSuggestions();
             } else {
-                selectedIndex_ = std::clamp(delIdx, 0, static_cast<int>(currentSegmentCandidates_.size()) - 1);
+                selectedIndex_ = std::clamp(delIdx, 0, static_cast<int>(currentCandidates_.size()) - 1);
             }
             return snapshot(true);
         }
 
-        if (digitSelectIndex >= 0 && !currentSegmentCandidates_.empty()) {
-            const int pageOffset = (selectedIndex_ / CANDIDATE_PAGE_SIZE) * CANDIDATE_PAGE_SIZE;
+        if (digitSelectIndex >= 0 && !currentCandidates_.empty()) {
+            const int pageSize   = capabilities_.pageSize;
+            const int pageOffset = (selectedIndex_ / pageSize) * pageSize;
             const int targetIdx  = pageOffset + digitSelectIndex;
-            if (targetIdx < static_cast<int>(currentSegmentCandidates_.size())) {
+            if (digitSelectIndex < pageSize && targetIdx < static_cast<int>(currentCandidates_.size())) {
                 selectedIndex_ = targetIdx;
                 return snapshot(true, commitStage1Selection());
             }
             return snapshot(true);
         }
 
-        if ((isPageDown || isPageUp) && !currentSegmentCandidates_.empty()) {
-            const int delta = isPageDown ? CANDIDATE_PAGE_SIZE : -CANDIDATE_PAGE_SIZE;
+        if ((isPageDown || isPageUp) && !currentCandidates_.empty()) {
+            const int delta = isPageDown ? capabilities_.pageSize : -capabilities_.pageSize;
             selectedIndex_  = std::clamp(
-                selectedIndex_ + delta, 0, static_cast<int>(currentSegmentCandidates_.size()) - 1);
+                selectedIndex_ + delta, 0, static_cast<int>(currentCandidates_.size()) - 1);
             return snapshot(true);
         }
 
@@ -2123,23 +2129,23 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
         }
 
         if ((isTab && !hasShift) || isDown) {
-            if (!currentSegmentCandidates_.empty()) {
-                selectedIndex_ = (selectedIndex_ + 1) % static_cast<int>(currentSegmentCandidates_.size());
+            if (!currentCandidates_.empty()) {
+                selectedIndex_ = (selectedIndex_ + 1) % static_cast<int>(currentCandidates_.size());
             }
             return snapshot(true);
         }
 
         if ((isTab && hasShift) || isUp) {
-            if (!currentSegmentCandidates_.empty()) {
-                const int n    = static_cast<int>(currentSegmentCandidates_.size());
+            if (!currentCandidates_.empty()) {
+                const int n    = static_cast<int>(currentCandidates_.size());
                 selectedIndex_ = (selectedIndex_ - 1 + n) % n;
             }
             return snapshot(true);
         }
 
         if ((isLeft || isRight) && !hasShift && !hasCtrl && !hasAlt && isGridColumnNavigationActive()) {
-            const int count = static_cast<int>(currentSegmentCandidates_.size());
-            const int delta = isRight ? CANDIDATE_PAGE_SIZE : -CANDIDATE_PAGE_SIZE;
+            const int count = static_cast<int>(currentCandidates_.size());
+            const int delta = isRight ? capabilities_.pageSize : -capabilities_.pageSize;
             selectedIndex_  = std::clamp(selectedIndex_ + delta, 0, count - 1);
             return snapshot(true);
         }
@@ -2176,31 +2182,27 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
 
     // --- 状態 3: CONVERT_STAGE2 (Viterbi 連文節変換) ---
     if (currentMode_ == ImeMode::CONVERT_STAGE2) {
-        if (isPurgeKey && !currentSegmentCandidates_.empty()) {
+        if (isPurgeKey && !currentCandidates_.empty()) {
             const int prevTotalConv = totalConvertedChars();
-            const int delIdx = std::clamp(selectedIndex_, 0, static_cast<int>(currentSegmentCandidates_.size()) - 1);
-            runtime_.history().purgeWord(currentSegmentCandidates_[static_cast<size_t>(delIdx)]);
-
-            currentSegmentCandidates_.erase(currentSegmentCandidates_.begin() + delIdx);
-            if (delIdx < static_cast<int>(currentCandidateIsWhole_.size())) {
-                currentCandidateIsWhole_.erase(currentCandidateIsWhole_.begin() + delIdx);
-            }
-            if (delIdx < static_cast<int>(candidateCharLengths_.size())) {
-                candidateCharLengths_.erase(candidateCharLengths_.begin() + delIdx);
+            const int delIdx = std::clamp(selectedIndex_, 0, static_cast<int>(currentCandidates_.size()) - 1);
+            if (!currentCandidates_[static_cast<size_t>(delIdx)].isAction()) {
+                runtime_.history().purgeWord(currentCandidates_[static_cast<size_t>(delIdx)].text);
+                currentCandidates_.erase(currentCandidates_.begin() + delIdx);
             }
 
-            if (currentSegmentCandidates_.empty()) {
+            if (currentCandidates_.empty()) {
                 selectedIndex_      = 0;
                 showCandidatePopup_ = false;
                 charCaretMode_      = false;
                 syncCaretToCompositionEnd();
             } else {
-                selectedIndex_ = std::clamp(delIdx, 0, static_cast<int>(currentSegmentCandidates_.size()) - 1);
-                if (selectedIndex_ < static_cast<int>(candidateCharLengths_.size())) {
-                    segmentEdited_ = true;
-                    resegmentFromFocused(
-                        candidateCharLengths_[static_cast<size_t>(selectedIndex_)],
-                        currentSegmentCandidates_[static_cast<size_t>(selectedIndex_)]);
+                selectedIndex_ = std::clamp(delIdx, 0, static_cast<int>(currentCandidates_.size()) - 1);
+                if (!isActionTriggerIndex(selectedIndex_)) {
+                    const auto& nextEntry = currentCandidates_[static_cast<size_t>(selectedIndex_)];
+                    if (nextEntry.charLength > 0) {
+                        segmentEdited_ = true;
+                        resegmentFromFocused(nextEntry.charLength, nextEntry.text);
+                    }
                 }
                 syncCursorAfterCandidateChange(prevTotalConv);
             }
@@ -2208,10 +2210,11 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
         }
 
         if (!tempAsciiMode_ && romajiConverter_.pending().empty() &&
-            showCandidatePopup_ && digitSelectIndex >= 0 && !currentSegmentCandidates_.empty()) {
-            const int pageOffset = (selectedIndex_ / CANDIDATE_PAGE_SIZE) * CANDIDATE_PAGE_SIZE;
+            showCandidatePopup_ && digitSelectIndex >= 0 && !currentCandidates_.empty()) {
+            const int pageSize   = capabilities_.pageSize;
+            const int pageOffset = (selectedIndex_ / pageSize) * pageSize;
             const int targetIdx  = pageOffset + digitSelectIndex;
-            if (targetIdx < static_cast<int>(currentSegmentCandidates_.size())) {
+            if (digitSelectIndex < pageSize && targetIdx < static_cast<int>(currentCandidates_.size())) {
                 if (isSingleKanjiTriggerIndex(targetIdx)) {
                     (void)expandSingleKanjiCandidates();
                     return snapshot(true);
@@ -2228,7 +2231,7 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
             return snapshot(true);
         }
 
-        if ((isPageDown || isPageUp) && !currentSegmentCandidates_.empty()) {
+        if ((isPageDown || isPageUp) && !currentCandidates_.empty()) {
             tempAsciiMode_ = false;
             if (!showCandidatePopup_) {
                 enterGammaPopup();
@@ -2262,6 +2265,7 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                 return snapshot(true);
             }
             const bool keepPopup = showCandidatePopup_;
+            const bool wasSingleKanjiExpanded = singleKanjiExpanded_;
             segmentEdited_       = true;
             betaTailDeleted_     = false;
             singleKanjiExpanded_ = false;
@@ -2301,15 +2305,15 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                 selectedIndex_ = 0;
                 buildSegmentCandidateList(keepPopup);
 
-                if (!currentSegmentCandidates_.empty() && !isActionTriggerIndex(0)) {
-                    currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].word           = currentSegmentCandidates_[0];
+                if (!currentCandidates_.empty() && !isActionTriggerIndex(0)) {
+                    currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].word           = currentCandidates_[0].text;
                     currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].candidateIndex = 0;
                 } else {
                     currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].word =
                         currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].yomi;
                     currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].candidateIndex = 0;
                 }
-                showCandidatePopup_ = keepPopup && !currentSegmentCandidates_.empty();
+                showCandidatePopup_ = keepPopup && !currentCandidates_.empty();
                 charCaretMode_      = showCandidatePopup_;
                 if (showCandidatePopup_) {
                     saveGammaBackup();
@@ -2318,6 +2322,11 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                 }
                 charPos_ = totalChars;
                 syncCaretToCompositionEnd();
+            } else if (wasSingleKanjiExpanded) {
+                selectedIndex_ = 0;
+                buildSegmentCandidateList(keepPopup);
+                showCandidatePopup_ = keepPopup && !currentCandidates_.empty();
+                charCaretMode_      = showCandidatePopup_;
             }
             return snapshot(true);
         }
@@ -2373,17 +2382,17 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                 }
                 return snapshot(true);
             }
-            if (!currentSegmentCandidates_.empty() || !currentSegments_.empty()) {
+            if (!currentCandidates_.empty() || !currentSegments_.empty()) {
                 if (!showCandidatePopup_) {
                     enterGammaPopup();
                 }
-                if (!currentSegmentCandidates_.empty()) {
-                    selectedIndex_ = (selectedIndex_ + 1) % static_cast<int>(currentSegmentCandidates_.size());
+                if (!currentCandidates_.empty()) {
+                    selectedIndex_ = (selectedIndex_ + 1) % static_cast<int>(currentCandidates_.size());
                     if (!isActionTriggerIndex(selectedIndex_)) {
                         applySelectedCandidateToFocused();
                     }
                 }
-                showCandidatePopup_ = !currentSegmentCandidates_.empty();
+                showCandidatePopup_ = !currentCandidates_.empty();
                 charCaretMode_      = showCandidatePopup_;
                 syncCaretToCompositionEnd();
             }
@@ -2406,18 +2415,18 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                 }
                 return snapshot(true);
             }
-            if (!currentSegmentCandidates_.empty() || !currentSegments_.empty()) {
+            if (!currentCandidates_.empty() || !currentSegments_.empty()) {
                 if (!showCandidatePopup_) {
                     enterGammaPopup();
                 }
-                if (!currentSegmentCandidates_.empty()) {
-                    const int n    = static_cast<int>(currentSegmentCandidates_.size());
+                if (!currentCandidates_.empty()) {
+                    const int n    = static_cast<int>(currentCandidates_.size());
                     selectedIndex_ = (selectedIndex_ - 1 + n) % n;
                     if (!isActionTriggerIndex(selectedIndex_)) {
                         applySelectedCandidateToFocused();
                     }
                 }
-                showCandidatePopup_ = !currentSegmentCandidates_.empty();
+                showCandidatePopup_ = !currentCandidates_.empty();
                 charCaretMode_      = showCandidatePopup_;
                 syncCaretToCompositionEnd();
             }
@@ -2459,16 +2468,14 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                 }
                 preSingleKanjiWord_.clear();
                 buildSegmentCandidateList(/*showPopup=*/true);
-                if (!currentSegmentCandidates_.empty() &&
+                if (!currentCandidates_.empty() &&
                     focusedSegmentIndex_ >= 0 &&
                     focusedSegmentIndex_ < static_cast<int>(currentSegments_.size())) {
                     auto& seg = currentSegments_[static_cast<size_t>(focusedSegmentIndex_)];
-                    auto it = std::find(currentSegmentCandidates_.begin(), currentSegmentCandidates_.end(), seg.word);
-                    selectedIndex_ = (it != currentSegmentCandidates_.end())
-                        ? static_cast<int>(it - currentSegmentCandidates_.begin())
-                        : 0;
+                    const int matchIdx = findNormalCandidateIndex(seg.word);
+                    selectedIndex_ = (matchIdx >= 0) ? matchIdx : 0;
                     if (!isActionTriggerIndex(selectedIndex_)) {
-                        seg.word           = currentSegmentCandidates_[static_cast<size_t>(selectedIndex_)];
+                        seg.word           = currentCandidates_[static_cast<size_t>(selectedIndex_)].text;
                         seg.candidateIndex = selectedIndex_;
                     }
                 }
@@ -2490,12 +2497,12 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                     const std::string restoredWord = seg.word;
                     selectedIndex_ = 0;
                     buildSegmentCandidateList(/*showPopup=*/false);
-                    auto it = std::find(currentSegmentCandidates_.begin(), currentSegmentCandidates_.end(), restoredWord);
-                    if (it != currentSegmentCandidates_.end()) {
-                        selectedIndex_ = static_cast<int>(it - currentSegmentCandidates_.begin());
-                    } else if (!currentSegmentCandidates_.empty()) {
+                    const int matchIdx = findNormalCandidateIndex(restoredWord);
+                    if (matchIdx >= 0) {
+                        selectedIndex_ = matchIdx;
+                    } else if (!currentCandidates_.empty()) {
                         selectedIndex_ = std::clamp(
-                            seg.candidateIndex, 0, static_cast<int>(currentSegmentCandidates_.size()) - 1);
+                            seg.candidateIndex, 0, static_cast<int>(currentCandidates_.size()) - 1);
                     }
                     seg.candidateIndex = selectedIndex_;
                 }
@@ -2573,7 +2580,7 @@ bool MokzSession::wouldConsume(const KeyEvent& ev) const noexcept {
         (hasCtrl && isPrintable && (ev.ascii == 'd' || ev.ascii == 'D'));
 
     const bool hasText        = !currentPreedit_.empty() || !romajiConverter_.pending().empty();
-    const bool hasCandidates  = !currentSegmentCandidates_.empty();
+    const bool hasCandidates  = !currentCandidates_.empty();
 
     if (isFnKey && hasText) return true;
 

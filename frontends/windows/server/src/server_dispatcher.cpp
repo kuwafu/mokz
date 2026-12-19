@@ -38,6 +38,10 @@ static_assert(static_cast<std::uint8_t>(ipc::ImeMode::ConvertStage2) == static_c
 static_assert(static_cast<std::uint8_t>(ipc::PreeditStyle::Underline) == static_cast<std::uint8_t>(mokz::PreeditStyle::Underline));
 static_assert(static_cast<std::uint8_t>(ipc::PreeditStyle::Highlight) == static_cast<std::uint8_t>(mokz::PreeditStyle::Highlight));
 
+static_assert(static_cast<std::uint8_t>(ipc::CandidateKind::Normal) == static_cast<std::uint8_t>(mokz::CandidateKind::Normal));
+static_assert(static_cast<std::uint8_t>(ipc::CandidateKind::ExpandSingleKanji) == static_cast<std::uint8_t>(mokz::CandidateKind::ExpandSingleKanji));
+static_assert(static_cast<std::uint8_t>(ipc::CandidateKind::ReconvertJapanese) == static_cast<std::uint8_t>(mokz::CandidateKind::ReconvertJapanese));
+
 namespace {
 
 bool isPurgeKeyEvent(const mokz::KeyEvent& ev) noexcept {
@@ -69,10 +73,11 @@ ipc::SessionSnapshot toIpcSnapshot(const mokz::SessionOutput& out, bool imeOpen)
     snap.charPos            = out.charPos > 0 ? static_cast<std::uint32_t>(out.charPos) : 0u;
     snap.preeditCursorByte  = out.preeditCursorByte > 0 ? static_cast<std::uint32_t>(out.preeditCursorByte) : 0u;
     snap.activeSegmentIndex = out.activeSegmentIndex > 0 ? static_cast<std::uint32_t>(out.activeSegmentIndex) : 0u;
-    snap.tempAsciiMode      = out.tempAsciiMode;
+    snap.tempAsciiMode       = out.tempAsciiMode;
     // Issue #8 / #9: 一時英数モード中 (tempAsciiMode == true) は公開 IME 状態 (imeOpen) も英数 (false) とする。
     // SessionEntry::imeOpen（半角/全角による手動 ON/OFF）とは分離されているため、手動 OFF と混同しない。
-    snap.imeOpen            = imeOpen && !out.tempAsciiMode;
+    snap.imeOpen             = imeOpen && !out.tempAsciiMode;
+    snap.singleKanjiExpanded = out.singleKanjiExpanded;
 
     snap.preedit.reserve(out.preeditSegments.size());
     for (const auto& seg : out.preeditSegments) {
@@ -90,8 +95,16 @@ ipc::SessionSnapshot toIpcSnapshot(const mokz::SessionOutput& out, bool imeOpen)
     snap.candidates.pageSize =
         out.candidates.pageSize > 0
             ? static_cast<std::uint32_t>(out.candidates.pageSize)
-            : 9u;
+            : static_cast<std::uint32_t>(mokz::kDefaultCandidatePageSize);
     snap.candidates.items = out.candidates.items;
+    if (!out.candidates.itemKinds.empty() &&
+        out.candidates.itemKinds.size() == out.candidates.items.size()) {
+        snap.candidates.itemKinds.reserve(out.candidates.itemKinds.size());
+        for (const auto kind : out.candidates.itemKinds) {
+            snap.candidates.itemKinds.push_back(
+                static_cast<ipc::CandidateKind>(static_cast<std::uint8_t>(kind)));
+        }
+    }
 
     ipc::clampSnapshotToLimits(snap);
     return snap;
@@ -198,9 +211,14 @@ std::vector<std::uint8_t> ServerDispatcher::buildStateResponseFrame(std::uint64_
     while (!resp.snapshot.candidates.items.empty()) {
         const std::size_t newSize = resp.snapshot.candidates.items.size() / 2;
         resp.snapshot.candidates.items.resize(newSize);
+        if (resp.snapshot.candidates.itemKinds.size() > newSize) {
+            resp.snapshot.candidates.itemKinds.resize(newSize);
+        }
         if (resp.snapshot.candidates.items.empty()) {
             resp.snapshot.candidates.visible       = false;
             resp.snapshot.candidates.selectedIndex = 0;
+            resp.snapshot.candidates.itemKinds.clear();
+            resp.snapshot.singleKanjiExpanded      = false;
         } else if (resp.snapshot.candidates.selectedIndex >= newSize) {
             resp.snapshot.candidates.selectedIndex = static_cast<std::uint32_t>(newSize - 1);
         }

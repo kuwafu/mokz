@@ -79,15 +79,14 @@ inline constexpr std::uint32_t kTfModIgnoreAllModifier = 0x0400u; // TF_MOD_IGNO
 
 // DLL 側にキャッシュする最小ミラー状態（OnTestKeyDown の IPC 省略用）
 struct LocalMirrorState {
-    bool          imeOpen               = false;
-    bool          hasComposition        = false;
-    ipc::ImeMode  mode                  = ipc::ImeMode::Inputting;
-    bool          candidateVisible      = false;
-    bool          tempAsciiMode         = false;
-    std::uint32_t charPos               = 0;
-    std::uint32_t activeSegmentIndex    = 0;
-    bool          singleKanjiExpanded   = false;
-    bool          sawSingleKanjiTrigger = false;
+    bool          imeOpen             = false;
+    bool          hasComposition      = false;
+    ipc::ImeMode  mode                = ipc::ImeMode::Inputting;
+    bool          candidateVisible    = false;
+    bool          tempAsciiMode       = false;
+    std::uint32_t charPos             = 0;
+    std::uint32_t activeSegmentIndex  = 0;
+    bool          singleKanjiExpanded = false;
 
     // タスクバー表示・モード判定用の実効日本語入力状態（一時英語入力中は false =「A」）
     bool effectiveImeOpen() const noexcept {
@@ -95,40 +94,29 @@ struct LocalMirrorState {
     }
 
     void updateFromSnapshot(const ipc::SessionSnapshot& snap) noexcept {
-        const std::uint32_t prevActiveSeg = activeSegmentIndex;
-        hasComposition     = snap.hasComposition;
-        mode               = snap.mode;
-        candidateVisible   = snap.candidates.visible;
-        tempAsciiMode      = snap.tempAsciiMode;
-        charPos            = snap.charPos;
-        activeSegmentIndex = snap.activeSegmentIndex;
-
-        // Issue #15: IPC v1 ワイヤー互換を維持したまま「単漢字...」展開遷移を検知する
-        if (!snap.hasComposition || snap.mode != ipc::ImeMode::ConvertStage2 ||
-            !snap.candidates.visible || snap.candidates.items.empty()) {
-            singleKanjiExpanded   = false;
-            sawSingleKanjiTrigger = false;
-        } else if (std::string_view(snap.candidates.items.back()) == "\xE5\x8D\x98\xE6\xBC\xA2\xE5\xAD\x97...") {
-            singleKanjiExpanded   = false;
-            sawSingleKanjiTrigger = true;
-        } else if (sawSingleKanjiTrigger && snap.activeSegmentIndex == prevActiveSeg) {
-            singleKanjiExpanded   = true;
-            sawSingleKanjiTrigger = false;
-        } else if (snap.activeSegmentIndex != prevActiveSeg) {
-            singleKanjiExpanded   = false;
-            sawSingleKanjiTrigger = false;
-        }
+        hasComposition      = snap.hasComposition;
+        mode                = snap.mode;
+        candidateVisible    = snap.candidates.visible;
+        tempAsciiMode       = snap.tempAsciiMode;
+        charPos             = snap.charPos;
+        activeSegmentIndex  = snap.activeSegmentIndex;
+        // A-2: IPC v2 の明示的 singleKanjiExpanded フラグをそのまま反映し、
+        // 文字列消失ヒューリスティックによる Shift+Left/Right・F6..F10 後の誤グリッド化を根絶する。
+        singleKanjiExpanded = snap.hasComposition &&
+                              snap.mode == ipc::ImeMode::ConvertStage2 &&
+                              snap.candidates.visible &&
+                              !snap.candidates.items.empty() &&
+                              snap.singleKanjiExpanded;
     }
 
     void clearComposition() noexcept {
-        hasComposition        = false;
-        mode                  = ipc::ImeMode::Inputting;
-        candidateVisible      = false;
-        tempAsciiMode         = false;
-        singleKanjiExpanded   = false;
-        sawSingleKanjiTrigger = false;
-        charPos               = 0;
-        activeSegmentIndex    = 0;
+        hasComposition      = false;
+        mode                = ipc::ImeMode::Inputting;
+        candidateVisible    = false;
+        tempAsciiMode       = false;
+        singleKanjiExpanded = false;
+        charPos             = 0;
+        activeSegmentIndex  = 0;
     }
 };
 

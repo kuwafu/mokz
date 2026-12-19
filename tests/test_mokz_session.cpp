@@ -4145,4 +4145,219 @@ MOKZ_TEST(Issue29StateGammaHorizontalArrowsDirectSegmentAndGridEdges) {
     std::filesystem::remove_all(synthDir, ec);
 }
 
+MOKZ_TEST(Batch6AFrontendCapabilitiesSingleColumnVsTsfGridAndTypedCandidates) {
+    const auto synthDir = std::filesystem::temp_directory_path() / "mokz_test_batch6a_caps";
+    std::error_code ec;
+    std::filesystem::remove_all(synthDir, ec);
+    EXPECT_TRUE(buildRichSyntheticModels(synthDir));
+
+    mokz::EngineRuntime rt;
+    EXPECT_TRUE(rt.init(synthDir, synthDir / "user"));
+
+    // 1. Linux 1列 UI (Fcitx5 / IBus): supportsGridNavigation = false, pageSize = 9, maxGridCols = 1
+    //    10 件以上の候補・PageDown 後・単漢字展開中でも Left/Right は ±9 ジャンプせず即座に前後文節へ直接移行すること
+    {
+        mokz::MokzSession linuxSession(rt, mokz::FrontendCapabilities::singleColumnList());
+        EXPECT_FALSE(linuxSession.capabilities().supportsGridNavigation);
+        EXPECT_EQ(linuxSession.capabilities().pageSize, mokz::kDefaultCandidatePageSize);
+        EXPECT_EQ(linuxSession.capabilities().maxGridCols, mokz::kSingleColumnGridMaxCols);
+
+        auto sendChecked = [&](const mokz::KeyEvent& ev) {
+            const bool predicted = linuxSession.wouldConsume(ev);
+            auto out = linuxSession.handleKeyEvent(ev);
+            EXPECT_EQ(predicted, out.consumed);
+            return out;
+        };
+        auto typeRaw = [&](std::string_view s) {
+            mokz::SessionOutput last;
+            for (char c : s) {
+                last = sendChecked(asciiKey(c));
+                EXPECT_TRUE(last.consumed);
+            }
+            return last;
+        };
+
+        // (a) 10 件以上（"ぎりしゃ": 49 件超）で PageDown し 2 ページ目 (index 10) にいても
+        //     Right で次文節へ、Left で前文節へ直接移行すること
+        (void)typeRaw("kyouhagirishatenki");
+        auto out = sendChecked(specialKey(mokz::KeyCode::Space)); // β
+        int symSegIdx = -1;
+        for (size_t i = 0; i < out.preeditSegments.size(); ++i) {
+            if (out.preeditSegments[i].text == "ギリシャ" || out.preeditSegments[i].text == "ぎりしゃ" ||
+                out.preeditSegments[i].text == "α") {
+                symSegIdx = static_cast<int>(i);
+                break;
+            }
+        }
+        EXPECT_TRUE(symSegIdx > 0 && symSegIdx + 1 < static_cast<int>(out.preeditSegments.size()));
+        if (symSegIdx > 0 && symSegIdx + 1 < static_cast<int>(out.preeditSegments.size())) {
+            for (int step = 0; step < 8 && out.activeSegmentIndex < symSegIdx; ++step) {
+                out = sendChecked(specialKey(mokz::KeyCode::Right));
+            }
+            EXPECT_EQ(out.activeSegmentIndex, symSegIdx);
+
+            out = sendChecked(specialKey(mokz::KeyCode::Space)); // γ
+            EXPECT_TRUE(out.candidates.visible);
+            EXPECT_TRUE(out.candidates.items.size() >= 36u);
+            EXPECT_EQ(out.candidates.itemKinds.size(), out.candidates.items.size());
+
+            // PageDown で 2 ページ目 (index 10) へ進んでも 1 列 UI ではグリッド列移動にならない
+            out = sendChecked(specialKey(mokz::KeyCode::PageDown));
+            EXPECT_TRUE(out.candidates.visible);
+            EXPECT_EQ(out.candidates.selectedIndex, 10);
+            EXPECT_FALSE(linuxSession.isGridColumnNavigationActive());
+
+            const std::string chosenRight = out.preeditSegments[static_cast<size_t>(symSegIdx)].text;
+            out = sendChecked(specialKey(mokz::KeyCode::Right));
+            EXPECT_FALSE(out.candidates.visible);
+            EXPECT_TRUE(out.committedText.empty());
+            EXPECT_EQ(out.activeSegmentIndex, symSegIdx + 1);
+            EXPECT_EQ(out.preeditSegments[static_cast<size_t>(symSegIdx)].text, chosenRight);
+
+            // 戻って PageDown 後 Left -> ±9 ジャンプせず前文節へ直接移行
+            out = sendChecked(specialKey(mokz::KeyCode::Left));
+            EXPECT_EQ(out.activeSegmentIndex, symSegIdx);
+            out = sendChecked(specialKey(mokz::KeyCode::Space));
+            out = sendChecked(specialKey(mokz::KeyCode::PageDown));
+            EXPECT_TRUE(out.candidates.visible);
+            EXPECT_TRUE(out.candidates.selectedIndex >= 9);
+            EXPECT_FALSE(linuxSession.isGridColumnNavigationActive());
+
+            const std::string chosenLeft = out.preeditSegments[static_cast<size_t>(symSegIdx)].text;
+            out = sendChecked(specialKey(mokz::KeyCode::Left));
+            EXPECT_FALSE(out.candidates.visible);
+            EXPECT_TRUE(out.committedText.empty());
+            EXPECT_EQ(out.activeSegmentIndex, symSegIdx - 1);
+            EXPECT_EQ(out.preeditSegments[static_cast<size_t>(symSegIdx)].text, chosenLeft);
+        }
+
+        // (b) 単漢字展開中でも 1 列 UI ではグリッド列移動せず Left/Right で即座に前後文節へ移行すること
+        linuxSession.reset();
+        (void)typeRaw("kyouhakoutenki");
+        out = sendChecked(specialKey(mokz::KeyCode::Space)); // β
+        int kouSegIdx = -1;
+        for (size_t i = 0; i < out.preeditSegments.size(); ++i) {
+            if (out.preeditSegments[i].text == "候0") {
+                kouSegIdx = static_cast<int>(i);
+                break;
+            }
+        }
+        EXPECT_TRUE(kouSegIdx > 0 && kouSegIdx + 1 < static_cast<int>(out.preeditSegments.size()));
+        if (kouSegIdx > 0 && kouSegIdx + 1 < static_cast<int>(out.preeditSegments.size())) {
+            for (int step = 0; step < 8 && out.activeSegmentIndex < kouSegIdx; ++step) {
+                out = sendChecked(specialKey(mokz::KeyCode::Right));
+            }
+            EXPECT_EQ(out.activeSegmentIndex, kouSegIdx);
+
+            auto openSingleKanjiByTypedKind = [&]() -> mokz::SessionOutput {
+                auto g = sendChecked(specialKey(mokz::KeyCode::Space)); // γ
+                EXPECT_EQ(g.candidates.itemKinds.size(), g.candidates.items.size());
+                int triggerIdx = -1;
+                for (size_t i = 0; i < g.candidates.itemKinds.size(); ++i) {
+                    if (g.candidates.itemKinds[i] == mokz::CandidateKind::ExpandSingleKanji) {
+                        triggerIdx = static_cast<int>(i);
+                        break;
+                    }
+                }
+                EXPECT_TRUE(triggerIdx >= 0);
+                if (triggerIdx >= 0) {
+                    g = linuxSession.selectCandidate(triggerIdx);
+                }
+                return g;
+            };
+
+            out = openSingleKanjiByTypedKind();
+            EXPECT_TRUE(out.singleKanjiExpanded);
+            EXPECT_TRUE(out.candidates.items.size() >= 10u);
+            EXPECT_FALSE(linuxSession.isGridColumnNavigationActive());
+
+            // 単漢字展開中の Right -> +9 ジャンプせず次文節 (kouSegIdx + 1) へ直接移行
+            const std::string chosenSkRight = out.candidates.items[0];
+            out = sendChecked(specialKey(mokz::KeyCode::Right));
+            EXPECT_FALSE(out.candidates.visible);
+            EXPECT_FALSE(out.singleKanjiExpanded);
+            EXPECT_EQ(out.activeSegmentIndex, kouSegIdx + 1);
+            EXPECT_EQ(out.preeditSegments[static_cast<size_t>(kouSegIdx)].text, chosenSkRight);
+
+            // 単漢字展開中の Left -> -9 ジャンプせず前文節 (kouSegIdx - 1) へ直接移行
+            out = sendChecked(specialKey(mokz::KeyCode::Left));
+            EXPECT_EQ(out.activeSegmentIndex, kouSegIdx);
+            out = openSingleKanjiByTypedKind();
+            EXPECT_TRUE(out.singleKanjiExpanded);
+            out = sendChecked(specialKey(mokz::KeyCode::PageDown)); // 2 ページ目へ進めても
+            EXPECT_TRUE(out.candidates.selectedIndex >= 9);
+            EXPECT_FALSE(linuxSession.isGridColumnNavigationActive());
+
+            const std::string chosenSkLeft = out.preeditSegments[static_cast<size_t>(kouSegIdx)].text;
+            out = sendChecked(specialKey(mokz::KeyCode::Left));
+            EXPECT_FALSE(out.candidates.visible);
+            EXPECT_FALSE(out.singleKanjiExpanded);
+            EXPECT_EQ(out.activeSegmentIndex, kouSegIdx - 1);
+            EXPECT_EQ(out.preeditSegments[static_cast<size_t>(kouSegIdx)].text, chosenSkLeft);
+
+            // F7 変換および Shift+Left/Right で singleKanjiExpanded が必ず false にリセットされること
+            out = sendChecked(specialKey(mokz::KeyCode::Right));
+            out = openSingleKanjiByTypedKind();
+            EXPECT_TRUE(out.singleKanjiExpanded);
+            out = sendChecked(specialKey(mokz::KeyCode::F7));
+            EXPECT_FALSE(out.singleKanjiExpanded);
+
+            out = openSingleKanjiByTypedKind();
+            EXPECT_TRUE(out.singleKanjiExpanded);
+            out = sendChecked(specialKey(mokz::KeyCode::Left, mokz::KeyMod_Shift));
+            EXPECT_FALSE(out.singleKanjiExpanded);
+        }
+    }
+
+    // 2. Windows TSF 4x9 グリッド能力: supportsGridNavigation = true, pageSize = 9, maxGridCols = 4
+    //    単漢字展開直後から 4 列グリッド列移動が有効になり、右端/左端で文節移行する #29 挙動を維持
+    {
+        mokz::MokzSession winSession(rt, mokz::FrontendCapabilities::windowsTsfGrid());
+        EXPECT_TRUE(winSession.capabilities().supportsGridNavigation);
+        EXPECT_EQ(winSession.capabilities().pageSize, mokz::kDefaultCandidatePageSize);
+        EXPECT_EQ(winSession.capabilities().maxGridCols, mokz::kDefaultCandidateGridMaxCols);
+
+        for (char c : std::string("kyouhakoutenki")) {
+            EXPECT_TRUE(winSession.handleKeyEvent(asciiKey(c)).consumed);
+        }
+        auto out = winSession.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+        int kouSegIdx = -1;
+        for (size_t i = 0; i < out.preeditSegments.size(); ++i) {
+            if (out.preeditSegments[i].text == "候0") {
+                kouSegIdx = static_cast<int>(i);
+                break;
+            }
+        }
+        EXPECT_TRUE(kouSegIdx > 0 && kouSegIdx + 1 < static_cast<int>(out.preeditSegments.size()));
+        if (kouSegIdx > 0 && kouSegIdx + 1 < static_cast<int>(out.preeditSegments.size())) {
+            for (int step = 0; step < 8 && out.activeSegmentIndex < kouSegIdx; ++step) {
+                out = winSession.handleKeyEvent(specialKey(mokz::KeyCode::Right));
+            }
+            out = winSession.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+            int triggerIdx = -1;
+            for (size_t i = 0; i < out.candidates.itemKinds.size(); ++i) {
+                if (out.candidates.itemKinds[i] == mokz::CandidateKind::ExpandSingleKanji) {
+                    triggerIdx = static_cast<int>(i);
+                    break;
+                }
+            }
+            EXPECT_TRUE(triggerIdx >= 0);
+            if (triggerIdx >= 0) {
+                out = winSession.selectCandidate(triggerIdx);
+                EXPECT_TRUE(out.singleKanjiExpanded);
+                EXPECT_TRUE(winSession.isGridColumnNavigationActive());
+
+                // TSF 4x9 グリッドでは Right で +9 列移動 (γ -> γ)
+                out = winSession.handleKeyEvent(specialKey(mokz::KeyCode::Right));
+                EXPECT_TRUE(out.candidates.visible);
+                EXPECT_TRUE(out.singleKanjiExpanded);
+                EXPECT_EQ(out.activeSegmentIndex, kouSegIdx);
+                EXPECT_EQ(out.candidates.selectedIndex, 9);
+            }
+        }
+    }
+
+    std::filesystem::remove_all(synthDir, ec);
+}
+
 MOKZ_TEST_MAIN()

@@ -52,7 +52,10 @@ inline constexpr CandidatePageInfo computeCandidatePage(
     return info;
 }
 
-// Issue #15: MS-IME 準拠の複数列グリッドレイアウト（最大横 4 列 × 縦 9 行）
+// Issue #15 / A-1: MS-IME 準拠の複数列グリッドレイアウト（Windows TSF 既定: 最大横 4 列 × 縦 9 行）
+inline constexpr std::uint32_t kDefaultTsfGridRowsPerColumn = 9u;
+inline constexpr std::uint32_t kDefaultTsfGridMaxColumns    = 4u;
+
 struct CandidateGridLayout {
     bool          expanded       = false; // 複数列グリッド展開中か
     std::uint32_t gridStart      = 0;     // 現在グリッド先頭のグローバルインデックス

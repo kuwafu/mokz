@@ -207,7 +207,7 @@ mokz::KeyEvent translateFcitxKey(const fcitx::Key& rawKey, bool tabHeld) noexcep
 class MokzAddon : public fcitx::InputMethodEngineV2 {
 public:
     explicit MokzAddon(fcitx::AddonManager*)
-        : session_(runtime_) {
+        : session_(runtime_, mokz::FrontendCapabilities::singleColumnList()) {
         if (!runtime_.init(resolveFcitxSystemDataDir(),
                            mokz::platform::defaultUserDataDir())) {
             FCITX_ERROR() << "[MokzAddon] Failed to initialize hp-ime Stage1/Reranker engines";

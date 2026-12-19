@@ -30,7 +30,7 @@ using namespace mokz::ipc;
 MOKZ_TEST(FrameHeaderFixedWidthLittleEndianGoldenBytes) {
     FrameHeader h;
     h.magic       = kMagic;           // 0x5A4B4F4D -> 'M','O','K','Z'
-    h.version     = kProtocolVersion; // 1 -> 01 00
+    h.version     = kProtocolVersion; // 2 -> 02 00
     h.msgType     = static_cast<std::uint16_t>(MsgType::KeyEvent); // 0x0202 -> 02 02
     h.flags       = kFlagResponse;    // 1 -> 01 00 00 00
     h.payloadSize = 0x00010203u;      // 03 02 01 00 (<= 256 KiB)
@@ -41,7 +41,7 @@ MOKZ_TEST(FrameHeaderFixedWidthLittleEndianGoldenBytes) {
 
     const std::array<std::uint8_t, kFrameHeaderSize> expected = {
         0x4Du, 0x4Fu, 0x4Bu, 0x5Au, // magic "MOKZ"
-        0x01u, 0x00u,               // version = 1
+        0x02u, 0x00u,               // version = 2
         0x02u, 0x02u,               // msg_type = 0x0202
         0x01u, 0x00u, 0x00u, 0x00u, // flags = kFlagResponse
         0x03u, 0x02u, 0x01u, 0x00u, // payload_size = 0x00010203
@@ -86,10 +86,15 @@ MOKZ_TEST(FrameHeaderValidationAndBoundaries) {
     badMagic[0] ^= 0xFFu;
     EXPECT_EQ(decodeFrameHeader(badMagic, kFrameHeaderSize, out), HeaderError::BadMagic);
 
-    // Version mismatch
-    FrameHeader badVer = valid;
-    badVer.version     = 2;
-    encodeFrameHeader(badVer, raw);
+    // Version mismatch: 旧 v1 および未知の将来バージョン双方を安全拒否
+    FrameHeader legacyVer = valid;
+    legacyVer.version     = kProtocolVersionV1;
+    encodeFrameHeader(legacyVer, raw);
+    EXPECT_EQ(decodeFrameHeader(raw, kFrameHeaderSize, out), HeaderError::VersionMismatch);
+
+    FrameHeader futureVer = valid;
+    futureVer.version     = static_cast<std::uint16_t>(kProtocolVersion + 1u);
+    encodeFrameHeader(futureVer, raw);
     EXPECT_EQ(decodeFrameHeader(raw, kFrameHeaderSize, out), HeaderError::VersionMismatch);
 
     // Unknown flags
@@ -201,7 +206,102 @@ MOKZ_TEST(AllMessageTypesRoundTripAndWireSizes) {
     resp.snapshot.tempAsciiMode            = true;
     resp.snapshot.pendingRomaji            = "k";
     resp.snapshot.imeOpen                  = false;
+    EXPECT_EQ(resp.snapshot.imeOpen, false);
     assertRoundTrip(MsgType::SessionStateResp, kFlagResponse, 12, resp);
+}
+
+// ---------------------------------------------------------------------------
+// 3.5. A-2: IPC v2 singleKanjiExpanded / CandidateKind ラウンドトリップ＆v1 不一致拒否
+// ---------------------------------------------------------------------------
+MOKZ_TEST(ProtocolV2SingleKanjiExpandedAndCandidateKindsRoundTrip) {
+    // 1. singleKanjiExpanded=true / false および CandidateKind 全種別の往復一致
+    {
+        SessionStateResponse resp;
+        resp.status                       = Status::Ok;
+        resp.sessionId                    = 0x123456789ABCDEF0ull;
+        resp.snapshot.consumed            = true;
+        resp.snapshot.mode                = ImeMode::ConvertStage2;
+        resp.snapshot.hasComposition      = true;
+        resp.snapshot.preedit             = {{"GitHub", PreeditStyle::Highlight}};
+        resp.snapshot.candidates.visible  = true;
+        resp.snapshot.candidates.pageSize = 9;
+        resp.snapshot.candidates.items    = {"GitHub", "ぎてゅb", "日本語で再変換...", "単漢字..."};
+        resp.snapshot.candidates.itemKinds = {
+            CandidateKind::Normal,
+            CandidateKind::Normal,
+            CandidateKind::ReconvertJapanese,
+            CandidateKind::ExpandSingleKanji,
+        };
+        resp.snapshot.singleKanjiExpanded = false;
+        assertRoundTrip(MsgType::SessionStateResp, kFlagResponse, 201, resp);
+
+        resp.snapshot.candidates.items     = {"亜", "阿", "唖", "娃"};
+        resp.snapshot.candidates.itemKinds = {
+            CandidateKind::Normal,
+            CandidateKind::Normal,
+            CandidateKind::Normal,
+            CandidateKind::Normal,
+        };
+        resp.snapshot.singleKanjiExpanded = true;
+        assertRoundTrip(MsgType::SessionStateResp, kFlagResponse, 202, resp);
+    }
+
+    // 2. 不正な CandidateKind 値および itemKinds/items 長さ不一致の拒否
+    {
+        SessionStateResponse mismatch;
+        mismatch.status                       = Status::Ok;
+        mismatch.sessionId                    = 1;
+        mismatch.snapshot.candidates.visible  = true;
+        mismatch.snapshot.candidates.items    = {"あ", "ア"};
+        mismatch.snapshot.candidates.itemKinds = {CandidateKind::Normal}; // 長さ不一致
+        EXPECT_TRUE(buildMessageFrame(MsgType::SessionStateResp, kFlagResponse, 203, mismatch).empty());
+
+        SessionStateResponse invalidKind;
+        invalidKind.status                        = Status::Ok;
+        invalidKind.sessionId                     = 1;
+        invalidKind.snapshot.candidates.visible   = true;
+        invalidKind.snapshot.candidates.items     = {"あ"};
+        invalidKind.snapshot.candidates.itemKinds = {static_cast<CandidateKind>(99)};
+        EXPECT_TRUE(buildMessageFrame(MsgType::SessionStateResp, kFlagResponse, 204, invalidKind).empty());
+    }
+
+    // 3. 旧 v1 バイナリ混在時の安全性:
+    //    - ヘッダ version=1 は HeaderError::VersionMismatch で即拒否
+    //    - v1 相当ペイロード（singleKanjiExpanded / itemKinds 欠落）は復号失敗しメモリ破壊しない
+    {
+        FrameHeader v1Hdr;
+        v1Hdr.version     = kProtocolVersionV1;
+        v1Hdr.msgType     = static_cast<std::uint16_t>(MsgType::CreateSession);
+        v1Hdr.payloadSize = 16;
+        v1Hdr.requestId   = 1;
+        std::uint8_t raw[kFrameHeaderSize] = {};
+        encodeFrameHeader(v1Hdr, raw);
+        FrameHeader parsed;
+        EXPECT_EQ(decodeFrameHeader(raw, kFrameHeaderSize, parsed), HeaderError::VersionMismatch);
+
+        // v1 形式の SessionStateResponse ペイロード（imeOpen までで終了）
+        BinaryWriter w(256);
+        w.u32(static_cast<std::uint32_t>(Status::Ok));
+        w.u64(42);
+        w.boolean(true);  // consumed
+        w.u8(2);          // ConvertStage2
+        w.boolean(true);  // hasComposition
+        w.string("", kMaxTextBytes);
+        w.u32(0);         // n_segments
+        w.boolean(false); // candidates.visible
+        w.u32(0);         // selectedIndex
+        w.u32(9);         // pageSize
+        w.u32(0);         // n_items
+        w.u32(0);         // charPos
+        w.u32(0);         // preeditCursorByte
+        w.u32(0);         // activeSegmentIndex
+        w.boolean(false); // tempAsciiMode
+        w.string("", kMaxTextBytes);
+        w.boolean(true);  // imeOpen (v1 終端)
+
+        SessionStateResponse decoded;
+        EXPECT_FALSE(decodePayload(w.data(), decoded));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -330,7 +430,7 @@ MOKZ_TEST(CorruptedAndMaliciousPayloadsRejected) {
         resp.snapshot.mode           = ImeMode::ConvertStage1;
         resp.snapshot.hasComposition = true;
         resp.snapshot.preedit        = {{"にほんご", PreeditStyle::Highlight}};
-        resp.snapshot.candidates     = {true, 0, 9, {"日本語", "にほんご"}};
+        resp.snapshot.candidates     = {true, 0, 9, {"日本語", "にほんご"}, {}};
         const auto frame = buildMessageFrame(MsgType::SessionStateResp, kFlagResponse, 7, resp);
         EXPECT_TRUE(frame.size() > kFrameHeaderSize);
 

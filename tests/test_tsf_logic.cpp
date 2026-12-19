@@ -692,27 +692,33 @@ MOKZ_TEST(Issue15CandidateGridLayoutCompactWidthAndSingleKanjiMirror) {
         EXPECT_EQ(gEnd.activeRow, 4u);
     }
 
-    // 4. LocalMirrorState が IPC v1 ワイヤー互換のまま「単漢字...」展開を検知・解除できること
+    // 4. LocalMirrorState が IPC v2 の明示的 singleKanjiExpanded フラグを正確に反映・解除できること
     {
         LocalMirrorState mirror;
         mirror.imeOpen = true;
 
         SessionSnapshot normalSnap;
-        normalSnap.hasComposition     = true;
-        normalSnap.mode               = ImeMode::ConvertStage2;
-        normalSnap.activeSegmentIndex = 0;
-        normalSnap.candidates.visible = true;
-        normalSnap.candidates.items   = {"あ", "ア", "単漢字..."};
+        normalSnap.hasComposition       = true;
+        normalSnap.mode                 = ImeMode::ConvertStage2;
+        normalSnap.activeSegmentIndex   = 0;
+        normalSnap.candidates.visible   = true;
+        normalSnap.candidates.items     = {"あ", "ア", "単漢字..."};
+        normalSnap.candidates.itemKinds = {
+            CandidateKind::Normal,
+            CandidateKind::Normal,
+            CandidateKind::ExpandSingleKanji,
+        };
+        normalSnap.singleKanjiExpanded  = false;
         mirror.updateFromSnapshot(normalSnap);
         EXPECT_FALSE(mirror.singleKanjiExpanded);
-        EXPECT_TRUE(mirror.sawSingleKanjiTrigger);
 
         SessionSnapshot expandedSnap;
-        expandedSnap.hasComposition     = true;
-        expandedSnap.mode               = ImeMode::ConvertStage2;
-        expandedSnap.activeSegmentIndex = 0;
-        expandedSnap.candidates.visible = true;
-        expandedSnap.candidates.items   = {"亜", "阿", "娃", "唖", "娃2", "阿2", "亜2", "圧", "握", "悪"};
+        expandedSnap.hasComposition      = true;
+        expandedSnap.mode                = ImeMode::ConvertStage2;
+        expandedSnap.activeSegmentIndex  = 0;
+        expandedSnap.candidates.visible  = true;
+        expandedSnap.candidates.items    = {"亜", "阿", "娃", "唖", "娃2", "阿2", "亜2", "圧", "握", "悪"};
+        expandedSnap.singleKanjiExpanded = true;
         mirror.updateFromSnapshot(expandedSnap);
         EXPECT_TRUE(mirror.singleKanjiExpanded);
 
@@ -1117,6 +1123,86 @@ MOKZ_TEST(PreeditCaretUtf16OffsetZeroAllocSegmentBoundaries) {
     snap.mode              = ImeMode::ConvertStage2;
     snap.preeditCursorByte = 1;
     EXPECT_EQ(computePreeditCaretUtf16Offset(snap), 6u);
+}
+
+MOKZ_TEST(ExplicitSingleKanjiExpandedPreventsFalseGridAfterShiftArrowOrFnKeys) {
+    LocalMirrorState mirror;
+    mirror.imeOpen = true;
+
+    // 1. 同一文節で「単漢字...」付き通常候補を表示
+    SessionSnapshot normalWithTrigger;
+    normalWithTrigger.hasComposition       = true;
+    normalWithTrigger.mode                 = ImeMode::ConvertStage2;
+    normalWithTrigger.activeSegmentIndex   = 0;
+    normalWithTrigger.candidates.visible   = true;
+    normalWithTrigger.candidates.pageSize  = 9;
+    normalWithTrigger.candidates.items     = {"候0", "候1", "単漢字..."};
+    normalWithTrigger.candidates.itemKinds = {
+        CandidateKind::Normal,
+        CandidateKind::Normal,
+        CandidateKind::ExpandSingleKanji,
+    };
+    normalWithTrigger.singleKanjiExpanded = false;
+    mirror.updateFromSnapshot(normalWithTrigger);
+    EXPECT_FALSE(mirror.singleKanjiExpanded);
+
+    // 2. Shift+Left/Right で文節伸縮した結果、同一 activeSegmentIndex==0 のまま
+    //    末尾から「単漢字...」が消え 10 件以上の通常候補になった場合:
+    //    旧ヒューリスティックでは誤って singleKanjiExpanded=true になっていたが、
+    //    明示フラグ false により誤グリッド化しないこと。
+    SessionSnapshot afterShiftResize;
+    afterShiftResize.hasComposition          = true;
+    afterShiftResize.mode                    = ImeMode::ConvertStage2;
+    afterShiftResize.activeSegmentIndex      = 0;
+    afterShiftResize.candidates.visible      = true;
+    afterShiftResize.candidates.selectedIndex = 0;
+    afterShiftResize.candidates.pageSize     = 9;
+    for (int i = 0; i < 15; ++i) {
+        afterShiftResize.candidates.items.push_back("候補" + std::to_string(i));
+        afterShiftResize.candidates.itemKinds.push_back(CandidateKind::Normal);
+    }
+    afterShiftResize.singleKanjiExpanded = false;
+    mirror.updateFromSnapshot(afterShiftResize);
+    EXPECT_FALSE(mirror.singleKanjiExpanded);
+    const auto layoutAfterResize = computeCandidateGridLayout(
+        static_cast<std::uint32_t>(afterShiftResize.candidates.items.size()),
+        afterShiftResize.candidates.selectedIndex,
+        afterShiftResize.candidates.pageSize,
+        kDefaultTsfGridMaxColumns,
+        mirror.singleKanjiExpanded);
+    EXPECT_FALSE(layoutAfterResize.expanded);
+    EXPECT_EQ(layoutAfterResize.columns, 1u);
+
+    // 3. F6..F10 実行後（同一 activeSegmentIndex==0 で「単漢字...」無しまたは非展開）も誤グリッド化しない
+    mirror.updateFromSnapshot(normalWithTrigger);
+    SessionSnapshot afterFnKey = afterShiftResize;
+    afterFnKey.candidates.items[0] = "コウホ";
+    afterFnKey.singleKanjiExpanded = false;
+    mirror.updateFromSnapshot(afterFnKey);
+    EXPECT_FALSE(mirror.singleKanjiExpanded);
+    EXPECT_FALSE(isCandidateGridExpanded(
+        static_cast<std::uint32_t>(afterFnKey.candidates.items.size()),
+        afterFnKey.candidates.selectedIndex,
+        afterFnKey.candidates.pageSize,
+        mirror.singleKanjiExpanded));
+
+    // 4. 明示的 singleKanjiExpanded=true のときだけ selectedIndex==0 から即 4x9 グリッド展開され、
+    //    その直後に F6..F10 / Shift+Left/Right で false が届くと即 1 列へ戻ること
+    SessionSnapshot expandedSingleKanji = afterShiftResize;
+    expandedSingleKanji.singleKanjiExpanded = true;
+    mirror.updateFromSnapshot(expandedSingleKanji);
+    EXPECT_TRUE(mirror.singleKanjiExpanded);
+    const auto gridLayout = computeCandidateGridLayout(
+        static_cast<std::uint32_t>(expandedSingleKanji.candidates.items.size()),
+        expandedSingleKanji.candidates.selectedIndex,
+        expandedSingleKanji.candidates.pageSize,
+        kDefaultTsfGridMaxColumns,
+        mirror.singleKanjiExpanded);
+    EXPECT_TRUE(gridLayout.expanded);
+    EXPECT_EQ(gridLayout.columns, 2u);
+
+    mirror.updateFromSnapshot(afterFnKey);
+    EXPECT_FALSE(mirror.singleKanjiExpanded);
 }
 
 MOKZ_TEST_MAIN()

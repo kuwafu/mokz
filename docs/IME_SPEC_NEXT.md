@@ -62,10 +62,22 @@
 ### 4.4 状態 γ（個別文節変換・候補ポップ表示）
 - **別区切り候補の上位浮上**: `seg[i].start_char` 起点で終端を前後（-2〜+4文字、最大次文節末尾まで）に伸縮させたパスを探索し、デフォルト 1 位とのスコア差が閾値以内の**自然な別区切り候補をポップアップの 2〜4 位へ上位浮上**させる。選択時は残りの読みを即座に再分割して `seg[i+1]` 以降の文節配列を更新する。
 - `Space` / `Down` / `Up` / `PageDown` / `PageUp` / 数字: 候補選択（**γ → γ**、候補長変化時も縦棒はコンポジション全体末尾へ同期）。
-- `Left` / `Right`: `Enter` を挟まず横矢印キーで直接前後文節へ移行可能とし、複数列グリッド表示中のみグリッド内列移動を優先する（縦棒はコンポジション全体末尾を維持）。
-  - 1 列リスト表示中: 現在選択中の候補を文節へ反映したうえで、ポップアップを閉じて前（`Left`）／次（`Right`）の文節へ直接移行（**γ → β**）。
-  - 複数列グリッド表示中（単漢字展開や多候補グリッド時、1 列 `rowsPerColumn = 9` 行・最大 4 列）: グリッド内の左右列移動（`Right` は右隣列、`Left` は左隣列、**γ → γ**）を行いつつ、**左端列での `Left`** は前文節へ、**右端列での `Right`** は次文節へ選択候補を反映して直接移行（**γ → β**）。ページ単位の移動は `PageUp` / `PageDown` を使用する。
+- `Left` / `Right`: `Enter` を挟まず横矢印キーで直接前後文節へ移行可能とし、フロントエンド能力（`FrontendCapabilities`）で複数列グリッドが有効かつ実際に展開中である場合のみグリッド内列移動を優先する（縦棒はコンポジション全体末尾を維持）。
+  - **フロントエンド能力注入（`FrontendCapabilities`）**:
+    - Windows TSF（`mokz_server` 経由含む）: `supportsGridNavigation = true, pageSize = 9, maxGridCols = 4`（最大 4 列 × 9 行グリッド）。
+    - Linux Fcitx5 / IBus: `supportsGridNavigation = false, pageSize = 9, maxGridCols = 1`（1 列縦リスト固定）。
+  - 1 列リスト表示中（または `supportsGridNavigation == false` の 1 列 UI では 10 件以上・単漢字展開中を含む常時）: 現在選択中の候補を文節へ反映したうえで、ポップアップを閉じて前（`Left`）／次（`Right`）の文節へ直接移行（**γ → β**）。
+  - 複数列グリッド表示中（`supportsGridNavigation == true` かつ単漢字展開または 2 列目以降、1 列 `pageSize = 9` 行・最大 `maxGridCols = 4` 列）: グリッド内の左右列移動（`Right` は右隣列、`Left` は左隣列、**γ → γ**）を行いつつ、**左端列での `Left`** は前文節へ、**右端列での `Right`** は次文節へ選択候補を反映して直接移行（**γ → β**）。ページ単位の移動は `PageUp` / `PageDown` を使用する。
 - `Enter`: 現在選択中の候補を文節へ反映したうえで、**ポップを閉じて β へ戻る（γ → β）**。
 - `Esc`: 候補変更を取り消したうえで、**ポップを閉じて β へ戻る（γ → β）**。
 - `BackSpace`: 候補ポップアップを閉じたうえで状態 β と同様に未変換状態 α へ巻き戻さず、**状態 β を保持したままコンポジション全体の末尾 1 文字を削除**する（**γ → β**、空になった場合のみ **IDLE**、縦棒キャレットは末尾維持）。削除後の `Space` で残り文字列を再変換・候補展開する。
-- `Shift + Left` / `Shift + Right`: 現在文節を伸縮し、後続文節を再分割して候補ポップを更新（**γ → γ**、縦棒はコンポジション全体末尾へ同期）。
+- `Shift + Left` / `Shift + Right`: 現在文節を伸縮し、後続文節を再分割して候補ポップを更新（**γ → γ**、単漢字展開フラグは解除し、縦棒はコンポジション全体末尾へ同期）。
+
+---
+
+## 5. 型付き候補項目と Windows IPC v2 状態同期
+- **型付き候補種別（`CandidateKind`）**: `CandidateKind::Normal` / `CandidateKind::ExpandSingleKanji` / `CandidateKind::ReconvertJapanese` により、通常候補とアクション項目を型レベルで分離する。セッション状態機械は `"単漢字..."` や `"日本語で再変換..."` などの表示ラベル文字列比較に一切依存しない。
+- **IPC v2 明示同期とバージョン保護**:
+  - Windows Named Pipe IPC はプロトコルバージョンを `kProtocolVersion = 2` とし、`SessionSnapshot` に `singleKanjiExpanded`（`u8` bool）および `candidates.itemKinds`（`u32` 件数 + 各 `CandidateKind`）を明示フィールドとして伝送する。
+  - TSF 側 `LocalMirrorState` の文字列消失ヒューリスティックを廃止し、`snap.singleKanjiExpanded` を直接参照することで、`Shift + Left/Right` や `F6..F10` 後に誤って複数列グリッド表示へ遷移する表示・操作乖離を根絶する。
+  - 旧 `mokz_tsf.dll`（v1）と新 `mokz_server.exe`（v2）または逆の組み合わせが混在した場合は、フレームヘッダ検証の `HeaderError::VersionMismatch` でペイロード読取前に安全切断し、直接入力フォールバックによりクラッシュやメモリ破壊を防止する。

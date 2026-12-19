@@ -7,6 +7,7 @@
 #include "mokz/nlp/single_kanji_dict.hpp"
 #include "mokz/nlp/symbol_dict.hpp"
 #include "mokz/nlp/viterbi.hpp"
+#include "mokz/session/session_types.hpp"
 #include <algorithm>
 #include <set>
 #include <string>
@@ -287,13 +288,11 @@ public:
         const std::vector<std::string>& expandedPendingPrefixes,
         const std::string& rawInput,
         const std::set<int>& forcedBoundaries,
-        std::vector<std::string>& outCandidates,
-        std::vector<bool>& outIsWhole,
+        std::vector<CandidateEntry>& outEntries,
         const DualBufferView* dualView = nullptr,
         const hp_ime::LeftContextView* leftCtx = nullptr)
     {
-        outCandidates.clear();
-        outIsWhole.clear();
+        outEntries.clear();
 
         const bool hasPending = !(expandedPendingPrefixes.empty() ||
                                   (expandedPendingPrefixes.size() == 1 && expandedPendingPrefixes[0].empty()));
@@ -304,10 +303,9 @@ public:
         seen.reserve(kMaxInputtingSuggestions * 2);
 
         auto pushCandidate = [&](const std::string& w) {
-            if (outCandidates.size() >= kMaxInputtingSuggestions) return;
+            if (outEntries.size() >= kMaxInputtingSuggestions) return;
             if (!w.empty() && seen.insert(w).second) {
-                outCandidates.push_back(w);
-                outIsWhole.push_back(true);
+                outEntries.push_back(CandidateEntry{w, CandidateKind::Normal, 0, true});
             }
         };
 
@@ -421,12 +419,12 @@ public:
 
         // 4. MARISA-Trie 前方一致予測（1文字目未確定子音にも対応、最大 40〜50 件）
         if (runtime.enginesReady() && !searchPrefixes.empty() &&
-            outCandidates.size() < kMaxInputtingSuggestions) {
+            outEntries.size() < kMaxInputtingSuggestions) {
             std::vector<hp_ime::PredictiveEntry> predEntries;
             runtime.stage1().predictiveSearch(searchPrefixes, kMaxInputtingSuggestions, predEntries);
             for (const auto& pe : predEntries) {
                 pushCandidate(pe.surface);
-                if (outCandidates.size() >= kMaxInputtingSuggestions) break;
+                if (outEntries.size() >= kMaxInputtingSuggestions) break;
             }
         }
 
@@ -440,6 +438,33 @@ public:
         }
     }
 
+    // 既存テスト・呼び出し元互換オーバーロード
+    static void buildInputtingSuggestions(
+        const EngineRuntime& runtime,
+        EngineWorkspace& ws,
+        const std::string& evalYomi,
+        const std::vector<std::string>& expandedPendingPrefixes,
+        const std::string& rawInput,
+        const std::set<int>& forcedBoundaries,
+        std::vector<std::string>& outCandidates,
+        std::vector<bool>& outIsWhole,
+        const DualBufferView* dualView = nullptr,
+        const hp_ime::LeftContextView* leftCtx = nullptr)
+    {
+        std::vector<CandidateEntry> entries;
+        buildInputtingSuggestions(
+            runtime, ws, evalYomi, expandedPendingPrefixes, rawInput, forcedBoundaries,
+            entries, dualView, leftCtx);
+        outCandidates.clear();
+        outIsWhole.clear();
+        outCandidates.reserve(entries.size());
+        outIsWhole.reserve(entries.size());
+        for (auto& e : entries) {
+            outCandidates.push_back(std::move(e.text));
+            outIsWhole.push_back(e.isWhole);
+        }
+    }
+
     static void buildConversionCandidatesDynamic(
         const EngineRuntime& runtime,
         EngineWorkspace& ws,
@@ -448,18 +473,14 @@ public:
         const std::vector<ViterbiSegment>& currentSegments,
         int focusedSegmentIndex,
         bool segmentEdited,
-        std::vector<std::string>& outCandidates,
-        std::vector<int>& outCandidateCharLengths,
-        std::vector<bool>& outIsWhole,
+        std::vector<CandidateEntry>& outEntries,
         const DualBufferView* dualView = nullptr,
         const hp_ime::LeftContextView* leftCtx = nullptr)
     {
         (void)currentPreedit;
         (void)rawInput;
         (void)segmentEdited;
-        outCandidates.clear();
-        outCandidateCharLengths.clear();
-        outIsWhole.clear();
+        outEntries.clear();
         if (currentSegments.empty()) return;
 
         if (focusedSegmentIndex < 0 || focusedSegmentIndex >= static_cast<int>(currentSegments.size())) {
@@ -474,11 +495,16 @@ public:
         seen.reserve(kMaxConversionCandidates * 2);
 
         auto pushCandidate = [&](const std::string& w) {
-            if (outCandidates.size() >= kMaxConversionCandidates) return;
+            if (outEntries.size() >= kMaxConversionCandidates) return;
             if (!w.empty() && seen.insert(w).second) {
-                outCandidates.push_back(w);
-                outCandidateCharLengths.push_back(segLen);
-                outIsWhole.push_back(segIsWhole);
+                outEntries.push_back(CandidateEntry{w, CandidateKind::Normal, segLen, segIsWhole});
+            }
+        };
+
+        auto pushActionCandidate = [&](std::string_view label, CandidateKind kind) {
+            if (outEntries.size() >= kMaxConversionCandidates) return;
+            if (!label.empty()) {
+                outEntries.push_back(CandidateEntry{std::string(label), kind, segLen, segIsWhole});
             }
         };
 
@@ -596,9 +622,9 @@ public:
             pushEnglishJapaneseFallback();
             pushCandidate(KanaUtils::applyFnConversion(activeSeg.yomi, activeSeg.yomi, FnKey::F9));
             if (!forcedKanaView.empty() && KanaUtils::hasJapaneseKana(forcedKanaView)) {
-                pushCandidate(std::string(kReconvertJapaneseTriggerLabel));
+                pushActionCandidate(kReconvertJapaneseTriggerLabel, CandidateKind::ReconvertJapanese);
                 if (!SingleKanjiDict::lookupRaw(forcedKanaView).empty()) {
-                    pushCandidate(std::string(kSingleKanjiTriggerLabel));
+                    pushActionCandidate(kSingleKanjiTriggerLabel, CandidateKind::ExpandSingleKanji);
                 }
             }
             return;
@@ -733,29 +759,26 @@ public:
             if (!altCands.empty()) {
                 const auto& cfg = hp_ime::kDefaultNodeScoringConfig;
                 const int totalPreChars = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit));
-                size_t insertPos = std::min(cfg.alt_seg_promote_start_rank, outCandidates.size());
+                size_t insertPos = std::min(cfg.alt_seg_promote_start_rank, outEntries.size());
                 for (const auto& alt : altCands) {
-                    if (outCandidates.size() >= kMaxConversionCandidates) break;
+                    if (outEntries.size() >= kMaxConversionCandidates) break;
                     if (!seen.insert(alt.word).second) continue;
                     const bool altIsWhole =
                         (activeSeg.startChar == 0 && alt.charLen >= totalPreChars);
-                    outCandidates.insert(
-                        outCandidates.begin() + static_cast<std::ptrdiff_t>(insertPos), alt.word);
-                    outCandidateCharLengths.insert(
-                        outCandidateCharLengths.begin() + static_cast<std::ptrdiff_t>(insertPos), alt.charLen);
-                    outIsWhole.insert(
-                        outIsWhole.begin() + static_cast<std::ptrdiff_t>(insertPos), altIsWhole);
+                    outEntries.insert(
+                        outEntries.begin() + static_cast<std::ptrdiff_t>(insertPos),
+                        CandidateEntry{alt.word, CandidateKind::Normal, alt.charLen, altIsWhole});
                     ++insertPos;
                 }
             }
         }
 
-        // 7.8. Issue #20: 英語判定文節では「日本語で再変換...」アクションを「単漢字...」直前へ配置
+        // 7.8. Issue #20 / A-2: 英語判定文節では型付き「日本語で再変換...」アクションを「単漢字...」直前へ配置
         if (isEnglishSeg && !forcedKanaView.empty() && KanaUtils::hasJapaneseKana(forcedKanaView)) {
-            pushCandidate(std::string(kReconvertJapaneseTriggerLabel));
+            pushActionCandidate(kReconvertJapaneseTriggerLabel, CandidateKind::ReconvertJapanese);
         }
 
-        // 8. Issue #15: 単漢字専用枠「単漢字...」を末尾へ配置（展開は選択・決定時に遅延実行）
+        // 8. Issue #15 / A-2: 型付き単漢字専用枠「単漢字...」を末尾へ配置（展開は選択・決定時に遅延実行）
         {
             const bool hasDirectKanji = !SingleKanjiDict::lookupRaw(activeSeg.yomi).empty() ||
                                         (!forcedKanaView.empty() &&
@@ -763,25 +786,53 @@ public:
             const bool hasStemKanji   = (!suffixWord.empty() && stemYomi != activeSeg.yomi &&
                                          !SingleKanjiDict::lookupRaw(stemYomi).empty());
             if (hasDirectKanji || hasStemKanji) {
-                pushCandidate(std::string(kSingleKanjiTriggerLabel));
+                pushActionCandidate(kSingleKanjiTriggerLabel, CandidateKind::ExpandSingleKanji);
             }
         }
     }
 
-    // Issue #15 / #20: 「単漢字...」専用枠の選択時に展開する単漢字候補一覧を構築する
+    // 既存テスト・呼び出し元互換オーバーロード
+    static void buildConversionCandidatesDynamic(
+        const EngineRuntime& runtime,
+        EngineWorkspace& ws,
+        const std::string& currentPreedit,
+        const std::string& rawInput,
+        const std::vector<ViterbiSegment>& currentSegments,
+        int focusedSegmentIndex,
+        bool segmentEdited,
+        std::vector<std::string>& outCandidates,
+        std::vector<int>& outCandidateCharLengths,
+        std::vector<bool>& outIsWhole,
+        const DualBufferView* dualView = nullptr,
+        const hp_ime::LeftContextView* leftCtx = nullptr)
+    {
+        std::vector<CandidateEntry> entries;
+        buildConversionCandidatesDynamic(
+            runtime, ws, currentPreedit, rawInput, currentSegments,
+            focusedSegmentIndex, segmentEdited, entries, dualView, leftCtx);
+        outCandidates.clear();
+        outCandidateCharLengths.clear();
+        outIsWhole.clear();
+        outCandidates.reserve(entries.size());
+        outCandidateCharLengths.reserve(entries.size());
+        outIsWhole.reserve(entries.size());
+        for (auto& e : entries) {
+            outCandidates.push_back(std::move(e.text));
+            outCandidateCharLengths.push_back(e.charLength);
+            outIsWhole.push_back(e.isWhole);
+        }
+    }
+
+    // Issue #15 / #20 / A-2: 「単漢字...」専用枠の選択時に展開する単漢字候補一覧を構築する
     static void buildSingleKanjiCandidates(
         const EngineRuntime& runtime,
         EngineWorkspace& ws,
         const std::vector<ViterbiSegment>& currentSegments,
         int focusedSegmentIndex,
-        std::vector<std::string>& outCandidates,
-        std::vector<int>& outCandidateCharLengths,
-        std::vector<bool>& outIsWhole,
+        std::vector<CandidateEntry>& outEntries,
         const DualBufferView* dualView = nullptr)
     {
-        outCandidates.clear();
-        outCandidateCharLengths.clear();
-        outIsWhole.clear();
+        outEntries.clear();
         if (currentSegments.empty()) return;
         if (focusedSegmentIndex < 0 || focusedSegmentIndex >= static_cast<int>(currentSegments.size())) {
             return;
@@ -801,11 +852,9 @@ public:
         seen.reserve(kMaxConversionCandidates * 2);
 
         auto pushCandidate = [&](const std::string& w) {
-            if (outCandidates.size() >= kMaxConversionCandidates) return;
+            if (outEntries.size() >= kMaxConversionCandidates) return;
             if (!w.empty() && seen.insert(w).second) {
-                outCandidates.push_back(w);
-                outCandidateCharLengths.push_back(segLen);
-                outIsWhole.push_back(segIsWhole);
+                outEntries.push_back(CandidateEntry{w, CandidateKind::Normal, segLen, segIsWhole});
             }
         };
 
@@ -836,6 +885,32 @@ public:
                     pushCandidate(entry.surface);
                 }
             }
+        }
+    }
+
+    // 既存テスト・呼び出し元互換オーバーロード
+    static void buildSingleKanjiCandidates(
+        const EngineRuntime& runtime,
+        EngineWorkspace& ws,
+        const std::vector<ViterbiSegment>& currentSegments,
+        int focusedSegmentIndex,
+        std::vector<std::string>& outCandidates,
+        std::vector<int>& outCandidateCharLengths,
+        std::vector<bool>& outIsWhole,
+        const DualBufferView* dualView = nullptr)
+    {
+        std::vector<CandidateEntry> entries;
+        buildSingleKanjiCandidates(runtime, ws, currentSegments, focusedSegmentIndex, entries, dualView);
+        outCandidates.clear();
+        outCandidateCharLengths.clear();
+        outIsWhole.clear();
+        outCandidates.reserve(entries.size());
+        outCandidateCharLengths.reserve(entries.size());
+        outIsWhole.reserve(entries.size());
+        for (auto& e : entries) {
+            outCandidates.push_back(std::move(e.text));
+            outCandidateCharLengths.push_back(e.charLength);
+            outIsWhole.push_back(e.isWhole);
         }
     }
 };

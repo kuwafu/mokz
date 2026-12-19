@@ -300,7 +300,8 @@ ipc::Status SessionManager::createSession(std::uint64_t connectionId,
         entry->clientArch   = req.clientArch;
         entry->clientName   = req.clientName;
         entry->owner        = connSlot;
-        entry->session      = std::make_unique<mokz::MokzSession>(runtime_, connSlot->workspace);
+        entry->session      = std::make_unique<mokz::MokzSession>(
+            runtime_, connSlot->workspace, mokz::FrontendCapabilities::windowsTsfGrid());
         entry->lastActive   = Clock::now();
 
         outSessionId       = entry->sessionId;

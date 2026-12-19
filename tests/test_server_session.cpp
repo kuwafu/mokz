@@ -951,4 +951,115 @@ MOKZ_TEST(I4PausedPreeditUpperBoundProtection) {
     std::filesystem::remove_all(tmpDir, ec);
 }
 
+MOKZ_TEST(Batch6AServerIpcSingleKanjiExpandedAndShiftFnNoFalseGrid) {
+    const auto tmpDir = std::filesystem::temp_directory_path() / "mokz_test_server_batch6a";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+
+    {
+        mokz::EngineRuntime runtime;
+        runtime.initHistoryOnly(tmpDir / "user");
+
+        SessionManager   sessions(runtime);
+        ServerDispatcher disp(runtime, sessions, nullptr, false, 7777);
+        disp.onConnectionOpened(1);
+
+        std::uint64_t        reqId = 1;
+        SessionStateResponse resp;
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::CreateSession, reqId++,
+                                  CreateSessionRequest{1001, ClientArch::X64, "notepad.exe"}, resp));
+        EXPECT_EQ(resp.status, Status::Ok);
+        const std::uint64_t sid = resp.sessionId;
+
+        mokz::tsf::LocalMirrorState mirror;
+        mirror.imeOpen = true;
+
+        auto sendKey = [&](KeyEvent ev) {
+            EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                      KeyEventRequest{sid, ev}, resp));
+            EXPECT_EQ(resp.status, Status::Ok);
+            EXPECT_TRUE(resp.snapshot.consumed);
+            mirror.updateFromSnapshot(resp.snapshot);
+        };
+
+        // 1. "a" ("あ") -> Space (β) -> Space (γ):
+        //    候補末尾に型付き CandidateKind::ExpandSingleKanji が乗っており、singleKanjiExpanded == false
+        sendKey(KeyEvent{KeyCode::PrintableAscii, kModNone, 'a'});
+        sendKey(KeyEvent{KeyCode::Space, kModNone, 0});
+        sendKey(KeyEvent{KeyCode::Space, kModNone, 0});
+        EXPECT_TRUE(resp.snapshot.candidates.visible);
+        EXPECT_FALSE(resp.snapshot.singleKanjiExpanded);
+        EXPECT_FALSE(mirror.singleKanjiExpanded);
+        EXPECT_EQ(resp.snapshot.candidates.itemKinds.size(), resp.snapshot.candidates.items.size());
+
+        int triggerIdx = -1;
+        for (std::size_t i = 0; i < resp.snapshot.candidates.itemKinds.size(); ++i) {
+            if (resp.snapshot.candidates.itemKinds[i] == CandidateKind::ExpandSingleKanji) {
+                triggerIdx = static_cast<int>(i);
+                break;
+            }
+        }
+        EXPECT_TRUE(triggerIdx >= 0);
+
+        // 2. 「単漢字...」表示後に F7 を押しても singleKanjiExpanded == false のままで誤グリッド化しないこと
+        sendKey(KeyEvent{KeyCode::F7, kModNone, 0});
+        EXPECT_FALSE(resp.snapshot.singleKanjiExpanded);
+        EXPECT_FALSE(mirror.singleKanjiExpanded);
+
+        // 3. ExpandSingleKanji を選択 -> IPC v2 で singleKanjiExpanded == true が明示伝達され、
+        //    TSF 4x9 グリッドの Right (+9 列移動) が動作すること
+        //    直前に F7 で先頭に 1 件挿入されているため最新スナップショットから型付きインデックスを再取得
+        int triggerAfterF7 = -1;
+        for (std::size_t i = 0; i < resp.snapshot.candidates.itemKinds.size(); ++i) {
+            if (resp.snapshot.candidates.itemKinds[i] == CandidateKind::ExpandSingleKanji) {
+                triggerAfterF7 = static_cast<int>(i);
+                break;
+            }
+        }
+        EXPECT_TRUE(triggerAfterF7 >= 0);
+        if (triggerAfterF7 >= 0) {
+            EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::SelectCandidate, reqId++,
+                                      SelectCandidateRequest{sid, static_cast<std::uint32_t>(triggerAfterF7)}, resp));
+            EXPECT_EQ(resp.status, Status::Ok);
+            mirror.updateFromSnapshot(resp.snapshot);
+            EXPECT_TRUE(resp.snapshot.singleKanjiExpanded);
+            EXPECT_TRUE(mirror.singleKanjiExpanded);
+            EXPECT_TRUE(resp.snapshot.candidates.items.size() >= 10u);
+
+            // Windows Server は windowsTsfGrid() を注入しているため Right で +9 列移動する
+            sendKey(KeyEvent{KeyCode::Right, kModNone, 0});
+            EXPECT_TRUE(resp.snapshot.candidates.visible);
+            EXPECT_TRUE(resp.snapshot.singleKanjiExpanded);
+            EXPECT_TRUE(mirror.singleKanjiExpanded);
+            EXPECT_EQ(resp.snapshot.candidates.selectedIndex, 9u);
+
+            // F7 押下で単漢字展開フラグが解除され、IPC 経由で TSF ミラーも即 false に同期されること
+            sendKey(KeyEvent{KeyCode::F7, kModNone, 0});
+            EXPECT_FALSE(resp.snapshot.singleKanjiExpanded);
+            EXPECT_FALSE(mirror.singleKanjiExpanded);
+        }
+
+        // 4. 複数文字 ("ai" = "あい") で「単漢字...」表示後に Shift+Left で文節伸縮しても
+        //    singleKanjiExpanded == false を維持し誤グリッド化しないこと
+        sendKey(KeyEvent{KeyCode::Escape, kModNone, 0});
+        sendKey(KeyEvent{KeyCode::Escape, kModNone, 0});
+        sendKey(KeyEvent{KeyCode::Escape, kModNone, 0});
+        sendKey(KeyEvent{KeyCode::PrintableAscii, kModNone, 'a'});
+        sendKey(KeyEvent{KeyCode::PrintableAscii, kModNone, 'i'});
+        sendKey(KeyEvent{KeyCode::Space, kModNone, 0});
+        sendKey(KeyEvent{KeyCode::Space, kModNone, 0});
+        EXPECT_TRUE(resp.snapshot.candidates.visible);
+        EXPECT_FALSE(resp.snapshot.singleKanjiExpanded);
+        EXPECT_FALSE(mirror.singleKanjiExpanded);
+
+        sendKey(KeyEvent{KeyCode::Left, kModShift, 0});
+        EXPECT_FALSE(resp.snapshot.singleKanjiExpanded);
+        EXPECT_FALSE(mirror.singleKanjiExpanded);
+
+        disp.onConnectionClosed(1);
+    }
+
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
 MOKZ_TEST_MAIN()

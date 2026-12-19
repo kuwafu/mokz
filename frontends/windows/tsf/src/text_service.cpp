@@ -1767,12 +1767,12 @@ HRESULT CTextService::applySnapshotInEditSession(ITfContext* pic,
         if (snap.candidates.visible && !snap.candidates.items.empty()) {
             RECT targetRect{};
             if (queryTargetScreenRect(pic, ec, candidateAnchorRange.get(), targetRect)) {
-                candidateWindow_.show(snap.candidates, targetRect, nullptr, mirror_.singleKanjiExpanded);
+                candidateWindow_.show(snap.candidates, targetRect, nullptr, snap.singleKanjiExpanded);
             } else {
                 POINT pt{};
                 ::GetCursorPos(&pt);
                 targetRect = RECT{pt.x, pt.y, pt.x + 1, pt.y + 20};
-                candidateWindow_.show(snap.candidates, targetRect, nullptr, mirror_.singleKanjiExpanded);
+                candidateWindow_.show(snap.candidates, targetRect, nullptr, snap.singleKanjiExpanded);
             }
         } else {
             candidateWindow_.hide();

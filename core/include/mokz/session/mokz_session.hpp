@@ -22,19 +22,27 @@ namespace mokz {
 // Windows 変換サーバーでは、スレッド毎の EngineWorkspace を外部から注入して共有できる。
 class MokzSession {
 public:
-    static constexpr int CANDIDATE_PAGE_SIZE     = 9;
-    static constexpr int CANDIDATE_GRID_MAX_COLS = 4;
+    static constexpr int CANDIDATE_PAGE_SIZE     = kDefaultCandidatePageSize;
+    static constexpr int CANDIDATE_GRID_MAX_COLS = kDefaultCandidateGridMaxCols;
 
-    // 専用 EngineWorkspace を内部で確保する（Fcitx5 フロントエンド等）
-    explicit MokzSession(EngineRuntime& runtime);
+    // 専用 EngineWorkspace を内部で確保する（Fcitx5 / IBus フロントエンド等）
+    explicit MokzSession(EngineRuntime& runtime,
+                         FrontendCapabilities capabilities = FrontendCapabilities::windowsTsfGrid());
 
     // 外部所有の EngineWorkspace を借用する（mokz_server のスレッド毎ワークスペース）。
     // 呼び出し側は (1) workspace が本セッションより長く生存すること、
     // (2) 同一 workspace を複数スレッドから同時に使用しないこと を保証しなければならない。
-    MokzSession(EngineRuntime& runtime, EngineWorkspace& externalWorkspace);
+    MokzSession(EngineRuntime& runtime,
+                EngineWorkspace& externalWorkspace,
+                FrontendCapabilities capabilities = FrontendCapabilities::windowsTsfGrid());
 
     MokzSession(const MokzSession&) = delete;
     MokzSession& operator=(const MokzSession&) = delete;
+
+    void setCapabilities(FrontendCapabilities capabilities) noexcept {
+        capabilities_ = capabilities.normalized();
+    }
+    const FrontendCapabilities& capabilities() const noexcept { return capabilities_; }
 
     SessionOutput handleKeyEvent(const KeyEvent& ev);
     SessionOutput selectCandidate(int index);
@@ -84,6 +92,7 @@ private:
     bool isSingleKanjiTriggerIndex(int idx) const noexcept;
     bool isReconvertJapaneseTriggerIndex(int idx) const noexcept;
     bool isActionTriggerIndex(int idx) const noexcept;
+    int  findNormalCandidateIndex(std::string_view text) const noexcept;
     bool expandSingleKanjiCandidates();
     bool reconvertFocusedSegmentAsJapanese();
     std::string_view buildForcedKanaForRangeFixed(int startChar, int endChar) const noexcept;
@@ -126,6 +135,7 @@ private:
     EngineRuntime&                   runtime_;
     std::unique_ptr<EngineWorkspace> ownedWorkspace_; // workspace_ より先に宣言（初期化順序依存）
     EngineWorkspace&                 workspace_;
+    FrontendCapabilities             capabilities_;
     RomajiConverter   romajiConverter_;
     DualInputBuffer   dualBuffer_;
     LeftContextBuffer leftContext_;
@@ -154,9 +164,7 @@ private:
     std::vector<ViterbiSegment> gammaBackupSegments_;
     std::set<int>               gammaBackupForcedBoundaries_;
     ImeMode                     currentMode_ = ImeMode::INPUTTING;
-    std::vector<std::string>    currentSegmentCandidates_;
-    std::vector<int>            candidateCharLengths_;
-    std::vector<bool>           currentCandidateIsWhole_;
+    std::vector<CandidateEntry> currentCandidates_;
 };
 
 } // namespace mokz

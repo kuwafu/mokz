@@ -1,6 +1,6 @@
 #pragma once
 
-// Mokz Named Pipe IPC プロトコル v1 — フレーム規約
+// Mokz Named Pipe IPC プロトコル v2 — フレーム規約
 //
 // すべてのフレームは 24 byte 固定ヘッダ + 可変長ペイロードで構成される。
 // 全フィールドは固定幅リトルエンディアンで、生構造体の memcpy は禁止（binary_io.hpp 参照）。
@@ -8,7 +8,7 @@
 //   offset size field
 //   ------ ---- ----------------------------------------------
 //        0    4 magic            u32 = 0x5A4B4F4D ("MOKZ" as LE bytes 4D 4F 4B 5A)
-//        4    2 protocol_version u16 = 1
+//        4    2 protocol_version u16 = 2 (v1 との混在時は HeaderError::VersionMismatch で安全切断)
 //        6    2 msg_type         u16 (MsgType)
 //        8    4 flags            u32 (FrameFlags; 未定義ビットは必ず 0)
 //       12    4 payload_size     u32 (<= kMaxPayloadSize = 256 KiB)
@@ -25,9 +25,10 @@
 
 namespace mokz::ipc {
 
-inline constexpr std::uint32_t kMagic           = 0x5A4B4F4Du; // 'M' 'O' 'K' 'Z' (LE)
-inline constexpr std::uint16_t kProtocolVersion = 1;
-inline constexpr std::size_t   kFrameHeaderSize = 24;
+inline constexpr std::uint32_t kMagic             = 0x5A4B4F4Du; // 'M' 'O' 'K' 'Z' (LE)
+inline constexpr std::uint16_t kProtocolVersionV1 = 1;
+inline constexpr std::uint16_t kProtocolVersion   = 2;
+inline constexpr std::size_t   kFrameHeaderSize   = 24;
 
 // --- 境界値（受信側で必ず検証する） ---
 inline constexpr std::uint32_t kMaxPayloadSize      = 256u * 1024u;

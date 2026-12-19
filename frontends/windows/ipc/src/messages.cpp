@@ -57,10 +57,11 @@ bool encode(BinaryWriter& w, const SessionSnapshot& v) {
     const auto& c = v.candidates;
     const bool indexOk = c.items.empty() ? (c.selectedIndex == 0)
                                          : (c.selectedIndex < c.items.size());
+    const bool kindsOk = c.itemKinds.empty() || (c.itemKinds.size() == c.items.size());
     if (v.preedit.size() > kMaxPreeditSegments || c.items.size() > kMaxCandidates ||
         static_cast<std::uint8_t>(v.mode) > static_cast<std::uint8_t>(ImeMode::ConvertStage2) ||
         c.pageSize == 0 || c.pageSize > kMaxCandidatePageSize ||
-        (c.visible && c.items.empty()) || !indexOk) {
+        (c.visible && c.items.empty()) || !indexOk || !kindsOk) {
         w.fail();
         return false;
     }
@@ -94,6 +95,16 @@ bool encode(BinaryWriter& w, const SessionSnapshot& v) {
     w.boolean(v.tempAsciiMode);
     w.string(v.pendingRomaji, kMaxTextBytes);
     w.boolean(v.imeOpen);
+    w.boolean(v.singleKanjiExpanded);
+    w.u32(static_cast<std::uint32_t>(c.itemKinds.size()));
+    for (const CandidateKind kind : c.itemKinds) {
+        const auto rawKind = static_cast<std::uint8_t>(kind);
+        if (rawKind > kMaxCandidateKindValue) {
+            w.fail();
+            return false;
+        }
+        w.u8(rawKind);
+    }
     return w.ok();
 }
 
@@ -244,8 +255,25 @@ bool decode(BinaryReader& r, SessionSnapshot& out) {
 
     if (!r.u32(s.charPos) || !r.u32(s.preeditCursorByte) || !r.u32(s.activeSegmentIndex) ||
         !r.boolean(s.tempAsciiMode) || !r.string(s.pendingRomaji, kMaxTextBytes) ||
-        !r.boolean(s.imeOpen)) {
+        !r.boolean(s.imeOpen) || !r.boolean(s.singleKanjiExpanded)) {
         return false;
+    }
+
+    std::uint32_t nKinds = 0;
+    if (!r.arrayCount(nKinds, kMaxCandidates, 1u)) return false;
+    if (nKinds != 0u && nKinds != c.items.size()) {
+        r.fail();
+        return false;
+    }
+    c.itemKinds.reserve(nKinds);
+    for (std::uint32_t i = 0; i < nKinds; ++i) {
+        std::uint8_t rawKind = 0;
+        if (!r.u8(rawKind)) return false;
+        if (rawKind > kMaxCandidateKindValue) {
+            r.fail();
+            return false;
+        }
+        c.itemKinds.push_back(static_cast<CandidateKind>(rawKind));
     }
 
     out = std::move(s);
@@ -420,9 +448,20 @@ void clampSnapshotToLimits(SessionSnapshot& snap) {
     auto& c = snap.candidates;
     if (c.items.size() > kMaxCandidates) c.items.resize(kMaxCandidates);
     for (auto& item : c.items) item = truncateUtf8(item, kMaxTextBytes);
+    if (!c.itemKinds.empty()) {
+        if (c.itemKinds.size() != c.items.size()) {
+            c.itemKinds.resize(c.items.size(), CandidateKind::Normal);
+        }
+        for (auto& kind : c.itemKinds) {
+            if (static_cast<std::uint8_t>(kind) > kMaxCandidateKindValue) {
+                kind = CandidateKind::Normal;
+            }
+        }
+    }
     if (c.items.empty()) {
         c.visible       = false;
         c.selectedIndex = 0;
+        c.itemKinds.clear();
     } else if (c.selectedIndex >= c.items.size()) {
         c.selectedIndex = static_cast<std::uint32_t>(c.items.size() - 1);
     }

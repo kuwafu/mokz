@@ -469,9 +469,12 @@ static void ibus_mokz_engine_class_init(IBusMokzEngineClass* klass) {
 }
 
 static void ibus_mokz_engine_init(IBusMokzEngine* self) {
-    self->session           = new mokz::MokzSession(mokz::ibus_fe::sharedEngineRuntime());
-    self->table             = ibus_lookup_table_new(mokz::MokzSession::CANDIDATE_PAGE_SIZE, 0, TRUE, TRUE);
-    self->lookup_page_size  = mokz::MokzSession::CANDIDATE_PAGE_SIZE;
+    self->session = new mokz::MokzSession(
+        mokz::ibus_fe::sharedEngineRuntime(),
+        mokz::FrontendCapabilities::singleColumnList());
+    const int pageSize = self->session->capabilities().pageSize;
+    self->table             = ibus_lookup_table_new(static_cast<guint>(pageSize), 0, TRUE, TRUE);
+    self->lookup_page_size  = static_cast<guint>(pageSize);
     self->lookup_cursor_pos = 0;
     self->preedit_visible   = FALSE;
     self->lookup_visible    = FALSE;

@@ -933,4 +933,54 @@ MOKZ_TEST(IBusE2E_CandidateNavigationAndDataDirResolution) {
     EXPECT_TRUE(joinPreedit(ibBioF6.output).find("もkz") != std::string::npos);
 }
 
+MOKZ_TEST(IBusE2E_SingleColumnCapabilitiesDirectSegmentMove) {
+    mokz::EngineRuntime& rt = sharedTestRuntime();
+    EXPECT_TRUE(rt.enginesReady());
+
+    // IBus フロントエンドと同一の 1 列リスト能力設定 (supportsGridNavigation=false, pageSize=9, maxGridCols=1)
+    mokz::MokzSession session(rt, mokz::FrontendCapabilities::singleColumnList());
+    EXPECT_FALSE(session.capabilities().supportsGridNavigation);
+    EXPECT_EQ(session.capabilities().maxGridCols, 1);
+
+    // "nihongoa" -> 複数文節 ("日本語" + "あ") + 末尾文節 "あ" で単漢字展開 (10 件超)
+    (void)typeIBusAscii(session, "nihongoa");
+    auto conv = sendIBusKey(session, kKeySpace);
+    EXPECT_TRUE(conv.consumed);
+    EXPECT_TRUE(conv.output.preeditSegments.size() >= 2u);
+
+    // 末尾文節 ("あ") へ移動し γ で型付き ExpandSingleKanji トリガーを展開
+    const int lastSeg = static_cast<int>(conv.output.preeditSegments.size()) - 1;
+    while (conv.output.activeSegmentIndex < lastSeg) {
+        conv = sendIBusKey(session, kKeyRight);
+    }
+    EXPECT_EQ(conv.output.activeSegmentIndex, lastSeg);
+
+    auto gamma = sendIBusKey(session, kKeySpace);
+    EXPECT_TRUE(gamma.output.candidates.visible);
+    int skTriggerIdx = -1;
+    for (std::size_t i = 0; i < gamma.output.candidates.itemKinds.size(); ++i) {
+        if (gamma.output.candidates.itemKinds[i] == mokz::CandidateKind::ExpandSingleKanji) {
+            skTriggerIdx = static_cast<int>(i);
+            break;
+        }
+    }
+    EXPECT_TRUE(skTriggerIdx >= 0);
+    if (skTriggerIdx >= 0) {
+        auto skOut = session.selectCandidate(skTriggerIdx);
+        EXPECT_TRUE(skOut.singleKanjiExpanded);
+        EXPECT_TRUE(skOut.candidates.items.size() >= 10u);
+        EXPECT_FALSE(session.isGridColumnNavigationActive());
+
+        // PageDown で 2 ページ目へ進めても、1 列 UI の Left は -9 ジャンプではなく前文節へ直接移行する
+        auto pg = sendIBusKey(session, kKeyPageDown);
+        EXPECT_TRUE(pg.output.candidates.selectedIndex >= 9);
+        EXPECT_FALSE(session.isGridColumnNavigationActive());
+
+        auto leftMove = sendIBusKey(session, kKeyLeft);
+        EXPECT_FALSE(leftMove.output.candidates.visible);
+        EXPECT_FALSE(leftMove.output.singleKanjiExpanded);
+        EXPECT_EQ(leftMove.output.activeSegmentIndex, lastSeg - 1);
+    }
+}
+
 MOKZ_TEST_MAIN()
