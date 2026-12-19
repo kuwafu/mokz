@@ -49,9 +49,10 @@ struct FrontendCapabilities {
 };
 
 enum class ImeMode : uint8_t {
-    INPUTTING      = 0,
-    CONVERT_STAGE1 = 1,
-    CONVERT_STAGE2 = 2
+    INPUTTING       = 0,
+    CONVERT_STAGE1  = 1,
+    CONVERT_STAGE2  = 2,
+    SEGMENT_EDITING = 3
 };
 
 enum class PreeditStyle : uint8_t {

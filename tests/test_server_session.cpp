@@ -504,11 +504,12 @@ MOKZ_TEST(CompositionPreservingImeModeToggleInServer) {
                                   KeyEventRequest{sid, KeyEvent{KeyCode::Escape, kModNone, 0}}, resp));
         EXPECT_FALSE(resp.snapshot.candidates.visible);
         EXPECT_TRUE(resp.snapshot.committedText.empty());
-        // Issue #28: 状態 β で BackSpace -> α へ戻らず β を保持したまま末尾 1 文字削除 ("アッシリ" / 4文字)
+        // Issue #28 / #39: 状態 β で BackSpace -> α へ戻らず専用状態 ε (SEGMENT_EDITING) へ遷移し
+        // 選択中文節の末尾 1 文字を削除 ("アッシリ" / 4文字)。IPC v2 互換のため ConvertStage1 へ射影される。
         EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
                                   KeyEventRequest{sid, KeyEvent{KeyCode::BackSpace, kModNone, 0}}, resp));
         EXPECT_TRUE(resp.snapshot.consumed);
-        EXPECT_EQ(resp.snapshot.mode, ImeMode::ConvertStage2);
+        EXPECT_EQ(resp.snapshot.mode, ImeMode::ConvertStage1);
         EXPECT_FALSE(resp.snapshot.candidates.visible);
         EXPECT_TRUE(resp.snapshot.committedText.empty());
         EXPECT_TRUE(resp.snapshot.hasComposition);
@@ -1082,6 +1083,97 @@ MOKZ_TEST(Batch6BPurgeKeyEventUnifiedParity) {
         mokz::KeyEvent{mokz::KeyCode::PrintableAscii, mokz::KeyMod_None, 'd'}));
     EXPECT_FALSE(mokz::MokzSession::isPurgeKeyEvent(
         mokz::KeyEvent{mokz::KeyCode::PrintableAscii, mokz::KeyMod_Ctrl, 'c'}));
+}
+
+MOKZ_TEST(Batch8ServerIpcSegmentEditingProjectionAndCaretRoundTrip) {
+    const auto tmpDir = std::filesystem::temp_directory_path() / "mokz_test_batch8_ipc_eps";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+
+    {
+        mokz::EngineRuntime runtime;
+        runtime.initHistoryOnly(tmpDir / "user");
+        runtime.history().recordCommit("とうきょうと", "東京都");
+        runtime.history().recordCommit("えき", "駅");
+
+        SessionManager   sessions(runtime);
+        ServerDispatcher disp(runtime, sessions, nullptr, false, 7788);
+        disp.onConnectionOpened(1);
+
+        std::uint64_t        reqId = 1;
+        SessionStateResponse resp;
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::CreateSession, reqId++,
+                                  CreateSessionRequest{1001, ClientArch::X64, "notepad.exe"}, resp));
+        EXPECT_EQ(resp.status, Status::Ok);
+        const std::uint64_t sid = resp.sessionId;
+
+        mokz::tsf::LocalMirrorState mirror;
+        mirror.imeOpen = true;
+        auto sendKey = [&](KeyEvent ev) {
+            EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                      KeyEventRequest{sid, ev}, resp));
+            EXPECT_EQ(resp.status, Status::Ok);
+            mirror.updateFromSnapshot(resp.snapshot);
+        };
+
+        // "toukyouto" -> Space -> β ("東京都", ConvertStage2, 縦棒キャレットは末尾 UTF-16=3)
+        for (char c : std::string("toukyouto")) {
+            sendKey(KeyEvent{KeyCode::PrintableAscii, kModNone, static_cast<std::uint8_t>(c)});
+        }
+        sendKey(KeyEvent{KeyCode::Space, kModNone, 0});
+        EXPECT_EQ(resp.snapshot.mode, ImeMode::ConvertStage2);
+        EXPECT_EQ(joinPreedit(resp.snapshot), std::string("東京都"));
+        EXPECT_EQ(mokz::tsf::computePreeditCaretUtf16Offset(resp.snapshot), 3u);
+
+        // BS -> ε (IPC v2 互換のため ConvertStage1 へ射影、"東京"、縦棒キャレット UTF-16=2)
+        sendKey(KeyEvent{KeyCode::BackSpace, kModNone, 0});
+        EXPECT_TRUE(resp.snapshot.consumed);
+        EXPECT_EQ(resp.snapshot.mode, ImeMode::ConvertStage1);
+        EXPECT_FALSE(resp.snapshot.candidates.visible);
+        EXPECT_FALSE(resp.snapshot.singleKanjiExpanded);
+        EXPECT_EQ(resp.snapshot.preedit[0].text, std::string("東京"));
+        EXPECT_EQ(resp.snapshot.preedit[0].style, PreeditStyle::Highlight);
+        EXPECT_EQ(resp.snapshot.charPos, 2u);
+        EXPECT_EQ(mokz::tsf::computePreeditCaretUtf16Offset(resp.snapshot), 2u);
+
+        // Left -> 文節内キャレット移動 (UTF-16=1) が TSF キャレット計算へそのまま反映されること
+        sendKey(KeyEvent{KeyCode::Left, kModNone, 0});
+        EXPECT_EQ(resp.snapshot.mode, ImeMode::ConvertStage1);
+        EXPECT_EQ(resp.snapshot.charPos, 1u);
+        EXPECT_EQ(mokz::tsf::computePreeditCaretUtf16Offset(resp.snapshot), 1u);
+
+        // Right -> 末尾へ戻り "eki" 追記 ("東京えき", 自動確定せず ε 維持)
+        sendKey(KeyEvent{KeyCode::Right, kModNone, 0});
+        for (char c : std::string("eki")) {
+            sendKey(KeyEvent{KeyCode::PrintableAscii, kModNone, static_cast<std::uint8_t>(c)});
+        }
+        EXPECT_TRUE(resp.snapshot.committedText.empty());
+        EXPECT_EQ(resp.snapshot.mode, ImeMode::ConvertStage1);
+        EXPECT_EQ(joinPreedit(resp.snapshot), std::string("東京えき"));
+        EXPECT_EQ(mokz::tsf::computePreeditCaretUtf16Offset(resp.snapshot), 4u);
+
+        // Space -> 再変換 (ε -> γ: ["東京", "駅"], ConvertStage2, 候補窓表示, active=1)
+        sendKey(KeyEvent{KeyCode::Space, kModNone, 0});
+        EXPECT_EQ(resp.snapshot.mode, ImeMode::ConvertStage2);
+        EXPECT_TRUE(resp.snapshot.candidates.visible);
+        EXPECT_EQ(resp.snapshot.preedit.size(), size_t{2});
+        EXPECT_EQ(resp.snapshot.preedit[0].text, std::string("東京"));
+        EXPECT_EQ(resp.snapshot.preedit[1].text, std::string("駅"));
+        EXPECT_EQ(resp.snapshot.activeSegmentIndex, 1u);
+
+        // 再度 BS (ε) -> Esc で削除直前の γ (["東京", "駅"], 候補窓表示) へ完全ロールバック
+        sendKey(KeyEvent{KeyCode::BackSpace, kModNone, 0});
+        EXPECT_EQ(resp.snapshot.mode, ImeMode::ConvertStage1);
+        EXPECT_FALSE(resp.snapshot.candidates.visible);
+        sendKey(KeyEvent{KeyCode::Escape, kModNone, 0});
+        EXPECT_EQ(resp.snapshot.mode, ImeMode::ConvertStage2);
+        EXPECT_TRUE(resp.snapshot.candidates.visible);
+        EXPECT_EQ(joinPreedit(resp.snapshot), std::string("東京駅"));
+
+        disp.onConnectionClosed(1);
+    }
+
+    std::filesystem::remove_all(tmpDir, ec);
 }
 
 MOKZ_TEST_MAIN()

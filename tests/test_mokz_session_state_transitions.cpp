@@ -157,19 +157,20 @@ MOKZ_TEST(Issue19ConvertingCharCaretAndAutoSegmentFollow) {
         EXPECT_EQ(out.preeditCursorByte, static_cast<int>(leftPre.size()));
     }
 
-    // Issue #28: 状態 β での BackSpace: α へ戻さず状態 β を保持したまま末尾 1 文字 ('気') を削除し、
-    // 縦棒キャレットを全体末尾 (6文字) に維持する (β -> β)
+    // Issue #39: 状態 β での BackSpace: α へ戻さず専用状態 ε (SEGMENT_EDITING) へ移行し、
+    // 選択中文節 0 ("今日は") の末尾 1 文字 ('は') を削除して文節内末尾キャレット (2文字) に配置する (β -> ε)
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
     EXPECT_TRUE(out.consumed);
-    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
     EXPECT_FALSE(out.candidates.visible);
     EXPECT_TRUE(out.hasComposition);
     EXPECT_TRUE(out.committedText.empty());
-    EXPECT_EQ(out.preeditSegments[0].text, std::string("今日は"));
+    EXPECT_EQ(out.activeSegmentIndex, 0);
+    EXPECT_EQ(out.preeditSegments[0].text, std::string("今日"));
     EXPECT_EQ(out.preeditSegments[1].text, chosenSeg1Word);
-    EXPECT_EQ(out.preeditSegments[2].text, std::string("天"));
-    EXPECT_EQ(out.charPos, 6);
-    EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
+    EXPECT_EQ(out.preeditSegments[2].text, std::string("天気"));
+    EXPECT_EQ(out.charPos, 2);
+    EXPECT_EQ(out.preeditCursorByte, static_cast<int>(std::string("今日").size()));
     EXPECT_FALSE(session.isCharCaretMode());
 
     // 状態 β での Enter (全文確定: β -> Δ)
@@ -184,7 +185,7 @@ MOKZ_TEST(Issue19ConvertingCharCaretAndAutoSegmentFollow) {
     EXPECT_EQ(out.committedText, std::string("今日は良い天気"));
     EXPECT_FALSE(out.hasComposition);
 
-    // Issue #28: 文節 2 ("天気") を選択した状態で BackSpace -> β 保持のまま末尾 1 文字削除 ("今日は良い天", charPos == 6)
+    // Issue #39: 文節 2 ("天気") を選択した状態で BackSpace -> ε へ移行し選択中文節末尾 1 文字削除 ("今日は良い天", charPos == 6)
     for (char c : std::string("kyouhaiitenki")) {
         EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
     }
@@ -194,7 +195,7 @@ MOKZ_TEST(Issue19ConvertingCharCaretAndAutoSegmentFollow) {
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
     EXPECT_EQ(out.activeSegmentIndex, 2);
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
-    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
     EXPECT_FALSE(out.candidates.visible);
     EXPECT_TRUE(out.committedText.empty());
     EXPECT_TRUE(out.hasComposition);
@@ -888,42 +889,47 @@ MOKZ_TEST(Issue25StateTransitionsCaretBackSpaceAndAltBoundary) {
         EXPECT_EQ(out.activeSegmentIndex, 0);
         expectCaretAtCompositionEnd(out);
 
-        // Issue #28: β で非末尾文節 (seg 0: "今日は") 選択中の BackSpace ->
-        // α へ巻き戻さず確定もせず状態 β を保持したまま末尾 1 文字 ('気') を削除 ("今日は良い天", charPos == 6)
+        // Issue #39: β で非末尾文節 (seg 0: "今日は") 選択中の BackSpace ->
+        // α へ巻き戻さず確定もせず専用状態 ε (SEGMENT_EDITING) で選択中文節末尾 1 文字 ('は') を削除 ("今日良い天気", charPos == 2)
         out = sendChecked(specialKey(mokz::KeyCode::BackSpace));
-        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
         EXPECT_FALSE(out.candidates.visible);
         EXPECT_TRUE(out.committedText.empty());
         EXPECT_TRUE(out.hasComposition);
-        EXPECT_EQ(joinPreedit(out), std::string("今日は良い天"));
-        expectCaretAtCompositionEnd(out);
-        // 連続 BackSpace で末尾 1 文字文節 ('天') が削除されても状態 β を維持 ("今日は良い", charPos == 5)
+        EXPECT_EQ(out.activeSegmentIndex, 0);
+        EXPECT_EQ(joinPreedit(out), std::string("今日良い天気"));
+        EXPECT_EQ(out.charPos, 2);
+        EXPECT_EQ(out.preeditCursorByte, static_cast<int>(std::string("今日").size()));
+        // 連続 BackSpace で選択中文節をさらに 1 文字削除しても状態 ε を維持 ("今良い天気", charPos == 1)
         out = sendChecked(specialKey(mokz::KeyCode::BackSpace));
-        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
         EXPECT_FALSE(out.candidates.visible);
-        EXPECT_EQ(joinPreedit(out), std::string("今日は良い"));
-        expectCaretAtCompositionEnd(out);
-        // そのまま Space で残り文字列に対して再度イベント β（再変換・候補展開）が発火すること
+        EXPECT_EQ(joinPreedit(out), std::string("今良い天気"));
+        EXPECT_EQ(out.charPos, 1);
+        EXPECT_EQ(out.preeditCursorByte, static_cast<int>(std::string("今").size()));
+        // そのまま Space で固定プレフィックス ("今") を維持しつつ右側文節を再変換・候補展開 (ε -> γ)
         out = sendChecked(specialKey(mokz::KeyCode::Space));
         EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
         EXPECT_TRUE(out.candidates.visible);
         EXPECT_TRUE(out.committedText.empty());
         expectCaretAtCompositionEnd(out);
 
-        // β で中間文節 (seg 1: "良い") 選択中の BackSpace -> β 保持のまま末尾 1 文字削除
+        // β で中間文節 (seg 1: "良い") 選択中の BackSpace -> ε へ移行し選択中文節 1 の末尾 1 文字削除 ("今日は良天気")
         session.reset();
         (void)typeRaw("kyouhaiitenki");
         out = sendChecked(specialKey(mokz::KeyCode::Space));
         out = sendChecked(specialKey(mokz::KeyCode::Right));
         EXPECT_EQ(out.activeSegmentIndex, 1);
         out = sendChecked(specialKey(mokz::KeyCode::BackSpace));
-        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
         EXPECT_FALSE(out.candidates.visible);
-        EXPECT_EQ(joinPreedit(out), std::string("今日は良い天"));
-        expectCaretAtCompositionEnd(out);
+        EXPECT_EQ(out.activeSegmentIndex, 1);
+        EXPECT_EQ(joinPreedit(out), std::string("今日は良天気"));
+        EXPECT_EQ(out.charPos, 4);
+        EXPECT_EQ(out.preeditCursorByte, static_cast<int>(std::string("今日は良").size()));
 
         // 状態 γ (候補ポップ表示中、seg 0 選択中) での BackSpace ->
-        // ポップを閉じて状態 β を保持したまま末尾 1 文字を削除し、縦棒キャレットを末尾に維持
+        // ポップを閉じて専用状態 ε へ移行し、選択中文節 0 の表示文字列の末尾 1 文字を削除、文節内キャレット配置
         session.reset();
         (void)typeRaw("kyouhaiitenki");
         out = sendChecked(specialKey(mokz::KeyCode::Space)); // β
@@ -931,14 +937,20 @@ MOKZ_TEST(Issue25StateTransitionsCaretBackSpaceAndAltBoundary) {
         EXPECT_TRUE(out.candidates.visible);
         EXPECT_EQ(out.activeSegmentIndex, 0);
         expectCaretAtCompositionEnd(out);
+        std::string expectedSeg0 = out.preeditSegments[0].text;
+        const int seg0CharsBefore = static_cast<int>(mokz::KanaUtils::countUtf8Chars(expectedSeg0));
+        EXPECT_TRUE(seg0CharsBefore >= 2);
+        mokz::KanaUtils::eraseUtf8CharAt(expectedSeg0, seg0CharsBefore - 1);
         out = sendChecked(specialKey(mokz::KeyCode::BackSpace));
-        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
         EXPECT_FALSE(out.candidates.visible);
         EXPECT_TRUE(out.committedText.empty());
         EXPECT_TRUE(out.hasComposition);
-        EXPECT_EQ(out.preeditSegments[2].text, std::string("天"));
-        expectCaretAtCompositionEnd(out);
-        // 削除後の Space で再変換・候補展開が発火すること
+        EXPECT_EQ(out.preeditSegments[0].text, expectedSeg0);
+        EXPECT_EQ(out.preeditSegments[2].text, std::string("天気"));
+        EXPECT_EQ(out.charPos, seg0CharsBefore - 1);
+        EXPECT_EQ(out.preeditCursorByte, static_cast<int>(expectedSeg0.size()));
+        // 削除後の Space で再変換・候補展開 (ε -> γ) が発火すること
         out = sendChecked(specialKey(mokz::KeyCode::Space));
         EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
         EXPECT_TRUE(out.candidates.visible);
@@ -1180,14 +1192,14 @@ MOKZ_TEST(Issue28StateBetaBackSpaceKeepsBetaAndSpaceRevertsRemaining) {
         expectCaretAtEnd(out);
 
         out = sendChecked(specialKey(mokz::KeyCode::BackSpace));
-        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
         EXPECT_FALSE(out.candidates.visible);
         EXPECT_TRUE(out.hasComposition);
         EXPECT_TRUE(out.committedText.empty());
         EXPECT_EQ(joinPreedit(out), std::string("今日"));
         expectCaretAtEnd(out);
 
-        // 削除後に Space -> 残りの文字列 ("きょう") に対して再度イベント β（再変換・候補展開）が発火
+        // 削除後に Space -> 残りの文字列 ("きょう") に対して再変換・候補展開 (ε -> γ) が発火
         out = sendChecked(specialKey(mokz::KeyCode::Space));
         EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
         EXPECT_TRUE(out.candidates.visible);
@@ -1220,14 +1232,14 @@ MOKZ_TEST(Issue28StateBetaBackSpaceKeepsBetaAndSpaceRevertsRemaining) {
         auto out = sendChecked(specialKey(mokz::KeyCode::Space));
         EXPECT_EQ(joinPreedit(out), std::string("今日は"));
 
-        out = sendChecked(specialKey(mokz::KeyCode::BackSpace)); // "今日" (β)
-        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        out = sendChecked(specialKey(mokz::KeyCode::BackSpace)); // "今日" (ε)
+        EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
         EXPECT_FALSE(out.candidates.visible);
         EXPECT_EQ(joinPreedit(out), std::string("今日"));
         expectCaretAtEnd(out);
 
-        out = sendChecked(specialKey(mokz::KeyCode::BackSpace)); // "今" (β)
-        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        out = sendChecked(specialKey(mokz::KeyCode::BackSpace)); // "今" (ε)
+        EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
         EXPECT_FALSE(out.candidates.visible);
         EXPECT_EQ(joinPreedit(out), std::string("今"));
         expectCaretAtEnd(out);
@@ -1240,17 +1252,20 @@ MOKZ_TEST(Issue28StateBetaBackSpaceKeepsBetaAndSpaceRevertsRemaining) {
     }
 
     // 3. 複数文節 ("きょうはいいてんき" -> ["今日は", "良い", "天気"]):
-    //    β で BackSpace を押しても先行文節がひらがなへ巻き戻らず β を維持し、
-    //    末尾文節削除後に Space で残り文字列を再変換・候補展開すること
+    //    末尾文節 ("天気") を選択して BackSpace を押しても先行文節がひらがなへ巻き戻らず ε を維持し、
+    //    空文節のまま Space で先行文節に対して状態 γ（再変換・候補展開）へ復帰すること
     {
         session.reset();
         (void)typeRaw("kyouhaiitenki");
         auto out = sendChecked(specialKey(mokz::KeyCode::Space));
         EXPECT_EQ(out.preeditSegments.size(), size_t{3});
         EXPECT_EQ(joinPreedit(out), std::string("今日は良い天気"));
+        out = sendChecked(specialKey(mokz::KeyCode::Right));
+        out = sendChecked(specialKey(mokz::KeyCode::Right));
+        EXPECT_EQ(out.activeSegmentIndex, 2);
 
         out = sendChecked(specialKey(mokz::KeyCode::BackSpace));
-        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
         EXPECT_FALSE(out.candidates.visible);
         EXPECT_TRUE(out.committedText.empty());
         EXPECT_EQ(out.preeditSegments.size(), size_t{3});
@@ -1260,11 +1275,12 @@ MOKZ_TEST(Issue28StateBetaBackSpaceKeepsBetaAndSpaceRevertsRemaining) {
         expectCaretAtEnd(out);
 
         out = sendChecked(specialKey(mokz::KeyCode::BackSpace));
-        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
         EXPECT_FALSE(out.candidates.visible);
-        EXPECT_EQ(out.preeditSegments.size(), size_t{2});
+        EXPECT_EQ(out.preeditSegments.size(), size_t{3});
         EXPECT_EQ(out.preeditSegments[0].text, std::string("今日は"));
         EXPECT_EQ(out.preeditSegments[1].text, std::string("良い"));
+        EXPECT_EQ(out.preeditSegments[2].text, std::string(""));
         expectCaretAtEnd(out);
 
         out = sendChecked(specialKey(mokz::KeyCode::Space));
@@ -1272,6 +1288,8 @@ MOKZ_TEST(Issue28StateBetaBackSpaceKeepsBetaAndSpaceRevertsRemaining) {
         EXPECT_TRUE(out.candidates.visible);
         EXPECT_TRUE(out.committedText.empty());
         EXPECT_EQ(out.preeditSegments.size(), size_t{2});
+        EXPECT_EQ(out.preeditSegments[0].text, std::string("今日は"));
+        EXPECT_EQ(out.preeditSegments[1].text, std::string("良い"));
         expectCaretAtEnd(out);
     }
 
@@ -1515,6 +1533,483 @@ MOKZ_TEST(Issue29StateGammaHorizontalArrowsDirectSegmentAndGridEdges) {
             EXPECT_EQ(out.preeditSegments[static_cast<size_t>(kouSegIdx)].text, chosenRightSingle);
             expectCaretAtEnd(out);
         }
+    }
+
+    std::filesystem::remove_all(synthDir, ec);
+}
+
+// Issue #39 (Batch 8): 専用状態 ε (SEGMENT_EDITING) の全仕様網羅テスト
+// - β/γ 選択文節での BS 1 文字削り（漢字表示のまま 1 文字ずつ減る・ひらがな巻き戻しなし）と ε 遷移
+// - 途中削り＋追記＋Space/Tab（東京都 -> BS -> 東京 + えき -> [東京][駅] in γ）
+// - 全消し＋追記＋右側文節巻き込み再変換（[今日は][同仕様][もない] -> [今日は][どうしようもない] in γ）
+// - 通常の β/γ でのハイブリッド自動確定維持
+// - Enter（pending フラッシュ含む全体確定）、Esc（β/γ 元状態への完全ロールバック）
+// - Left/Right（固定プレフィックス/追記部境界を跨ぐカーソル移動・途中挿入・Delete）
+// - 空文節での追加 BS 安全 no-op（leftSegments 不破壊）と単一文節空での IDLE 遷移
+// - 英語混在入力 (Shift+大文字 / 一時英数)、F6..F10、I-4 未確定上限ガード、未処理ナビキー安全消費＆wouldConsume() 一致
+MOKZ_TEST(Issue39SegmentEditingModeEpsilonComprehensive) {
+    const auto synthDir = std::filesystem::temp_directory_path() / "mokz_test_issue39_epsilon";
+    std::error_code ec;
+    std::filesystem::remove_all(synthDir, ec);
+    std::filesystem::create_directories(synthDir, ec);
+
+    // 決定的合成モデル（東京/駅、今日は/同仕様/もない/どうしようもない）
+    {
+        struct Entry {
+            std::string yomi;
+            std::string surface;
+            uint16_t lid;
+            uint16_t rid;
+            int16_t cost;
+        };
+        std::vector<Entry> entries = {
+            {"きょう", "今日", 1, 1, 100},
+            {"は", "は", 2, 2, 50},
+            {"どうしよう", "同仕様", 1, 1, 100},
+            {"どうしよう", "どうしよう", 1, 1, 900},
+            {"もない", "もない", 2, 2, 80},
+            {"どうしようもない", "どうしようもない", 1, 1, 50},
+            {"とうきょうと", "東京都", 1, 1, 80},
+            {"とうきょう", "東京", 1, 1, 100},
+            {"えき", "駅", 1, 1, 90},
+            {"えき", "液", 1, 1, 400},
+            {"あ", "あ", 1, 1, 100},
+            {"か", "か", 2, 2, 80},
+            {"ん", "ん", 2, 2, 80},
+        };
+        marisa::Keyset keyset;
+        for (const auto& e : entries) {
+            keyset.push_back(e.yomi.c_str(), e.yomi.size());
+        }
+        marisa::Trie trie;
+        trie.build(keyset);
+        const auto tmpMarisa = synthDir / "_tmp_eps.marisa";
+        trie.save(tmpMarisa.string().c_str());
+        std::vector<char> marisaBytes;
+        {
+            std::ifstream ifs(tmpMarisa, std::ios::binary | std::ios::ate);
+            EXPECT_TRUE(static_cast<bool>(ifs));
+            const auto sz = ifs.tellg();
+            ifs.seekg(0);
+            marisaBytes.resize(static_cast<size_t>(sz));
+            ifs.read(marisaBytes.data(), sz);
+        }
+        std::filesystem::remove(tmpMarisa, ec);
+
+        std::vector<std::vector<Entry>> byKeyId(trie.size());
+        for (const auto& e : entries) {
+            marisa::Agent agent;
+            agent.set_query(e.yomi.c_str(), e.yomi.size());
+            EXPECT_TRUE(trie.lookup(agent));
+            byKeyId[agent.key().id()].push_back(e);
+        }
+        std::vector<uint32_t> tokenOffsets;
+        std::vector<hp_ime::WordToken> tokens;
+        std::vector<char> stringPool;
+        for (size_t kid = 0; kid < trie.size(); ++kid) {
+            tokenOffsets.push_back(static_cast<uint32_t>(tokens.size()));
+            for (const auto& e : byKeyId[kid]) {
+                hp_ime::WordToken tok{};
+                tok.string_offset = static_cast<uint32_t>(stringPool.size());
+                tok.left_pos_id   = e.lid;
+                tok.right_pos_id  = e.rid;
+                tok.cost          = e.cost;
+                tok.flags         = 0;
+                tokens.push_back(tok);
+                stringPool.insert(stringPool.end(), e.surface.begin(), e.surface.end());
+                stringPool.push_back('\0');
+            }
+        }
+        tokenOffsets.push_back(static_cast<uint32_t>(tokens.size()));
+
+        constexpr uint32_t kPosCount = 4;
+        std::vector<int16_t> posMatrix(kPosCount * kPosCount, 100);
+        hp_ime::DictHeader dhdr{};
+        std::memcpy(dhdr.magic, "MYIMEDIC", 8);
+        dhdr.version            = 1;
+        dhdr.marisa_size        = static_cast<uint32_t>(marisaBytes.size());
+        dhdr.marisa_offset      = 64;
+        const uint64_t tokOffPos = hp_ime::align64(dhdr.marisa_offset + dhdr.marisa_size);
+        const uint64_t tokOffLen = tokenOffsets.size() * sizeof(uint32_t);
+        dhdr.token_table_offset = hp_ime::align64(tokOffPos + tokOffLen);
+        dhdr.token_count        = static_cast<uint32_t>(tokens.size());
+        dhdr.token_stride       = sizeof(hp_ime::WordToken);
+        dhdr.string_pool_offset = hp_ime::align64(dhdr.token_table_offset + tokens.size() * sizeof(hp_ime::WordToken));
+        dhdr.string_pool_size   = static_cast<uint32_t>(stringPool.size());
+        dhdr.pos_count          = kPosCount;
+        dhdr.pos_matrix_offset  = hp_ime::align64(dhdr.string_pool_offset + dhdr.string_pool_size);
+        const uint64_t dictSize = hp_ime::align64(dhdr.pos_matrix_offset + posMatrix.size() * sizeof(int16_t));
+        std::vector<char> dictBuf(static_cast<size_t>(dictSize), 0);
+        std::memcpy(dictBuf.data(), &dhdr, sizeof(dhdr));
+        std::memcpy(dictBuf.data() + dhdr.marisa_offset, marisaBytes.data(), marisaBytes.size());
+        std::memcpy(dictBuf.data() + tokOffPos, tokenOffsets.data(), tokOffLen);
+        std::memcpy(dictBuf.data() + dhdr.token_table_offset, tokens.data(), tokens.size() * sizeof(hp_ime::WordToken));
+        std::memcpy(dictBuf.data() + dhdr.string_pool_offset, stringPool.data(), stringPool.size());
+        std::memcpy(dictBuf.data() + dhdr.pos_matrix_offset, posMatrix.data(), posMatrix.size() * sizeof(int16_t));
+        std::ofstream(synthDir / "dict.bin", std::ios::binary | std::ios::trunc)
+            .write(dictBuf.data(), static_cast<std::streamsize>(dictBuf.size()));
+
+        hp_ime::KenLM4Header lhdr{};
+        std::memcpy(lhdr.magic, "MYKENLM4", 8);
+        lhdr.version   = 1;
+        lhdr.max_order = 4;
+        const uint64_t tablesStart = sizeof(hp_ime::KenLM4Header) + sizeof(hp_ime::QuantCodebook);
+        for (int i = 0; i < 4; ++i) {
+            lhdr.counts[i]  = 0;
+            lhdr.offsets[i] = tablesStart;
+        }
+        hp_ime::QuantCodebook cb{};
+        {
+            std::ofstream ofs(synthDir / "kenlm.binary", std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(&lhdr), sizeof(lhdr));
+            ofs.write(reinterpret_cast<const char*>(&cb), sizeof(cb));
+        }
+
+        constexpr uint32_t kVocab = 16;
+        auto align64Sz = [](size_t v) { return (v + 63) & ~size_t(63); };
+        hp_ime::RerankerHeader rhdr{};
+        std::memcpy(rhdr.magic, "MYGRULM1", 8);
+        rhdr.version         = 1;
+        rhdr.vocab_size      = kVocab;
+        rhdr.embed_dim       = 64;
+        rhdr.hidden_dim      = 128;
+        rhdr.num_layers      = 2;
+        rhdr.char_map_count  = 1;
+        rhdr.char_map_offset = 64;
+        rhdr.weights_offset  = 128;
+        size_t off = rhdr.weights_offset;
+        auto advance = [&](size_t len) { off = align64Sz(off + len); };
+        advance(kVocab * 64);
+        advance(kVocab * sizeof(float));
+        advance(384 * 64);
+        advance(384 * sizeof(float));
+        advance(384 * sizeof(float));
+        advance(384 * 128);
+        advance(384 * sizeof(float));
+        advance(384 * sizeof(float));
+        advance(384 * 128);
+        advance(384 * sizeof(float));
+        advance(384 * sizeof(float));
+        advance(384 * 128);
+        advance(384 * sizeof(float));
+        advance(384 * sizeof(float));
+        advance(64 * 128);
+        advance(64 * sizeof(float));
+        advance(64 * sizeof(float));
+        advance(kVocab * sizeof(float));
+        std::vector<char> rerankBuf(off, 0);
+        std::memcpy(rerankBuf.data(), &rhdr, sizeof(rhdr));
+        hp_ime::CharMapEntry cme{0x4ECA, 4, 0};
+        std::memcpy(rerankBuf.data() + rhdr.char_map_offset, &cme, sizeof(cme));
+        {
+            std::ofstream ofs(synthDir / "reranker.bin", std::ios::binary | std::ios::trunc);
+            ofs.write(rerankBuf.data(), static_cast<std::streamsize>(rerankBuf.size()));
+        }
+    }
+
+    mokz::EngineRuntime runtime;
+    EXPECT_TRUE(runtime.init(synthDir, synthDir / "user"));
+    mokz::MokzSession session(runtime);
+
+    auto sendChecked = [&](const mokz::KeyEvent& ev) {
+        const bool pred = session.wouldConsume(ev);
+        auto out = session.handleKeyEvent(ev);
+        EXPECT_EQ(out.consumed, pred);
+        return out;
+    };
+    auto typeRaw = [&](std::string_view s) {
+        mokz::SessionOutput last;
+        for (char c : s) {
+            last = sendChecked(asciiKey(c));
+        }
+        return last;
+    };
+
+    // 1. 途中削り＋追記＋Space/Tab: [東京都] -> BS×1 (東京, ε) -> "eki" (東京えき) -> Space/Tab -> [東京][駅] (γ)
+    for (mokz::KeyCode trigger : {mokz::KeyCode::Space, mokz::KeyCode::Tab}) {
+        session.reset();
+        (void)typeRaw("toukyouto");
+        auto out = sendChecked(specialKey(mokz::KeyCode::Space)); // β
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_FALSE(out.candidates.visible);
+        EXPECT_EQ(joinPreedit(out), std::string("東京都"));
+
+        out = sendChecked(specialKey(mokz::KeyCode::BackSpace)); // ε: "東京"
+        EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
+        EXPECT_FALSE(out.candidates.visible);
+        EXPECT_TRUE(out.committedText.empty());
+        EXPECT_EQ(joinPreedit(out), std::string("東京"));
+        EXPECT_EQ(out.charPos, 2);
+        EXPECT_EQ(out.preeditCursorByte, static_cast<int>(std::string("東京").size()));
+
+        // ε 中の文字追記は自動確定せず文節内へ追記される
+        out = typeRaw("eki");
+        EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
+        EXPECT_TRUE(out.committedText.empty());
+        EXPECT_EQ(joinPreedit(out), std::string("東京えき"));
+        EXPECT_EQ(out.charPos, 4);
+        EXPECT_EQ(out.preeditCursorByte, static_cast<int>(std::string("東京えき").size()));
+
+        // Space / Tab で固定プレフィックス ("東京") 維持のまま "えき" を再変換し状態 γ へ
+        out = sendChecked(specialKey(trigger));
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_TRUE(out.candidates.visible);
+        EXPECT_TRUE(out.committedText.empty());
+        EXPECT_EQ(out.preeditSegments.size(), size_t{2});
+        EXPECT_EQ(out.preeditSegments[0].text, std::string("東京"));
+        EXPECT_EQ(out.preeditSegments[1].text, std::string("駅"));
+        EXPECT_EQ(out.activeSegmentIndex, 1);
+        EXPECT_EQ(joinPreedit(out), std::string("東京駅"));
+    }
+
+    // 2. 全消し＋追記＋右側文節巻き込み再変換 & 空文節での追加 BS 安全 no-op
+    //    [今日は][同仕様][もない] を作るため kyouha + doushiyou + monai ではなく、
+    //    まずは kyouha(今日は) + doushiyou(同仕様) + monai(もない) を変換する。
+    //    ("どうしようもない" が辞書一語でも 1 回目は "同仕様" を選ぶ/直接構築する)
+    {
+        session.reset();
+        // まず "どうしよう" を "同仕様" に変換確定せず、3 文節になる読みをテストする
+        // 辞書上 "どうしようもない" の方がコスト低いので、Shift+Left で [今日は][同仕様][もない] 状態を作る
+        (void)typeRaw("kyouhadoushiyoumonai");
+        auto out = sendChecked(specialKey(mokz::KeyCode::Space)); // β
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_EQ(out.preeditSegments[0].text, std::string("今日は"));
+        // seg 1 へ移動して "どうしようもない" (8文字) を 3 回縮め、[今日は][同仕様][もない] を構築
+        out = sendChecked(specialKey(mokz::KeyCode::Right));
+        EXPECT_EQ(out.activeSegmentIndex, 1);
+        for (int shrink = 0; shrink < 3; ++shrink) {
+            out = sendChecked(specialKey(mokz::KeyCode::Left, mokz::KeyMod_Shift));
+        }
+        EXPECT_EQ(out.preeditSegments.size(), size_t{3});
+        EXPECT_EQ(out.preeditSegments[0].text, std::string("今日は"));
+        EXPECT_EQ(out.preeditSegments[1].text, std::string("同仕様"));
+        EXPECT_EQ(out.preeditSegments[2].text, std::string("もない"));
+        EXPECT_EQ(out.activeSegmentIndex, 1);
+
+        // BS×1..3 で "同仕様" -> "同仕" -> "同" -> ""（ひらがな巻き戻しなし、左/右文節維持、ε 継続）
+        out = sendChecked(specialKey(mokz::KeyCode::BackSpace));
+        EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
+        EXPECT_EQ(out.preeditSegments[0].text, std::string("今日は"));
+        EXPECT_EQ(out.preeditSegments[1].text, std::string("同仕"));
+        EXPECT_EQ(out.preeditSegments[2].text, std::string("もない"));
+        EXPECT_EQ(out.activeSegmentIndex, 1);
+        EXPECT_EQ(out.charPos, 5); // "今日は"(3) + "同仕"(2)
+
+        out = sendChecked(specialKey(mokz::KeyCode::BackSpace));
+        EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
+        EXPECT_EQ(out.preeditSegments[1].text, std::string("同"));
+        EXPECT_EQ(out.charPos, 4);
+
+        out = sendChecked(specialKey(mokz::KeyCode::BackSpace));
+        EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
+        EXPECT_TRUE(out.hasComposition);
+        EXPECT_EQ(out.preeditSegments[0].text, std::string("今日は"));
+        EXPECT_EQ(out.preeditSegments[1].text, std::string(""));
+        EXPECT_EQ(out.preeditSegments[2].text, std::string("もない"));
+        EXPECT_EQ(out.charPos, 3);
+
+        // 空文節での追加 BS 境界動作: leftSegments ("今日は") を破壊せず安全 no-op で ε 維持
+        out = sendChecked(specialKey(mokz::KeyCode::BackSpace));
+        EXPECT_TRUE(out.consumed);
+        EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
+        EXPECT_TRUE(out.hasComposition);
+        EXPECT_EQ(out.preeditSegments[0].text, std::string("今日は"));
+        EXPECT_EQ(out.preeditSegments[1].text, std::string(""));
+        EXPECT_EQ(out.preeditSegments[2].text, std::string("もない"));
+        EXPECT_EQ(out.charPos, 3);
+
+        // そのまま "doushiyou" を打ち直し -> Space で左側 [今日は] 固定＋右側 [もない] 巻き込み再変換 (ε -> γ)
+        out = typeRaw("doushiyou");
+        EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
+        EXPECT_TRUE(out.committedText.empty());
+        EXPECT_EQ(out.preeditSegments[0].text, std::string("今日は"));
+        EXPECT_EQ(out.preeditSegments[1].text, std::string("どうしよう"));
+        EXPECT_EQ(out.preeditSegments[2].text, std::string("もない"));
+
+        out = sendChecked(specialKey(mokz::KeyCode::Space));
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_TRUE(out.candidates.visible);
+        EXPECT_TRUE(out.committedText.empty());
+        EXPECT_EQ(out.preeditSegments[0].text, std::string("今日は"));
+        EXPECT_EQ(out.preeditSegments[1].text, std::string("どうしようもない"));
+        EXPECT_EQ(out.activeSegmentIndex, 1);
+    }
+
+    // 3. ハイブリッド自動確定ルール: 通常の β / γ での文字入力は引き続き自動確定 (Δ -> α)
+    {
+        // β で自動確定
+        session.reset();
+        (void)typeRaw("toukyouto");
+        auto out = sendChecked(specialKey(mokz::KeyCode::Space)); // β
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_FALSE(out.candidates.visible);
+        out = sendChecked(asciiKey('a'));
+        EXPECT_EQ(out.committedText, std::string("東京都"));
+        EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+        EXPECT_EQ(joinPreedit(out), std::string("あ"));
+
+        // γ（候補ポップ表示中）でも通常時は自動確定
+        session.reset();
+        (void)typeRaw("toukyouto");
+        (void)sendChecked(specialKey(mokz::KeyCode::Space)); // β
+        out = sendChecked(specialKey(mokz::KeyCode::Space)); // γ
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_TRUE(out.candidates.visible);
+        const std::string gammaCommittedExpected = joinPreedit(out);
+        EXPECT_FALSE(gammaCommittedExpected.empty());
+        out = sendChecked(asciiKey('a'));
+        EXPECT_EQ(out.committedText, gammaCommittedExpected);
+        EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+        EXPECT_EQ(joinPreedit(out), std::string("あ"));
+    }
+
+    // 4. Esc 完全ロールバック（β 発および γ 発の両方）
+    {
+        // β -> BS -> 追記 -> Esc -> 元の β へ完全復元
+        session.reset();
+        (void)typeRaw("toukyouto");
+        auto origBeta = sendChecked(specialKey(mokz::KeyCode::Space));
+        EXPECT_EQ(origBeta.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_FALSE(origBeta.candidates.visible);
+
+        (void)sendChecked(specialKey(mokz::KeyCode::BackSpace));
+        (void)typeRaw("eki");
+        auto rolled = sendChecked(specialKey(mokz::KeyCode::Escape));
+        EXPECT_EQ(rolled.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_FALSE(rolled.candidates.visible);
+        EXPECT_TRUE(rolled.committedText.empty());
+        EXPECT_EQ(joinPreedit(rolled), std::string("東京都"));
+
+        // 単一 1 文字文節 ("駅") の γ で BS -> 0 文字となり IDLE へ遷移
+        session.reset();
+        (void)typeRaw("eki");
+        (void)sendChecked(specialKey(mokz::KeyCode::Space)); // β: "駅"
+        auto origGamma = sendChecked(specialKey(mokz::KeyCode::Space)); // γ: 候補 1 ("液" / 1文字)
+        EXPECT_TRUE(origGamma.candidates.visible);
+        EXPECT_EQ(origGamma.candidates.selectedIndex, 1);
+        EXPECT_EQ(joinPreedit(origGamma), std::string("液"));
+
+        auto eps = sendChecked(specialKey(mokz::KeyCode::BackSpace));
+        EXPECT_EQ(eps.mode, mokz::ImeMode::INPUTTING); // 単一 1 文字文節を消すと IDLE
+        EXPECT_FALSE(eps.hasComposition);
+
+        // 2 文字以上の γ ("とうきょうと") で γ ロールバック（候補窓表示・選択位置・文節文字列）を確認
+        (void)typeRaw("toukyouto");
+        (void)sendChecked(specialKey(mokz::KeyCode::Space)); // β
+        origGamma = sendChecked(specialKey(mokz::KeyCode::Space)); // γ (候補 1)
+        EXPECT_TRUE(origGamma.candidates.visible);
+        const int gammaSel = origGamma.candidates.selectedIndex;
+        const std::string gammaSurface = joinPreedit(origGamma);
+        eps = sendChecked(specialKey(mokz::KeyCode::BackSpace));
+        EXPECT_EQ(eps.mode, mokz::ImeMode::SEGMENT_EDITING);
+        EXPECT_FALSE(eps.candidates.visible);
+        (void)typeRaw("ka");
+        rolled = sendChecked(specialKey(mokz::KeyCode::Escape));
+        EXPECT_EQ(rolled.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_TRUE(rolled.candidates.visible);
+        EXPECT_EQ(rolled.candidates.selectedIndex, gammaSel);
+        EXPECT_EQ(joinPreedit(rolled), gammaSurface);
+    }
+
+    // 5. Enter（pending フラッシュ含む全体確定）& Left/Right 文節内カーソル移動・途中挿入・Delete・未処理ナビキー消費
+    {
+        session.reset();
+        (void)typeRaw("toukyouto");
+        (void)sendChecked(specialKey(mokz::KeyCode::Space));     // β: "東京都"
+        auto out = sendChecked(specialKey(mokz::KeyCode::BackSpace)); // ε: "東京" (charPos=2)
+        EXPECT_EQ(out.charPos, 2);
+
+        // Left で固定プレフィックス内部へ移動 (2 -> 1 -> 0)、さらに Left は 0 でクランプ
+        out = sendChecked(specialKey(mokz::KeyCode::Left));
+        EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
+        EXPECT_EQ(out.charPos, 1);
+        out = sendChecked(specialKey(mokz::KeyCode::Left));
+        EXPECT_EQ(out.charPos, 0);
+        out = sendChecked(specialKey(mokz::KeyCode::Left));
+        EXPECT_EQ(out.charPos, 0);
+
+        // Right で 1 へ移動し途中挿入 'a' ("あ") -> "東あ京"、Delete で "京" 削除 -> "東あ"
+        out = sendChecked(specialKey(mokz::KeyCode::Right));
+        EXPECT_EQ(out.charPos, 1);
+        out = sendChecked(asciiKey('a'));
+        EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
+        EXPECT_EQ(joinPreedit(out), std::string("東あ京"));
+        EXPECT_EQ(out.charPos, 2);
+        out = sendChecked(specialKey(mokz::KeyCode::Delete));
+        EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
+        EXPECT_EQ(joinPreedit(out), std::string("東あ"));
+        EXPECT_EQ(out.charPos, 2);
+
+        // 未処理ナビキー (Up / Down / PageUp / PageDown / Shift+Left / Shift+Right) が漏れず安全消費
+        for (const auto& nav : {
+                 specialKey(mokz::KeyCode::Up),
+                 specialKey(mokz::KeyCode::Down),
+                 specialKey(mokz::KeyCode::PageUp),
+                 specialKey(mokz::KeyCode::PageDown),
+                 specialKey(mokz::KeyCode::Left, mokz::KeyMod_Shift),
+                 specialKey(mokz::KeyCode::Right, mokz::KeyMod_Shift),
+             }) {
+            out = sendChecked(nav);
+            EXPECT_TRUE(out.consumed);
+            EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
+            EXPECT_EQ(joinPreedit(out), std::string("東あ"));
+        }
+
+        // 未確定子音 'n' を残したまま Enter -> 'ん' へフラッシュして全文確定 ("東あん") & IDLE
+        out = sendChecked(asciiKey('n'));
+        EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
+        EXPECT_EQ(joinPreedit(out), std::string("東あn"));
+        out = sendChecked(specialKey(mokz::KeyCode::Enter));
+        EXPECT_FALSE(out.hasComposition);
+        EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+        EXPECT_EQ(out.committedText, std::string("東あん"));
+    }
+
+    // 6. ε 中の英語混在入力 (Shift+大文字の一時英数) と F7 カタカナ変換
+    {
+        session.reset();
+        (void)typeRaw("toukyouto");
+        (void)sendChecked(specialKey(mokz::KeyCode::Space));
+        (void)sendChecked(specialKey(mokz::KeyCode::BackSpace)); // ε: "東京"
+
+        // Shift+大文字 'G' -> 自動確定せず ε のまま一時英数モードで "東京G"
+        auto out = sendChecked(asciiKey('G', mokz::KeyMod_Shift));
+        EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
+        EXPECT_TRUE(out.tempAsciiMode);
+        EXPECT_TRUE(out.committedText.empty());
+        EXPECT_EQ(joinPreedit(out), std::string("東京G"));
+        out = typeRaw("it");
+        EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
+        EXPECT_EQ(joinPreedit(out), std::string("東京Git"));
+        out = sendChecked(specialKey(mokz::KeyCode::Enter));
+        EXPECT_FALSE(out.hasComposition);
+        EXPECT_EQ(out.committedText, std::string("東京Git"));
+
+        // F7 カタカナ変換 in ε
+        (void)typeRaw("toukyouto");
+        (void)sendChecked(specialKey(mokz::KeyCode::Space));
+        (void)sendChecked(specialKey(mokz::KeyCode::BackSpace));
+        (void)typeRaw("eki");
+        out = sendChecked(specialKey(mokz::KeyCode::F7));
+        EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
+        EXPECT_EQ(joinPreedit(out), std::string("東京エキ"));
+    }
+
+    // 7. I-4 未確定上限ガード in ε: 上限到達後もクラッシュ・無限伸長せず安全に消費
+    {
+        session.reset();
+        (void)typeRaw("toukyouto");
+        (void)sendChecked(specialKey(mokz::KeyCode::Space));
+        auto out = sendChecked(specialKey(mokz::KeyCode::BackSpace)); // ε: "東京" (2文字)
+        EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
+        for (size_t i = 0; i < mokz::kMaxPreeditChars + 16; ++i) {
+            out = sendChecked(asciiKey('a'));
+            EXPECT_TRUE(out.consumed);
+            EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
+        }
+        const std::string full = joinPreedit(out);
+        EXPECT_TRUE(mokz::KanaUtils::countUtf8Chars(full) <= mokz::kMaxPreeditChars);
+        EXPECT_TRUE(full.size() <= mokz::kMaxPreeditBytes);
     }
 
     std::filesystem::remove_all(synthDir, ec);

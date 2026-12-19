@@ -58,6 +58,61 @@ void appendRawInputBounded(std::string& rawInput, char c) {
     }
 }
 
+DualInputBuffer sliceDualBuffer(const DualInputBuffer& src, int startChar, int endChar) {
+    DualInputBuffer out = src;
+    const int n = static_cast<int>(out.kanaCharCount());
+    const int s = std::clamp(startChar, 0, n);
+    const int e = std::clamp(endChar, s, n);
+    if (e < n) out.eraseCharRange(e, n);
+    if (s > 0) out.eraseCharRange(0, s);
+    return out;
+}
+
+void appendDualBuffer(DualInputBuffer& dst, const DualInputBuffer& src) {
+    const size_t n = src.kanaCharCount();
+    if (n == 0u) return;
+    const std::string& kana = src.kanaText();
+    const std::string& raw  = src.rawAscii();
+    const auto& meta        = src.meta();
+    size_t i = 0;
+    while (i < n) {
+        size_t j = i + 1u;
+        while (j < n && (meta[j].flags & FLAG_MULTI_CHAR_CONT) != 0u) {
+            ++j;
+        }
+        const size_t kb0 = KanaUtils::charIndexToByteOffset(kana, static_cast<int>(i));
+        const size_t kb1 = KanaUtils::charIndexToByteOffset(kana, static_cast<int>(j));
+        const std::string unitKana = kana.substr(kb0, kb1 - kb0);
+        const size_t rs = meta[i].raw_start;
+        const size_t re = meta[i].raw_end;
+        std::string unitRaw;
+        if (rs <= re && re <= raw.size()) {
+            unitRaw = raw.substr(rs, re - rs);
+        }
+        const bool isBroken = (meta[i].flags & FLAG_ROMAJI_BROKEN) != 0u;
+        const uint8_t extraFlags = (meta[i].flags & FLAG_EXPLICIT_ASCII) != 0u
+                                       ? FLAG_EXPLICIT_ASCII
+                                       : FLAG_NONE;
+        dst.insertUnitsAt(static_cast<int>(dst.kanaCharCount()),
+                          {{unitKana, unitRaw, isBroken}}, extraFlags);
+        i = j;
+    }
+}
+
+void insertPlainUtf8IntoDual(DualInputBuffer& dst, int charIndex, std::string_view text) {
+    if (text.empty()) return;
+    std::vector<RomajiConverter::EmittedUnit> units;
+    for (size_t pos = 0; pos < text.size();) {
+        const size_t step = KanaUtils::nextUtf8Step(text, pos);
+        if (step == 0u) break;
+        units.push_back({std::string(text.substr(pos, step)), "", false});
+        pos += step;
+    }
+    if (!units.empty()) {
+        dst.insertUnitsAt(charIndex, units, FLAG_NONE);
+    }
+}
+
 } // namespace
 
 MokzSession::MokzSession(EngineRuntime& runtime, FrontendCapabilities capabilities)
@@ -75,7 +130,8 @@ MokzSession::MokzSession(EngineRuntime& runtime,
       capabilities_(capabilities.normalized()) {}
 
 bool MokzSession::hasComposition() const noexcept {
-    return !currentPreedit_.empty() || !romajiConverter_.pending().empty() || !currentSegments_.empty();
+    return currentMode_ == ImeMode::SEGMENT_EDITING ||
+           !currentPreedit_.empty() || !romajiConverter_.pending().empty() || !currentSegments_.empty();
 }
 
 bool MokzSession::isCurrentSelectionWhole() const noexcept {
@@ -430,6 +486,9 @@ IntentEvaluation MokzSession::evaluateCurrentIntent() const {
 }
 
 InputIntent MokzSession::currentInputIntent() const {
+    if (currentMode_ == ImeMode::SEGMENT_EDITING) {
+        return evaluateSegmentEditIntent().intent;
+    }
     return evaluateCurrentIntent().intent;
 }
 
@@ -477,6 +536,10 @@ std::vector<ViterbiSegment> MokzSession::segmentCurrentPreedit() {
 void MokzSession::flushPending() {
     if (romajiConverter_.pending().empty()) return;
 
+    if (currentMode_ == ImeMode::SEGMENT_EDITING) {
+        flushPendingInSegmentEditing();
+        return;
+    }
     flushPendingAtCursor();
     if (currentMode_ == ImeMode::INPUTTING && !tempAsciiMode_) {
         updateInputtingSuggestions();
@@ -641,6 +704,8 @@ std::string MokzSession::makeDisplayedTextForCommit() const {
 
     if (currentMode_ == ImeMode::INPUTTING) {
         display = makeInputtingDisplayText();
+    } else if (currentMode_ == ImeMode::SEGMENT_EDITING) {
+        display = makeSegmentEditingFullDisplay();
     } else if (currentMode_ == ImeMode::CONVERT_STAGE1) {
         display = (hasSelectedCandidate && !chosen.empty())
                       ? chosen
@@ -704,6 +769,21 @@ SessionOutput MokzSession::snapshot(bool consumed, std::string committedText) co
                 out.preeditSegments.push_back({display, PreeditStyle::Underline});
             }
         }
+    } else if (currentMode_ == ImeMode::SEGMENT_EDITING) {
+        // 状態 ε (SEGMENT_EDITING):
+        // [leftSegments (Underline)] [editingSegment (Highlight)] [rightSegments (Underline)]
+        // 縦棒キャレットは編集中文節内の正確な文字位置 (charPos / preeditCursorByte) へ同期する。
+        for (const auto& seg : segEdit_.leftSegments) {
+            out.preeditSegments.push_back({seg.word, PreeditStyle::Underline});
+        }
+        out.activeSegmentIndex = static_cast<int>(segEdit_.leftSegments.size());
+        const IntentEvaluation editIntent = evaluateSegmentEditIntent();
+        const std::string editSegText = segEdit_.fixedPrefix + editIntent.displayText;
+        out.preeditSegments.push_back({editSegText, PreeditStyle::Highlight});
+        for (const auto& seg : segEdit_.rightSegments) {
+            out.preeditSegments.push_back({seg.word, PreeditStyle::Underline});
+        }
+        computeSegmentEditingCaret(out.charPos, out.preeditCursorByte);
     } else {
         // 状態 β・γ (CONVERT_STAGE2) 共通キャレット描画規則:
         // 長さ 0 の縦棒キャレット位置 (charPos / preeditCursorByte) は、
@@ -805,6 +885,12 @@ int MokzSession::totalConvertedChars() const noexcept {
 }
 
 int MokzSession::cursorCharPos() const noexcept {
+    if (currentMode_ == ImeMode::SEGMENT_EDITING) {
+        int cp = 0;
+        int cb = 0;
+        computeSegmentEditingCaret(cp, cb);
+        return cp;
+    }
     if (currentMode_ != ImeMode::CONVERT_STAGE2 || currentSegments_.empty()) {
         return 0;
     }
@@ -935,16 +1021,16 @@ bool MokzSession::tryMoveGammaGridColumn(bool moveRight) {
     return true;
 }
 
-void MokzSession::deleteTrailingCharInBeta() {
-    // Issue #28: 状態 β（および γ）での BackSpace 時に未変換状態 α へ巻き戻さず、
-    // 確定（Δ）もせず、状態 β を保持したままコンポジション末尾の 1 文字を削除する。
-    // 全文字削除して空になった場合のみ IDLE へ戻る。
-    showCandidatePopup_  = false;
-    singleKanjiExpanded_ = false;
-    preSingleKanjiWord_.clear();
-    clearGammaBackup();
-
+void MokzSession::enterSegmentEditingFromStage2() {
+    // Issue #39: 状態 β / γ で選択中の文節に対し BackSpace が押された場合、
+    // γ なら候補窓を閉じ、削除開始前の全状態をロールバック用に退避した上で、
+    // 選択中文節の表示文字列から末尾 1 文字を直接削除して専用状態 ε (SEGMENT_EDITING) へ移行する。
+    // 単一文節で全文字削除してコンポジション全体が空になった場合のみ IDLE へ戻る。
     if (currentSegments_.empty()) {
+        showCandidatePopup_  = false;
+        singleKanjiExpanded_ = false;
+        preSingleKanjiWord_.clear();
+        clearGammaBackup();
         const int totalBefore = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
         if (totalBefore > 0) {
             KanaUtils::eraseUtf8CharAt(currentPreedit_, totalBefore - 1);
@@ -957,50 +1043,608 @@ void MokzSession::deleteTrailingCharInBeta() {
         return;
     }
 
-    auto& lastSeg         = currentSegments_.back();
-    const int totalBefore = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
-    const int oldWordLen  = static_cast<int>(KanaUtils::countUtf8Chars(lastSeg.word));
-    const int safeStart   = std::clamp(lastSeg.startChar, 0, totalBefore);
-    const int safeEnd     = std::clamp(lastSeg.endChar, safeStart, totalBefore);
-    const int oldYomiLen  = safeEnd - safeStart;
+    const int segCount = static_cast<int>(currentSegments_.size());
+    const int idx      = std::clamp(focusedSegmentIndex_, 0, segCount - 1);
 
-    if (oldWordLen <= 1) {
-        // 末尾文節が 1 文字のみ: 末尾文節を丸ごと削除し、対応する読み範囲も末尾から削除する
-        for (int idx = totalBefore - 1; idx >= safeStart; --idx) {
-            KanaUtils::eraseUtf8CharAt(currentPreedit_, idx);
-            dualBuffer_.eraseCharAt(idx);
-        }
-        currentSegments_.pop_back();
-    } else {
-        // 末尾文節が 2 文字以上: 先行文節と残余表記を β 状態のまま維持し、末尾 1 文字のみ削除する
-        KanaUtils::eraseUtf8CharAt(lastSeg.word, oldWordLen - 1);
-        if (oldYomiLen > 1 && safeEnd > safeStart) {
-            const int delIdx = safeEnd - 1;
-            KanaUtils::eraseUtf8CharAt(currentPreedit_, delIdx);
-            dualBuffer_.eraseCharAt(delIdx);
-            lastSeg.endChar = delIdx;
-            lastSeg.yomi = KanaUtils::substrByUtf8Char(
-                currentPreedit_, safeStart, lastSeg.endChar - safeStart);
-        }
-        lastSeg.stemYomi = lastSeg.yomi;
-        lastSeg.suffixWord.clear();
-        lastSeg.candidateIndex = 0;
+    // 1. 削除開始前の元状態（β / γ）を完全退避
+    segEdit_.clear();
+    segEdit_.hasRollback                     = true;
+    segEdit_.rollbackPopup                   = showCandidatePopup_;
+    segEdit_.rollbackSingleKanji             = singleKanjiExpanded_;
+    segEdit_.rollbackFocused                 = idx;
+    segEdit_.rollbackSelected                = selectedIndex_;
+    segEdit_.rollbackPreedit                 = currentPreedit_;
+    segEdit_.rollbackRawInput                = rawInput_;
+    segEdit_.rollbackDual                    = dualBuffer_;
+    segEdit_.rollbackSegments                = currentSegments_;
+    segEdit_.rollbackCandidates              = currentCandidates_;
+    segEdit_.rollbackPreSingleKanjiWord      = preSingleKanjiWord_;
+    segEdit_.rollbackHasGammaBackup          = hasGammaBackup_;
+    segEdit_.rollbackGammaBackupFocusedIndex = gammaBackupFocusedIndex_;
+    segEdit_.rollbackGammaBackupSegments     = gammaBackupSegments_;
+
+    // 現在画面に表示されている選択文節の確定表記を取得
+    std::string displayedWord = currentSegments_[static_cast<size_t>(idx)].word;
+    if (!currentCandidates_.empty() &&
+        selectedIndex_ >= 0 &&
+        selectedIndex_ < static_cast<int>(currentCandidates_.size()) &&
+        !currentCandidates_[static_cast<size_t>(selectedIndex_)].isAction()) {
+        displayedWord = currentCandidates_[static_cast<size_t>(selectedIndex_)].text;
     }
 
-    rawInput_.assign(dualBuffer_.rawAscii().data(), dualBuffer_.rawAscii().size());
+    // 2. 3 分割モデルの構築（leftSegments / editingSegment / rightSegments）
+    const int totalPreChars = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
+    const auto& focusedSeg  = currentSegments_[static_cast<size_t>(idx)];
+    const int safeStart     = std::clamp(focusedSeg.startChar, 0, totalPreChars);
+    const int safeEnd       = std::clamp(focusedSeg.endChar, safeStart, totalPreChars);
 
-    if (currentSegments_.empty() || currentPreedit_.empty()) {
+    segEdit_.leftSegments.reserve(static_cast<size_t>(idx));
+    for (int i = 0; i < idx; ++i) {
+        segEdit_.leftSegments.push_back(currentSegments_[static_cast<size_t>(i)]);
+    }
+    segEdit_.leftYomi = KanaUtils::substrByUtf8Char(currentPreedit_, 0, safeStart);
+    segEdit_.leftDual = sliceDualBuffer(dualBuffer_, 0, safeStart);
+
+    segEdit_.rightSegments.reserve(static_cast<size_t>(segCount - idx - 1));
+    for (int i = idx + 1; i < segCount; ++i) {
+        segEdit_.rightSegments.push_back(currentSegments_[static_cast<size_t>(i)]);
+    }
+    segEdit_.rightYomi = (safeEnd < totalPreChars)
+                             ? KanaUtils::substrByUtf8Char(currentPreedit_, safeEnd, totalPreChars - safeEnd)
+                             : std::string();
+    segEdit_.rightDual = sliceDualBuffer(dualBuffer_, safeEnd, totalPreChars);
+
+    // 3. 選択文節の表示文字列から末尾 1 文字を直接削除（ひらがな読みへ戻さず・一括全消ししない）
+    const int oldWordChars = static_cast<int>(KanaUtils::countUtf8Chars(displayedWord));
+    segEdit_.fixedPrefix   = displayedWord;
+    if (oldWordChars > 0) {
+        KanaUtils::eraseUtf8CharAt(segEdit_.fixedPrefix, oldWordChars - 1);
+    }
+
+    segEdit_.remainingPrefixYomi = focusedSeg.yomi;
+    const int oldYomiChars = static_cast<int>(KanaUtils::countUtf8Chars(segEdit_.remainingPrefixYomi));
+    if (oldWordChars <= 1) {
+        segEdit_.remainingPrefixYomi.clear();
+    } else if (oldYomiChars > 1) {
+        KanaUtils::eraseUtf8CharAt(segEdit_.remainingPrefixYomi, oldYomiChars - 1);
+    }
+
+    segEdit_.editPreedit.clear();
+    segEdit_.editRawInput.clear();
+    segEdit_.editDual.clear();
+    segEdit_.cursorInSeg = static_cast<int>(KanaUtils::countUtf8Chars(segEdit_.fixedPrefix));
+
+    // 単一文節で全文字削除してコンポジション全体が空になった場合のみ IDLE へ戻る
+    if (segEdit_.leftSegments.empty() && segEdit_.rightSegments.empty() &&
+        segEdit_.fixedPrefix.empty()) {
         resetInternal();
         return;
     }
 
+    // 4. 候補窓を閉じ、専用モード ε (SEGMENT_EDITING) へ移行
+    showCandidatePopup_  = false;
+    singleKanjiExpanded_ = false;
+    preSingleKanjiWord_.clear();
+    clearGammaBackup();
     currentCandidates_.clear();
     selectedIndex_       = 0;
-    focusedSegmentIndex_ = std::clamp(
-        focusedSegmentIndex_, 0, static_cast<int>(currentSegments_.size()) - 1);
-    charPos_         = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
-    betaTailDeleted_ = true;
-    currentMode_     = ImeMode::CONVERT_STAGE2;
+    tempAsciiMode_       = false;
+    romajiConverter_.clear();
+    focusedSegmentIndex_ = idx;
+    currentMode_         = ImeMode::SEGMENT_EDITING;
+}
+
+void MokzSession::rollbackSegmentEditing() {
+    if (!segEdit_.hasRollback || segEdit_.rollbackSegments.empty()) {
+        resetInternal();
+        return;
+    }
+
+    currentPreedit_          = std::move(segEdit_.rollbackPreedit);
+    rawInput_                = std::move(segEdit_.rollbackRawInput);
+    dualBuffer_              = std::move(segEdit_.rollbackDual);
+    currentSegments_         = std::move(segEdit_.rollbackSegments);
+    currentCandidates_       = std::move(segEdit_.rollbackCandidates);
+    focusedSegmentIndex_     = std::clamp(segEdit_.rollbackFocused, 0,
+                                          static_cast<int>(currentSegments_.size()) - 1);
+    selectedIndex_           = currentCandidates_.empty()
+                                   ? 0
+                                   : std::clamp(segEdit_.rollbackSelected, 0,
+                                                static_cast<int>(currentCandidates_.size()) - 1);
+    showCandidatePopup_      = segEdit_.rollbackPopup && !currentCandidates_.empty();
+    singleKanjiExpanded_     = segEdit_.rollbackSingleKanji && showCandidatePopup_;
+    preSingleKanjiWord_      = std::move(segEdit_.rollbackPreSingleKanjiWord);
+    hasGammaBackup_          = segEdit_.rollbackHasGammaBackup;
+    gammaBackupFocusedIndex_ = segEdit_.rollbackGammaBackupFocusedIndex;
+    gammaBackupSegments_     = std::move(segEdit_.rollbackGammaBackupSegments);
+
+    romajiConverter_.clear();
+    tempAsciiMode_ = false;
+    charPos_       = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
+    currentMode_   = ImeMode::CONVERT_STAGE2;
+    segEdit_.clear();
+}
+
+void MokzSession::flushPendingInSegmentEditing() {
+    const auto units = romajiConverter_.flushWithUnits();
+    if (!units.empty()) {
+        insertUnitsInSegmentEditing(units);
+    }
+}
+
+void MokzSession::ensureEditInsertionBoundary() {
+    const int fixedChars = static_cast<int>(KanaUtils::countUtf8Chars(segEdit_.fixedPrefix));
+    if (segEdit_.cursorInSeg >= fixedChars) {
+        return;
+    }
+    const int splitPos   = std::clamp(segEdit_.cursorInSeg, 0, fixedChars);
+    const size_t splitByte = KanaUtils::charIndexToByteOffset(segEdit_.fixedPrefix, splitPos);
+    const std::string tail = segEdit_.fixedPrefix.substr(splitByte);
+    segEdit_.fixedPrefix.resize(splitByte);
+    if (!tail.empty()) {
+        segEdit_.editPreedit.insert(0, tail);
+        insertPlainUtf8IntoDual(segEdit_.editDual, 0, tail);
+    }
+    segEdit_.remainingPrefixYomi.clear();
+    segEdit_.cursorInSeg = splitPos;
+}
+
+bool MokzSession::canAppendInSegmentEditing(size_t addBytes, size_t addChars) const noexcept {
+    size_t totalBytes = segEdit_.fixedPrefix.size() + segEdit_.editPreedit.size();
+    size_t totalChars = KanaUtils::countUtf8Chars(segEdit_.fixedPrefix) +
+                        KanaUtils::countUtf8Chars(segEdit_.editPreedit);
+    for (const auto& s : segEdit_.leftSegments) {
+        totalBytes += s.word.size();
+        totalChars += KanaUtils::countUtf8Chars(s.word);
+    }
+    for (const auto& s : segEdit_.rightSegments) {
+        totalBytes += s.word.size();
+        totalChars += KanaUtils::countUtf8Chars(s.word);
+    }
+    if (addBytes > kMaxPreeditBytes || totalBytes > kMaxPreeditBytes - addBytes) {
+        return false;
+    }
+    if (addChars > kMaxPreeditChars || totalChars > kMaxPreeditChars - addChars) {
+        return false;
+    }
+    return true;
+}
+
+void MokzSession::insertUnitsInSegmentEditing(const std::vector<RomajiConverter::EmittedUnit>& units,
+                                              uint8_t extraFlags) {
+    if (units.empty()) return;
+    std::string combinedKana;
+    for (const auto& u : units) {
+        combinedKana += u.kana;
+    }
+    if (combinedKana.empty()) return;
+    const size_t addChars = KanaUtils::countUtf8Chars(combinedKana);
+    if (!canAppendInSegmentEditing(combinedKana.size(), addChars)) return;
+
+    ensureEditInsertionBoundary();
+    const int fixedChars = static_cast<int>(KanaUtils::countUtf8Chars(segEdit_.fixedPrefix));
+    const int editChars  = static_cast<int>(KanaUtils::countUtf8Chars(segEdit_.editPreedit));
+    const int editPos    = std::clamp(segEdit_.cursorInSeg - fixedChars, 0, editChars);
+
+    segEdit_.editDual.insertUnitsAt(editPos, units, extraFlags);
+    segEdit_.editPreedit = KanaUtils::insertAtUtf8Char(segEdit_.editPreedit, editPos, combinedKana);
+    segEdit_.cursorInSeg = fixedChars + editPos + static_cast<int>(addChars);
+}
+
+void MokzSession::insertExplicitAsciiInSegmentEditing(char c) {
+    if (!canAppendInSegmentEditing(1u, 1u)) return;
+    ensureEditInsertionBoundary();
+    const int fixedChars = static_cast<int>(KanaUtils::countUtf8Chars(segEdit_.fixedPrefix));
+    const int editChars  = static_cast<int>(KanaUtils::countUtf8Chars(segEdit_.editPreedit));
+    const int editPos    = std::clamp(segEdit_.cursorInSeg - fixedChars, 0, editChars);
+
+    segEdit_.editDual.insertExplicitAsciiAt(editPos, c);
+    const char buf[2] = {c, '\0'};
+    segEdit_.editPreedit = KanaUtils::insertAtUtf8Char(segEdit_.editPreedit, editPos, std::string_view(buf, 1));
+    segEdit_.cursorInSeg = fixedChars + editPos + 1;
+}
+
+bool MokzSession::tryPromotePunctuationInSegmentEditing(char nextAscii) {
+    const bool nextIsAlphaNum = InputIntentEvaluator::isAsciiAlphaNum(nextAscii);
+    const bool nextIsDigit    = (nextAscii >= '0' && nextAscii <= '9');
+    const int fixedChars      = static_cast<int>(KanaUtils::countUtf8Chars(segEdit_.fixedPrefix));
+    const int editPos         = segEdit_.cursorInSeg - fixedChars;
+    if (!nextIsAlphaNum || !romajiConverter_.pending().empty() || editPos < 2) {
+        return false;
+    }
+
+    const int punctIdx = editPos - 1;
+    const int prevIdx  = editPos - 2;
+    const std::string punctChar = KanaUtils::substrByUtf8Char(segEdit_.editPreedit, punctIdx, 1);
+    char promoted = 0;
+    if (punctChar == "。" &&
+        segEdit_.editDual.rawSliceForKanaRange(static_cast<size_t>(punctIdx), static_cast<size_t>(editPos)) == ".") {
+        promoted = '.';
+    } else if (punctChar == "、" &&
+               nextIsDigit &&
+               segEdit_.editDual.rawSliceForKanaRange(static_cast<size_t>(punctIdx), static_cast<size_t>(editPos)) == ",") {
+        promoted = ',';
+    } else {
+        return false;
+    }
+
+    const std::string prevChar = KanaUtils::substrByUtf8Char(segEdit_.editPreedit, prevIdx, 1);
+    if (prevChar.size() != 1) return false;
+    const bool prevOk = (promoted == '.')
+                            ? InputIntentEvaluator::isAsciiAlphaNum(prevChar[0])
+                            : (prevChar[0] >= '0' && prevChar[0] <= '9');
+    if (!prevOk) return false;
+
+    const size_t byteStart = KanaUtils::charIndexToByteOffset(segEdit_.editPreedit, punctIdx);
+    const size_t byteEnd   = KanaUtils::charIndexToByteOffset(segEdit_.editPreedit, editPos);
+    const std::string sym(1, promoted);
+    segEdit_.editPreedit.replace(byteStart, byteEnd - byteStart, sym);
+    segEdit_.editDual.replaceCharRange(punctIdx, editPos, {{sym, sym, false}});
+    return true;
+}
+
+void MokzSession::reabsorbTrailingRomajiInSegmentEditing() {
+    const int fixedChars = static_cast<int>(KanaUtils::countUtf8Chars(segEdit_.fixedPrefix));
+    const int editPos    = segEdit_.cursorInSeg - fixedChars;
+    if (tempAsciiMode_ || !romajiConverter_.pending().empty() || editPos <= 0) {
+        return;
+    }
+    const size_t cursorByte = KanaUtils::charIndexToByteOffset(segEdit_.editPreedit, editPos);
+    if (cursorByte == 0) return;
+
+    size_t maxAscii = 0;
+    while (maxAscii < 3 && maxAscii < cursorByte) {
+        const char ch = segEdit_.editPreedit[cursorByte - 1 - maxAscii];
+        if (ch >= 'a' && ch <= 'z') {
+            ++maxAscii;
+        } else {
+            break;
+        }
+    }
+    if (maxAscii == 0) return;
+
+    for (size_t len = maxAscii; len >= 1; --len) {
+        const size_t startByte = cursorByte - len;
+        if (startByte > 0) {
+            const unsigned char before = static_cast<unsigned char>(segEdit_.editPreedit[startByte - 1]);
+            if ((before & 0x80u) == 0u) continue;
+        }
+        const std::string_view candidate(segEdit_.editPreedit.data() + startByte, len);
+        if (romajiConverter_.isValidPendingPrefix(candidate)) {
+            const int eraseStart = editPos - static_cast<int>(len);
+            const std::string rawCand(
+                segEdit_.editDual.rawSliceForKanaRange(static_cast<size_t>(eraseStart),
+                                                       static_cast<size_t>(editPos)));
+            romajiConverter_.setPending(candidate, rawCand);
+            segEdit_.editDual.eraseCharRange(eraseStart, editPos);
+            segEdit_.editPreedit.erase(startByte, len);
+            segEdit_.cursorInSeg -= static_cast<int>(len);
+            return;
+        }
+    }
+}
+
+bool MokzSession::tryAutoSplitTempAsciiInSegmentEditing() {
+    const int fixedChars = static_cast<int>(KanaUtils::countUtf8Chars(segEdit_.fixedPrefix));
+    const int editPos    = segEdit_.cursorInSeg - fixedChars;
+    if (!tempAsciiMode_ || editPos <= 0) {
+        return false;
+    }
+    const size_t cursorByte = KanaUtils::charIndexToByteOffset(segEdit_.editPreedit, editPos);
+    if (cursorByte < 4 || cursorByte > segEdit_.editPreedit.size()) {
+        return false;
+    }
+
+    size_t tokenStart = cursorByte;
+    while (tokenStart > 0) {
+        const unsigned char c = static_cast<unsigned char>(segEdit_.editPreedit[tokenStart - 1]);
+        if (c >= 0x21u && c <= 0x7Eu) {
+            --tokenStart;
+        } else {
+            break;
+        }
+    }
+    const std::string_view token(segEdit_.editPreedit.data() + tokenStart, cursorByte - tokenStart);
+    if (token.size() < 4) return false;
+
+    EnglishJapaneseSplitter::SplitResult splitRes;
+    if (!EnglishJapaneseSplitter::splitMixedToken(token, runtime_, workspace_, splitRes, true)) {
+        return false;
+    }
+
+    const size_t romajiByteStart = tokenStart + splitRes.splitByteOffset;
+    const size_t romajiByteLen   = cursorByte - romajiByteStart;
+    if (romajiByteLen == 0) return false;
+
+    const std::string romajiSlice(token.substr(splitRes.splitByteOffset));
+    const int removedChars     = static_cast<int>(romajiByteLen);
+    const int replaceStartChar = std::max(0, editPos - removedChars);
+    const int replaceEndChar   = editPos;
+    const int addedChars       = static_cast<int>(KanaUtils::countUtf8Chars(splitRes.kanaPart));
+
+    if (splitRes.kanaPart.size() > romajiByteLen || addedChars > removedChars) {
+        const size_t extraBytes = splitRes.kanaPart.size() > romajiByteLen
+                                      ? (splitRes.kanaPart.size() - romajiByteLen)
+                                      : 0u;
+        const size_t extraChars = addedChars > removedChars
+                                      ? static_cast<size_t>(addedChars - removedChars)
+                                      : 0u;
+        if (!canAppendInSegmentEditing(extraBytes, extraChars)) {
+            return false;
+        }
+    }
+
+    auto splitUnits = DualInputBuffer::convertAsciiToUnits(romajiSlice);
+    std::string rebuiltKana;
+    for (const auto& u : splitUnits) rebuiltKana += u.kana;
+    if (rebuiltKana != splitRes.kanaPart) {
+        splitUnits.clear();
+        splitUnits.push_back({splitRes.kanaPart, romajiSlice, false});
+    }
+    segEdit_.editDual.replaceCharRange(replaceStartChar, replaceEndChar, splitUnits);
+    segEdit_.editPreedit.replace(romajiByteStart, romajiByteLen, splitRes.kanaPart);
+    segEdit_.cursorInSeg = fixedChars + std::max(0, editPos - removedChars + addedChars);
+    tempAsciiMode_       = false;
+    romajiConverter_.clear();
+    return true;
+}
+
+std::string MokzSession::makeSegmentEditRawDisplay() const {
+    const std::string& pending = romajiConverter_.pending();
+    if (pending.empty()) return segEdit_.editPreedit;
+    const int fixedChars = static_cast<int>(KanaUtils::countUtf8Chars(segEdit_.fixedPrefix));
+    const int editChars  = static_cast<int>(KanaUtils::countUtf8Chars(segEdit_.editPreedit));
+    const int editPos    = std::clamp(segEdit_.cursorInSeg - fixedChars, 0, editChars);
+    return KanaUtils::insertAtUtf8Char(segEdit_.editPreedit, editPos, pending);
+}
+
+IntentEvaluation MokzSession::evaluateSegmentEditIntent() const {
+    const std::string rawDisplay = makeSegmentEditRawDisplay();
+    if (rawDisplay.empty() || tempAsciiMode_) {
+        IntentEvaluation res{};
+        res.displayText = rawDisplay;
+        return res;
+    }
+    const int fixedChars = static_cast<int>(KanaUtils::countUtf8Chars(segEdit_.fixedPrefix));
+    const int editChars  = static_cast<int>(KanaUtils::countUtf8Chars(segEdit_.editPreedit));
+    const int editPos    = std::clamp(segEdit_.cursorInSeg - fixedChars, 0, editChars);
+    const DualBufferView editDv =
+        segEdit_.editDual.view(romajiConverter_.pending(), romajiConverter_.pendingRaw());
+    return InputIntentEvaluator::evaluate(runtime_, editDv, rawDisplay, editPos, tempAsciiMode_);
+}
+
+std::string MokzSession::makeSegmentEditingFullDisplay() const {
+    std::string full;
+    for (const auto& seg : segEdit_.leftSegments) {
+        full += seg.word;
+    }
+    full += segEdit_.fixedPrefix;
+    full += evaluateSegmentEditIntent().displayText;
+    for (const auto& seg : segEdit_.rightSegments) {
+        full += seg.word;
+    }
+    return full;
+}
+
+void MokzSession::computeSegmentEditingCaret(int& outCharPos, int& outCursorByte) const {
+    int leftChars    = 0;
+    size_t leftBytes = 0;
+    for (const auto& seg : segEdit_.leftSegments) {
+        leftChars += static_cast<int>(KanaUtils::countUtf8Chars(seg.word));
+        leftBytes += seg.word.size();
+    }
+
+    const int fixedChars        = static_cast<int>(KanaUtils::countUtf8Chars(segEdit_.fixedPrefix));
+    const int editChars         = static_cast<int>(KanaUtils::countUtf8Chars(segEdit_.editPreedit));
+    const int clampedCursor     = std::clamp(segEdit_.cursorInSeg, 0, fixedChars + editChars);
+    const IntentEvaluation eval = evaluateSegmentEditIntent();
+
+    int caretInSegChars    = 0;
+    size_t caretInSegBytes = 0;
+    if ((eval.intent == InputIntent::LikelyEnglish ||
+         eval.intent == InputIntent::MixedEnJaPreview) &&
+        !eval.displayText.empty()) {
+        caretInSegChars = fixedChars + static_cast<int>(KanaUtils::countUtf8Chars(eval.displayText));
+        caretInSegBytes = segEdit_.fixedPrefix.size() + eval.displayText.size();
+    } else if (clampedCursor <= fixedChars) {
+        caretInSegChars = clampedCursor;
+        caretInSegBytes = KanaUtils::charIndexToByteOffset(segEdit_.fixedPrefix, clampedCursor);
+    } else {
+        const int editPos          = clampedCursor - fixedChars;
+        const std::string& pending = romajiConverter_.pending();
+        caretInSegChars = fixedChars + editPos + static_cast<int>(KanaUtils::countUtf8Chars(pending));
+        caretInSegBytes = segEdit_.fixedPrefix.size() +
+                          KanaUtils::charIndexToByteOffset(segEdit_.editPreedit, editPos) +
+                          pending.size();
+    }
+
+    outCharPos    = leftChars + caretInSegChars;
+    outCursorByte = static_cast<int>(leftBytes + caretInSegBytes);
+}
+
+std::string MokzSession::commitSegmentEditing() {
+    const IntentEvaluation editIntent = evaluateSegmentEditIntent();
+    std::string editCommitted;
+    if (!tempAsciiMode_ &&
+        (editIntent.intent == InputIntent::LikelyEnglish ||
+         editIntent.intent == InputIntent::MixedEnJaPreview) &&
+        !editIntent.displayText.empty()) {
+        editCommitted = editIntent.displayText;
+        romajiConverter_.clear();
+    } else {
+        flushPendingInSegmentEditing();
+        editCommitted = segEdit_.editPreedit;
+    }
+
+    std::string commitStr;
+    for (const auto& seg : segEdit_.leftSegments) {
+        commitStr += seg.word;
+    }
+    commitStr += segEdit_.fixedPrefix;
+    commitStr += editCommitted;
+    for (const auto& seg : segEdit_.rightSegments) {
+        commitStr += seg.word;
+    }
+
+    leftContext_.appendCommitted(commitStr, &runtime_.stage1());
+    resetInternal();
+    return commitStr;
+}
+
+void MokzSession::reconvertSegmentEditingToGamma() {
+    // Issue #39: 状態 ε での Space / Tab 再変換 (ε -> γ)。
+    // 1. 未確定ローマ字フラッシュ（単独識別子保護含む）
+    if (!tempAsciiMode_ && (!segEdit_.editPreedit.empty() || !romajiConverter_.pending().empty())) {
+        const DualBufferView dv =
+            segEdit_.editDual.view(romajiConverter_.pending(), romajiConverter_.pendingRaw());
+        bool allFromRaw = (dv.kanaCharCount() > 0 || !dv.pendingRawAscii().empty());
+        for (size_t i = 0; i < dv.kanaCharCount(); ++i) {
+            if (dv.metaAt(i).raw_start == dv.metaAt(i).raw_end) {
+                allFromRaw = false;
+                break;
+            }
+        }
+        if (allFromRaw) {
+            std::string fullRaw;
+            fullRaw.reserve(dv.rawAscii().size() + dv.pendingRawAscii().size());
+            fullRaw.append(dv.rawAscii());
+            fullRaw.append(dv.pendingRawAscii());
+            if (InputIntentEvaluator::isPureAsciiPrintable(fullRaw) &&
+                !InputIntentEvaluator::hasUnenclosedAsciiPunct(fullRaw) &&
+                InputIntentEvaluator::isIdentifierLike(fullRaw) &&
+                !InputIntentEvaluator::hasTrailingJapaneseRomajiRoom(runtime_, fullRaw)) {
+                romajiConverter_.clear();
+                segEdit_.editPreedit = std::move(fullRaw);
+                segEdit_.editDual.assignPlainText(segEdit_.editPreedit);
+            }
+        }
+    }
+    tempAsciiMode_ = false;
+    flushPendingInSegmentEditing();
+
+    // 2. 再変換対象（新規追記分 + rightSegments）の構築
+    const bool hasAddedOrRight = !segEdit_.editPreedit.empty() || !segEdit_.rightYomi.empty();
+
+    std::string     reconvYomi;
+    DualInputBuffer reconvDual;
+    bool            keepFixedPrefixSeg = !segEdit_.fixedPrefix.empty();
+
+    if (hasAddedOrRight) {
+        reconvYomi = segEdit_.editPreedit + segEdit_.rightYomi;
+        reconvDual = segEdit_.editDual;
+        appendDualBuffer(reconvDual, segEdit_.rightDual);
+    } else if (!segEdit_.remainingPrefixYomi.empty()) {
+        // 追記ゼロ＆右文節空（例: 「今日は」-> BS -> 「今日」-> Space）: 削り残り読みを再変換して γ 展開 (#28 互換)
+        reconvYomi = segEdit_.remainingPrefixYomi;
+        reconvDual.assignPlainText(reconvYomi);
+        keepFixedPrefixSeg = false;
+    } else if (!segEdit_.leftSegments.empty()) {
+        // 右文節空かつ編集中文節も空: leftSegments のみで状態 γ へ復帰
+        currentPreedit_      = segEdit_.leftYomi;
+        dualBuffer_          = std::move(segEdit_.leftDual);
+        rawInput_.assign(dualBuffer_.rawAscii().data(), dualBuffer_.rawAscii().size());
+        currentSegments_     = std::move(segEdit_.leftSegments);
+        focusedSegmentIndex_ = static_cast<int>(currentSegments_.size()) - 1;
+        charPos_             = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
+        selectedIndex_       = 0;
+        stage1FromPending_   = false;
+        singleKanjiExpanded_ = false;
+        preSingleKanjiWord_.clear();
+        clearGammaBackup();
+        currentMode_         = ImeMode::CONVERT_STAGE2;
+        segEdit_.clear();
+        enterGammaPopup();
+        return;
+    } else {
+        resetInternal();
+        return;
+    }
+
+    // 3. LeftContext を既存文脈＋leftSegments＋固定プレフィックスで合成して Viterbi + RerankerV2 へ渡す
+    LeftContextBuffer reconvLeftCtx = leftContext_;
+    for (const auto& seg : segEdit_.leftSegments) {
+        reconvLeftCtx.appendCommitted(seg.word, &runtime_.stage1());
+    }
+    if (keepFixedPrefixSeg) {
+        reconvLeftCtx.appendCommitted(segEdit_.fixedPrefix, &runtime_.stage1());
+    }
+    const hp_ime::LeftContextView reconvLeftCtxView = reconvLeftCtx.makeView(&runtime_.stage1());
+    const DualBufferView reconvDualView             = reconvDual.view();
+
+    auto reconvSegs = ViterbiEngine::convertToSegments(
+        runtime_, workspace_, reconvYomi, emptyIntSet(), &reconvDualView, &reconvLeftCtxView);
+    if (reconvSegs.empty()) {
+        const int reconvChars = static_cast<int>(KanaUtils::countUtf8Chars(reconvYomi));
+        if (reconvChars > 0) {
+            std::string bestWord = reconvYomi;
+            const auto decayExact = runtime_.history().getDecayExact(reconvYomi);
+            if (!decayExact.empty()) {
+                bestWord = decayExact.front();
+            } else {
+                const auto commitExact = runtime_.history().getCommitExact(reconvYomi);
+                if (!commitExact.empty()) {
+                    bestWord = commitExact.front();
+                } else {
+                    std::string primaryNum = NumberConverter::primarySurfaceForSegment(reconvYomi);
+                    if (!primaryNum.empty()) {
+                        bestWord = std::move(primaryNum);
+                    }
+                }
+            }
+            reconvSegs.push_back(ViterbiSegment{
+                0, reconvChars, std::move(bestWord), reconvYomi, reconvYomi, ""
+            });
+        }
+    }
+
+    // 4. [leftSegments] + [fixedPrefix(任意)] + [reconvSegs] を新しい STAGE2 文節配列へ結合
+    std::string newPreedit     = segEdit_.leftYomi;
+    DualInputBuffer newDual    = std::move(segEdit_.leftDual);
+    std::vector<ViterbiSegment> newSegments;
+    newSegments.reserve(segEdit_.leftSegments.size() + (keepFixedPrefixSeg ? 1u : 0u) + reconvSegs.size());
+    for (auto& lseg : segEdit_.leftSegments) {
+        newSegments.push_back(std::move(lseg));
+    }
+
+    int curOffset = static_cast<int>(KanaUtils::countUtf8Chars(newPreedit));
+    if (keepFixedPrefixSeg) {
+        const int prefChars = static_cast<int>(KanaUtils::countUtf8Chars(segEdit_.fixedPrefix));
+        newPreedit += segEdit_.fixedPrefix;
+        insertPlainUtf8IntoDual(newDual, static_cast<int>(newDual.kanaCharCount()), segEdit_.fixedPrefix);
+        newSegments.push_back(ViterbiSegment{
+            curOffset, curOffset + prefChars,
+            segEdit_.fixedPrefix, segEdit_.fixedPrefix, segEdit_.fixedPrefix, "", 0, false
+        });
+        curOffset += prefChars;
+    }
+
+    const int firstReconvIdx = static_cast<int>(newSegments.size());
+    newPreedit += reconvYomi;
+    appendDualBuffer(newDual, reconvDual);
+    for (auto& rseg : reconvSegs) {
+        rseg.startChar     += curOffset;
+        rseg.endChar       += curOffset;
+        rseg.candidateIndex = 0;
+        newSegments.push_back(std::move(rseg));
+    }
+
+    currentPreedit_      = std::move(newPreedit);
+    dualBuffer_          = std::move(newDual);
+    rawInput_.assign(dualBuffer_.rawAscii().data(), dualBuffer_.rawAscii().size());
+    currentSegments_     = std::move(newSegments);
+    focusedSegmentIndex_ = currentSegments_.empty()
+                               ? 0
+                               : std::clamp(firstReconvIdx, 0, static_cast<int>(currentSegments_.size()) - 1);
+    charPos_             = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
+    selectedIndex_       = 0;
+    stage1FromPending_   = false;
+    singleKanjiExpanded_ = false;
+    preSingleKanjiWord_.clear();
+    clearGammaBackup();
+    segEdit_.clear();
+
+    currentMode_ = ImeMode::CONVERT_STAGE2;
+    enterGammaPopup();
 }
 
 void MokzSession::closeGammaPopupToBeta(int segmentDelta) {
@@ -1056,7 +1700,6 @@ void MokzSession::reconvertInStage2() {
         return;
     }
 
-    betaTailDeleted_ = false;
     const int totalChars = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
     charPos_ = totalChars;
 
@@ -1190,9 +1833,9 @@ void MokzSession::cancelConversionToInputting() {
     selectedIndex_       = 0;
     stage1FromPending_   = false;
     singleKanjiExpanded_ = false;
-    betaTailDeleted_     = false;
     showCandidatePopup_  = false;
     preSingleKanjiWord_.clear();
+    segEdit_.clear();
     currentMode_         = ImeMode::INPUTTING;
     const int totalChars = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
     charPos_             = std::clamp(charPos_, 0, totalChars);
@@ -1214,8 +1857,8 @@ void MokzSession::resetInternal() {
     tempAsciiMode_       = false;
     stage1FromPending_   = false;
     singleKanjiExpanded_ = false;
-    betaTailDeleted_     = false;
     preSingleKanjiWord_.clear();
+    segEdit_.clear();
     currentMode_         = ImeMode::INPUTTING;
 }
 
@@ -1232,8 +1875,8 @@ void MokzSession::enterTempAsciiWithUppercase(char c) {
         selectedIndex_       = 0;
         stage1FromPending_   = false;
         singleKanjiExpanded_ = false;
-        betaTailDeleted_     = false;
         preSingleKanjiWord_.clear();
+        segEdit_.clear();
         showCandidatePopup_  = false;
         romajiConverter_.clear();
 
@@ -1291,9 +1934,9 @@ void MokzSession::startViterbiConversion() {
     selectedIndex_       = 0;
     stage1FromPending_   = false;
     singleKanjiExpanded_ = false;
-    betaTailDeleted_     = false;
     showCandidatePopup_  = false;
     preSingleKanjiWord_.clear();
+    segEdit_.clear();
 
     currentSegments_ = segmentCurrentPreedit();
     if (!currentSegments_.empty()) {
@@ -1370,9 +2013,7 @@ std::string MokzSession::commitCurrentSelection() {
     for (size_t i = 0; i < currentSegments_.size(); ++i) {
         const auto& seg = currentSegments_[i];
         commitStr += seg.word;
-        if (!betaTailDeleted_ || i + 1 < currentSegments_.size()) {
-            learnSegment(seg);
-        }
+        learnSegment(seg);
     }
     leftContext_.appendCommitted(commitStr, &runtime_.stage1());
     resetInternal();
@@ -1457,7 +2098,7 @@ MokzSession::ResolvedKeyAction MokzSession::resolveKeyAction(const KeyEvent& ev)
     const bool hasText       = !currentPreedit_.empty() || !romajiConverter_.pending().empty();
     const bool hasCandidates = !currentCandidates_.empty();
 
-    if (isFnKey && hasText) {
+    if (isFnKey && (hasText || currentMode_ == ImeMode::SEGMENT_EDITING)) {
         res.kind  = KeyActionKind::FnConvert;
         res.fnKey = fnKey;
         return res;
@@ -1592,6 +2233,33 @@ MokzSession::ResolvedKeyAction MokzSession::resolveKeyAction(const KeyEvent& ev)
         } else if (!hasCtrl && !hasAlt && !hasTab && isPrintable) {
             res.kind = KeyActionKind::Stage2PrintableCommitAndStart;
         }
+        return res;
+    }
+
+    if (currentMode_ == ImeMode::SEGMENT_EDITING) {
+        // Issue #39: 状態 ε (SEGMENT_EDITING) の純粋キー判定。
+        // wouldConsume() と handleSegmentEditingKey() が単一ソースを共有し、未処理キー漏洩を防ぐ。
+        if (isBackSpace && !hasCtrl && !hasAlt) {
+            res.kind = KeyActionKind::SegmentEditingBackSpace;
+        } else if (isDelete) {
+            res.kind = KeyActionKind::SegmentEditingDelete;
+        } else if ((isLeft || isRight) && !hasShift && !hasCtrl && !hasAlt) {
+            res.kind = KeyActionKind::SegmentEditingMoveCaret;
+        } else if ((isSpace || isTab) && !hasCtrl && !hasAlt) {
+            res.kind = KeyActionKind::SegmentEditingReconvert;
+        } else if (isEnter && !hasCtrl && !hasAlt) {
+            res.kind = KeyActionKind::SegmentEditingEnter;
+        } else if (isEscape) {
+            res.kind = KeyActionKind::SegmentEditingEscape;
+        } else if (isShiftUppercaseLetter) {
+            res.kind = KeyActionKind::SegmentEditingShiftUpper;
+        } else if (!hasCtrl && !hasAlt && !hasTab && isPrintable) {
+            res.kind = KeyActionKind::SegmentEditingPrintable;
+        } else if ((isUp || isDown || isPageUp || isPageDown || isLeft || isRight) &&
+                   !hasCtrl && !hasAlt) {
+            res.kind = KeyActionKind::SegmentEditingNoOp;
+        }
+        return res;
     }
 
     return res;
@@ -1603,6 +2271,44 @@ bool MokzSession::wouldConsume(const KeyEvent& ev) const noexcept {
 
 SessionOutput MokzSession::handleFnKey(FnKey fnKey) {
     tempAsciiMode_ = false;
+    if (currentMode_ == ImeMode::SEGMENT_EDITING) {
+        flushPendingInSegmentEditing();
+        const bool isKanaFn = (fnKey == FnKey::F6 || fnKey == FnKey::F7 || fnKey == FnKey::F8);
+        auto convertFnText = [&](const std::string& srcText, const std::string& srcRaw) -> std::string {
+            auto& scratch = workspace_.fallback();
+            std::string base = srcText;
+            if (isKanaFn && KanaUtils::hasAsciiAlpha(srcText)) {
+                const size_t n = RomajiConverter::convertAsciiToKanaFixed(
+                    srcText, scratch.kanaBuf, FallbackScratch::kBufCap);
+                if (n > 0) base.assign(scratch.kanaBuf, n);
+            }
+            if (fnKey == FnKey::F6) return base;
+            if (fnKey == FnKey::F7) {
+                const size_t n = KanaUtils::toFullWidthKatakanaFixed(
+                    base, scratch.kataBuf, FallbackScratch::kBufCap);
+                return std::string(scratch.kataBuf, n);
+            }
+            if (fnKey == FnKey::F8) {
+                const size_t n = KanaUtils::toHalfWidthKanaFixed(
+                    base, scratch.halfKataBuf, FallbackScratch::kBufCap);
+                return std::string(scratch.halfKataBuf, n);
+            }
+            return KanaUtils::applyFnConversion(base, srcRaw, fnKey);
+        };
+        if (!segEdit_.editPreedit.empty()) {
+            const std::string srcRaw = !segEdit_.editDual.rawAscii().empty()
+                                           ? segEdit_.editDual.rawAscii()
+                                           : segEdit_.editRawInput;
+            segEdit_.editPreedit = convertFnText(segEdit_.editPreedit, srcRaw);
+            segEdit_.editDual.assignPlainText(segEdit_.editPreedit);
+        } else if (!segEdit_.remainingPrefixYomi.empty()) {
+            segEdit_.fixedPrefix = convertFnText(
+                segEdit_.remainingPrefixYomi, KanaUtils::kanaToRomaji(segEdit_.remainingPrefixYomi));
+        }
+        segEdit_.cursorInSeg = static_cast<int>(KanaUtils::countUtf8Chars(segEdit_.fixedPrefix) +
+                                                KanaUtils::countUtf8Chars(segEdit_.editPreedit));
+        return snapshot(true);
+    }
     flushPendingAtCursor();
 
     auto applyKanaFnFixed = [&](std::string_view baseKana,
@@ -1647,7 +2353,6 @@ SessionOutput MokzSession::handleFnKey(FnKey fnKey) {
         currentCandidates_.clear();
         currentCandidates_.push_back(CandidateEntry{converted, CandidateKind::Normal, totalChars, true});
         selectedIndex_       = 0;
-        betaTailDeleted_     = false;
         stage1FromPending_   = false;
         singleKanjiExpanded_ = false;
         preSingleKanjiWord_.clear();
@@ -1691,7 +2396,6 @@ SessionOutput MokzSession::handleFnKey(FnKey fnKey) {
     }
     const bool keepPopup              = showCandidatePopup_;
     const bool wasSingleKanjiExpanded = singleKanjiExpanded_;
-    betaTailDeleted_     = false;
     singleKanjiExpanded_ = false;
     preSingleKanjiWord_.clear();
 
@@ -2087,7 +2791,6 @@ SessionOutput MokzSession::handleStage1Key(const KeyEvent& ev, const ResolvedKey
 void MokzSession::resizeFocusedSegmentInStage2(bool expand) {
     const bool keepPopup              = showCandidatePopup_;
     const bool wasSingleKanjiExpanded = singleKanjiExpanded_;
-    betaTailDeleted_     = false;
     singleKanjiExpanded_ = false;
     preSingleKanjiWord_.clear();
     focusedSegmentIndex_ = std::clamp(
@@ -2252,7 +2955,7 @@ SessionOutput MokzSession::handleStage2Key(const KeyEvent& ev, const ResolvedKey
         return snapshot(true);
 
     case KeyActionKind::Stage2BackSpace:
-        deleteTrailingCharInBeta();
+        enterSegmentEditingFromStage2();
         return snapshot(true);
 
     case KeyActionKind::Stage2Delete:
@@ -2272,28 +2975,12 @@ SessionOutput MokzSession::handleStage2Key(const KeyEvent& ev, const ResolvedKey
             closeGammaPopupToBeta(isRight ? 1 : -1);
             return snapshot(true);
         }
-        if (betaTailDeleted_) {
-            focusedSegmentIndex_ = std::clamp(
-                focusedSegmentIndex_ + (isRight ? 1 : -1),
-                0,
-                static_cast<int>(currentSegments_.size()) - 1);
-            return snapshot(true);
-        }
         closeGammaPopupToBeta(isRight ? 1 : -1);
         return snapshot(true);
     }
 
     case KeyActionKind::Stage2NextCandidate:
     case KeyActionKind::Stage2PrevCandidate: {
-        if (betaTailDeleted_) {
-            // Issue #28: 状態 β での BackSpace 削除後の Space/Down/Up/Tab は再変換＋候補展開を発火
-            betaTailDeleted_ = false;
-            reconvertInStage2();
-            if (currentMode_ == ImeMode::CONVERT_STAGE2 && !currentSegments_.empty()) {
-                enterGammaPopup();
-            }
-            return snapshot(true);
-        }
         if (!currentCandidates_.empty() || !currentSegments_.empty()) {
             if (!showCandidatePopup_) {
                 enterGammaPopup();
@@ -2352,6 +3039,188 @@ SessionOutput MokzSession::handleStage2Key(const KeyEvent& ev, const ResolvedKey
     }
 }
 
+SessionOutput MokzSession::handleSegmentEditingKey(const KeyEvent& ev, const ResolvedKeyAction& action) {
+    if (tempAsciiMode_ && segEdit_.editPreedit.empty() && romajiConverter_.pending().empty()) {
+        tempAsciiMode_ = false;
+    }
+
+    switch (action.kind) {
+    case KeyActionKind::SegmentEditingBackSpace: {
+        const int fixedChars = static_cast<int>(KanaUtils::countUtf8Chars(segEdit_.fixedPrefix));
+        if (!romajiConverter_.pending().empty()) {
+            if (!segEdit_.editRawInput.empty()) segEdit_.editRawInput.pop_back();
+            romajiConverter_.backspace();
+        } else if (segEdit_.cursorInSeg > fixedChars) {
+            if (!segEdit_.editRawInput.empty()) segEdit_.editRawInput.pop_back();
+            const int editDelIdx = segEdit_.cursorInSeg - fixedChars - 1;
+            KanaUtils::eraseUtf8CharAt(segEdit_.editPreedit, editDelIdx);
+            segEdit_.editDual.eraseCharAt(editDelIdx);
+            --segEdit_.cursorInSeg;
+            if (!tempAsciiMode_) {
+                reabsorbTrailingRomajiInSegmentEditing();
+            }
+        } else if (segEdit_.cursorInSeg > 0) {
+            const bool deletingAtEnd = (segEdit_.cursorInSeg == fixedChars);
+            KanaUtils::eraseUtf8CharAt(segEdit_.fixedPrefix, segEdit_.cursorInSeg - 1);
+            --segEdit_.cursorInSeg;
+            if (segEdit_.fixedPrefix.empty()) {
+                segEdit_.remainingPrefixYomi.clear();
+            } else if (deletingAtEnd) {
+                const int remYomiChars =
+                    static_cast<int>(KanaUtils::countUtf8Chars(segEdit_.remainingPrefixYomi));
+                if (remYomiChars > 1) {
+                    KanaUtils::eraseUtf8CharAt(segEdit_.remainingPrefixYomi, remYomiChars - 1);
+                }
+            } else {
+                segEdit_.remainingPrefixYomi.clear();
+            }
+        }
+        // 単一文節で全文字削除してコンポジション全体が空になった場合のみ IDLE へ戻る。
+        // 複数文節時は編集中文節が空になっても ε に留まり、追加 BS は左固定文節を保護して安全無操作とする。
+        if (segEdit_.leftSegments.empty() && segEdit_.rightSegments.empty() &&
+            segEdit_.fixedPrefix.empty() && segEdit_.editPreedit.empty() &&
+            romajiConverter_.pending().empty()) {
+            resetInternal();
+        }
+        return snapshot(true);
+    }
+
+    case KeyActionKind::SegmentEditingDelete: {
+        const int fixedChars = static_cast<int>(KanaUtils::countUtf8Chars(segEdit_.fixedPrefix));
+        const int editChars  = static_cast<int>(KanaUtils::countUtf8Chars(segEdit_.editPreedit));
+        if (!romajiConverter_.pending().empty()) {
+            romajiConverter_.clear();
+        } else if (segEdit_.cursorInSeg < fixedChars) {
+            KanaUtils::eraseUtf8CharAt(segEdit_.fixedPrefix, segEdit_.cursorInSeg);
+            segEdit_.remainingPrefixYomi.clear();
+        } else if (segEdit_.cursorInSeg - fixedChars < editChars) {
+            const int editDelIdx = segEdit_.cursorInSeg - fixedChars;
+            KanaUtils::eraseUtf8CharAt(segEdit_.editPreedit, editDelIdx);
+            segEdit_.editDual.eraseCharAt(editDelIdx);
+            if (!tempAsciiMode_) {
+                reabsorbTrailingRomajiInSegmentEditing();
+            }
+        }
+        if (segEdit_.leftSegments.empty() && segEdit_.rightSegments.empty() &&
+            segEdit_.fixedPrefix.empty() && segEdit_.editPreedit.empty() &&
+            romajiConverter_.pending().empty()) {
+            resetInternal();
+        }
+        return snapshot(true);
+    }
+
+    case KeyActionKind::SegmentEditingMoveCaret: {
+        if (!tempAsciiMode_ && (!segEdit_.editPreedit.empty() || !romajiConverter_.pending().empty())) {
+            const IntentEvaluation editIntent = evaluateSegmentEditIntent();
+            const std::string rawDisp         = makeSegmentEditRawDisplay();
+            if ((editIntent.intent == InputIntent::LikelyEnglish ||
+                 editIntent.intent == InputIntent::MixedEnJaPreview) &&
+                !editIntent.displayText.empty() &&
+                editIntent.displayText != rawDisp) {
+                romajiConverter_.clear();
+                segEdit_.editPreedit = editIntent.displayText;
+                segEdit_.editDual.assignPlainText(segEdit_.editPreedit);
+                const int fixedChars = static_cast<int>(KanaUtils::countUtf8Chars(segEdit_.fixedPrefix));
+                segEdit_.cursorInSeg = fixedChars +
+                                       static_cast<int>(KanaUtils::countUtf8Chars(segEdit_.editPreedit));
+            }
+        }
+        flushPendingInSegmentEditing();
+        const int totalSegChars =
+            static_cast<int>(KanaUtils::countUtf8Chars(segEdit_.fixedPrefix) +
+                             KanaUtils::countUtf8Chars(segEdit_.editPreedit));
+        segEdit_.cursorInSeg =
+            std::clamp(segEdit_.cursorInSeg + (ev.code == KeyCode::Right ? 1 : -1), 0, totalSegChars);
+        return snapshot(true);
+    }
+
+    case KeyActionKind::SegmentEditingReconvert:
+        reconvertSegmentEditingToGamma();
+        return snapshot(true);
+
+    case KeyActionKind::SegmentEditingEnter:
+        return snapshot(true, commitSegmentEditing());
+
+    case KeyActionKind::SegmentEditingEscape:
+        rollbackSegmentEditing();
+        return snapshot(true);
+
+    case KeyActionKind::SegmentEditingShiftUpper:
+        flushPendingInSegmentEditing();
+        if (canAppendInSegmentEditing(1u, 1u)) {
+            insertExplicitAsciiInSegmentEditing(action.shiftUppercaseChar);
+            appendRawInputBounded(segEdit_.editRawInput, action.shiftUppercaseChar);
+        }
+        tempAsciiMode_ = true;
+        return snapshot(true);
+
+    case KeyActionKind::SegmentEditingPrintable: {
+        if (!canAppendInSegmentEditing(1u, 1u)) {
+            return snapshot(true);
+        }
+        if (tempAsciiMode_) {
+            if (ev.ascii == '.') {
+                appendRawInputBounded(segEdit_.editRawInput, ev.ascii);
+                insertUnitsInSegmentEditing({{"。", ".", false}}, FLAG_NONE);
+                return snapshot(true);
+            }
+            if (ev.ascii == ',') {
+                bool prevIsDigit = false;
+                const int fixedChars = static_cast<int>(KanaUtils::countUtf8Chars(segEdit_.fixedPrefix));
+                const int editPos    = segEdit_.cursorInSeg - fixedChars;
+                if (editPos > 0) {
+                    const std::string prevCh =
+                        KanaUtils::substrByUtf8Char(segEdit_.editPreedit, editPos - 1, 1);
+                    prevIsDigit = (prevCh.size() == 1 && prevCh[0] >= '0' && prevCh[0] <= '9');
+                }
+                appendRawInputBounded(segEdit_.editRawInput, ev.ascii);
+                insertUnitsInSegmentEditing({{"、", ",", false}}, FLAG_NONE);
+                if (!prevIsDigit) {
+                    tempAsciiMode_ = false;
+                }
+                return snapshot(true);
+            }
+            (void)tryPromotePunctuationInSegmentEditing(ev.ascii);
+            insertExplicitAsciiInSegmentEditing(ev.ascii);
+            appendRawInputBounded(segEdit_.editRawInput, ev.ascii);
+            if (ev.ascii >= 'a' && ev.ascii <= 'z') {
+                (void)tryAutoSplitTempAsciiInSegmentEditing();
+            }
+            return snapshot(true);
+        }
+
+        // 通常日本語・英日混在追記パス（α の既存部品を流用）
+        ensureEditInsertionBoundary();
+        (void)tryPromotePunctuationInSegmentEditing(ev.ascii);
+        const bool isCodeSymbol =
+            (ev.ascii == '/' || ev.ascii == '_' || ev.ascii == '-' ||
+             ev.ascii == '(' || ev.ascii == ')' || ev.ascii == ':');
+        if (isCodeSymbol && (!segEdit_.editPreedit.empty() || !romajiConverter_.pending().empty())) {
+            const IntentEvaluation curIntent = evaluateSegmentEditIntent();
+            if (curIntent.intent == InputIntent::LikelyEnglish) {
+                flushPendingInSegmentEditing();
+                appendRawInputBounded(segEdit_.editRawInput, ev.ascii);
+                const std::string sym(1, ev.ascii);
+                insertUnitsInSegmentEditing({{sym, sym, false}}, FLAG_NONE);
+                return snapshot(true);
+            }
+        }
+        appendRawInputBounded(segEdit_.editRawInput, ev.ascii);
+        auto res = romajiConverter_.feedWithUnits(ev.ascii);
+        if (!res.units.empty()) {
+            insertUnitsInSegmentEditing(res.units);
+        }
+        return snapshot(true);
+    }
+
+    case KeyActionKind::SegmentEditingNoOp:
+        return snapshot(true);
+
+    default:
+        return snapshot(false);
+    }
+}
+
 SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
     const ResolvedKeyAction action = resolveKeyAction(ev);
     switch (action.kind) {
@@ -2382,6 +3251,9 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
     }
     if (currentMode_ == ImeMode::CONVERT_STAGE1) {
         return handleStage1Key(ev, action);
+    }
+    if (currentMode_ == ImeMode::SEGMENT_EDITING) {
+        return handleSegmentEditingKey(ev, action);
     }
     return handleStage2Key(ev, action);
 }

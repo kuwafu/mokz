@@ -145,6 +145,79 @@ private:
         Stage2Escape,
         Stage2ShiftUpper,
         Stage2PrintableCommitAndStart,
+
+        // SEGMENT_EDITING (状態 ε)
+        SegmentEditingBackSpace,
+        SegmentEditingDelete,
+        SegmentEditingMoveCaret,
+        SegmentEditingReconvert,
+        SegmentEditingEnter,
+        SegmentEditingEscape,
+        SegmentEditingShiftUpper,
+        SegmentEditingPrintable,
+        SegmentEditingNoOp,
+    };
+
+    // Issue #39: 状態 ε (SEGMENT_EDITING) の 3 分割編集モデルとロールバック退避状態
+    struct SegmentEditState {
+        std::vector<ViterbiSegment> leftSegments;
+        std::string                 leftYomi;
+        DualInputBuffer             leftDual;
+
+        std::vector<ViterbiSegment> rightSegments;
+        std::string                 rightYomi;
+        DualInputBuffer             rightDual;
+
+        std::string                 fixedPrefix;
+        std::string                 remainingPrefixYomi;
+        std::string                 editPreedit;
+        std::string                 editRawInput;
+        DualInputBuffer             editDual;
+        int                         cursorInSeg = 0;
+
+        bool                        hasRollback                     = false;
+        bool                        rollbackPopup                   = false;
+        bool                        rollbackSingleKanji             = false;
+        int                         rollbackFocused                 = 0;
+        int                         rollbackSelected                = 0;
+        std::string                 rollbackPreedit;
+        std::string                 rollbackRawInput;
+        DualInputBuffer             rollbackDual;
+        std::vector<ViterbiSegment> rollbackSegments;
+        std::vector<CandidateEntry> rollbackCandidates;
+        std::string                 rollbackPreSingleKanjiWord;
+        bool                        rollbackHasGammaBackup          = false;
+        int                         rollbackGammaBackupFocusedIndex = 0;
+        std::vector<ViterbiSegment> rollbackGammaBackupSegments;
+
+        void clear() noexcept {
+            leftSegments.clear();
+            leftYomi.clear();
+            leftDual.clear();
+            rightSegments.clear();
+            rightYomi.clear();
+            rightDual.clear();
+            fixedPrefix.clear();
+            remainingPrefixYomi.clear();
+            editPreedit.clear();
+            editRawInput.clear();
+            editDual.clear();
+            cursorInSeg = 0;
+            hasRollback = false;
+            rollbackPopup = false;
+            rollbackSingleKanji = false;
+            rollbackFocused = 0;
+            rollbackSelected = 0;
+            rollbackPreedit.clear();
+            rollbackRawInput.clear();
+            rollbackDual.clear();
+            rollbackSegments.clear();
+            rollbackCandidates.clear();
+            rollbackPreSingleKanjiWord.clear();
+            rollbackHasGammaBackup = false;
+            rollbackGammaBackupFocusedIndex = 0;
+            rollbackGammaBackupSegments.clear();
+        }
     };
 
     struct ResolvedKeyAction {
@@ -165,8 +238,28 @@ private:
     SessionOutput handleInputtingKey(const KeyEvent& ev, const ResolvedKeyAction& action);
     SessionOutput handleStage1Key(const KeyEvent& ev, const ResolvedKeyAction& action);
     SessionOutput handleStage2Key(const KeyEvent& ev, const ResolvedKeyAction& action);
+    SessionOutput handleSegmentEditingKey(const KeyEvent& ev, const ResolvedKeyAction& action);
     void resizeFocusedSegmentInStage2(bool expand);
     void cancelSingleKanjiOrGammaInStage2();
+
+    // 状態 ε (SEGMENT_EDITING) 専用ヘルパ群
+    void enterSegmentEditingFromStage2();
+    void rollbackSegmentEditing();
+    void reconvertSegmentEditingToGamma();
+    std::string commitSegmentEditing();
+    void flushPendingInSegmentEditing();
+    void ensureEditInsertionBoundary();
+    bool canAppendInSegmentEditing(size_t addBytes, size_t addChars) const noexcept;
+    void insertUnitsInSegmentEditing(const std::vector<RomajiConverter::EmittedUnit>& units,
+                                     uint8_t extraFlags = FLAG_NONE);
+    void insertExplicitAsciiInSegmentEditing(char c);
+    bool tryPromotePunctuationInSegmentEditing(char nextAscii);
+    void reabsorbTrailingRomajiInSegmentEditing();
+    bool tryAutoSplitTempAsciiInSegmentEditing();
+    std::string makeSegmentEditRawDisplay() const;
+    IntentEvaluation evaluateSegmentEditIntent() const;
+    std::string makeSegmentEditingFullDisplay() const;
+    void computeSegmentEditingCaret(int& outCharPos, int& outCursorByte) const;
 
     std::string makeDisplayedTextForCommit() const;
     std::string makeRawInputtingDisplayText() const;
@@ -198,7 +291,6 @@ private:
     void enterGammaPopup();
     void moveGammaCandidateByColumnOrPage(bool moveRight);
     bool tryMoveGammaGridColumn(bool moveRight);
-    void deleteTrailingCharInBeta();
     void closeGammaPopupToBeta(int segmentDelta);
     void reconvertInStage2();
     void resegmentFromFocused(int chosenCharLen, const std::string& chosenWord);
@@ -222,7 +314,6 @@ private:
     bool tempAsciiMode_       = false;
     bool stage1FromPending_   = false;
     bool singleKanjiExpanded_ = false;
-    bool betaTailDeleted_     = false;
     int  charPos_             = 0;
     int  selectedIndex_       = 0;
     int  focusedSegmentIndex_ = 0;
@@ -234,6 +325,7 @@ private:
     bool                        hasGammaBackup_          = false;
     int                         gammaBackupFocusedIndex_ = 0;
     std::vector<ViterbiSegment> gammaBackupSegments_;
+    SegmentEditState            segEdit_;
     ImeMode                     currentMode_ = ImeMode::INPUTTING;
     std::vector<CandidateEntry> currentCandidates_;
 };

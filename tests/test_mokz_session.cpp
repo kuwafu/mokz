@@ -414,7 +414,7 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     EXPECT_EQ(out.charPos, 2);
     EXPECT_TRUE(out.candidates.visible);
 
-    // 5. Issue #28: β で BackSpace -> α へ戻らず確定もせず状態 β を保持したまま末尾 1 文字を削除（「で」、charPos=1）
+    // 5. Issue #28 / #39: β で BackSpace -> α へ戻らず確定もせず専用状態 ε (SEGMENT_EDITING) で末尾 1 文字を削除（「で」、charPos=1）
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
     EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
     EXPECT_EQ(out.candidates.selectedIndex, 0);
@@ -422,7 +422,7 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
 
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
     EXPECT_TRUE(out.consumed);
-    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
     EXPECT_FALSE(out.candidates.visible);
     EXPECT_TRUE(out.committedText.empty());
     EXPECT_TRUE(out.hasComposition);
@@ -522,7 +522,7 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     EXPECT_EQ(joinPreedit(out), std::string("ってどこだっけ？A"));
     (void)session.reset();
 
-    //    (b) Issue #28: 状態 β での BackSpace は α へ戻さず状態 β を保持したまま末尾 1 文字を削除する（"アッシリ"）
+    //    (b) Issue #28 / #39: 状態 β での BackSpace は α へ戻さず専用状態 ε (SEGMENT_EDITING) で選択中文節末尾 1 文字を削除する（"アッシリ"）
     for (char c : std::string("asshiria")) {
         EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
     }
@@ -532,7 +532,7 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
 
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
     EXPECT_TRUE(out.consumed);
-    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
     EXPECT_FALSE(out.candidates.visible);
     EXPECT_TRUE(out.committedText.empty());
     EXPECT_TRUE(out.hasComposition);
@@ -555,8 +555,8 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     EXPECT_TRUE(joinPreedit(out).empty());
     EXPECT_FALSE(out.candidates.visible);
 
-    // Issue #28: 複数文節 CONVERT_STAGE2（「今日は良い天気」、文節 0「今日は」選択中）での BackSpace ->
-    // α へ巻き戻さず状態 β を保持したまま末尾 1 文字を削除（「今日は良い天」/ charPos == 6）し末尾キャレットを維持
+    // Issue #39: 複数文節 CONVERT_STAGE2（「今日は良い天気」、文節 0「今日は」選択中）での BackSpace ->
+    // α へ巻き戻さず専用状態 ε (SEGMENT_EDITING) へ移行し、選択中文節 0 の末尾 1 文字を削除（「今日良い天気」/ charPos == 2）
     for (char c : std::string("kyouhaiitenki")) {
         EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
     }
@@ -565,13 +565,14 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     EXPECT_EQ(joinPreedit(out), std::string("今日は良い天気"));
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
     EXPECT_TRUE(out.consumed);
-    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
     EXPECT_FALSE(out.candidates.visible);
     EXPECT_TRUE(out.committedText.empty());
     EXPECT_TRUE(out.hasComposition);
-    EXPECT_EQ(joinPreedit(out), std::string("今日は良い天"));
-    EXPECT_EQ(out.charPos, 6);
-    EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
+    EXPECT_EQ(out.activeSegmentIndex, 0);
+    EXPECT_EQ(joinPreedit(out), std::string("今日良い天気"));
+    EXPECT_EQ(out.charPos, 2);
+    EXPECT_EQ(out.preeditCursorByte, static_cast<int>(std::string("今日").size()));
     (void)session.reset();
 
     // 1文字だけの変換状態（CONVERT_STAGE2 / CONVERT_STAGE1）での BackSpace -> 空文字確定でコンポジション終了

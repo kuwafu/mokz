@@ -53,7 +53,12 @@ mokz::KeyEvent toCoreKeyEvent(const ipc::KeyEvent& ev) noexcept {
 ipc::SessionSnapshot toIpcSnapshot(const mokz::SessionOutput& out, bool imeOpen) {
     ipc::SessionSnapshot snap;
     snap.consumed          = out.consumed;
-    snap.mode              = static_cast<ipc::ImeMode>(static_cast<std::uint8_t>(out.mode));
+    // Issue #39: IPC v2 ワイヤフォーマット互換性を維持するため、専用状態 ε (SEGMENT_EDITING) は
+    // TSF 側で文節強調属性 (mode != Inputting) と文節内縦棒キャレット (mode != ConvertStage2 -> preeditCursorByte)
+    // の双方を有効化できる ipc::ImeMode::ConvertStage1 へ射影する。
+    snap.mode              = (out.mode == mokz::ImeMode::SEGMENT_EDITING)
+                                 ? ipc::ImeMode::ConvertStage1
+                                 : static_cast<ipc::ImeMode>(static_cast<std::uint8_t>(out.mode));
     snap.hasComposition    = out.hasComposition;
     snap.committedText     = out.committedText;
     snap.charPos            = out.charPos > 0 ? static_cast<std::uint32_t>(out.charPos) : 0u;
