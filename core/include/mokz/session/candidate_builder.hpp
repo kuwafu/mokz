@@ -24,8 +24,48 @@ public:
     static constexpr size_t kMaxConversionCandidates = 200;
     static constexpr size_t kNormalExactLookupLimit  = 36; // 通常変換候補の辞書展開上限（4列×9行=1グリッド）
     static constexpr size_t kExactFullDumpLimit      = 190;
+    static constexpr size_t kNbestFullRankLimit      = 8;  // N-best 全体候補の上位採用枠
     static constexpr std::string_view kSingleKanjiTriggerLabel      = "単漢字...";
     static constexpr std::string_view kReconvertJapaneseTriggerLabel = "日本語で再変換...";
+
+    // Issue #38: 同一プレフィックスの末尾差し替えクローン（例: 同仕様も+X, 2+X, きる+X）を
+    // ゼロヒープで判定する（共通接頭辞が短い側の半分以上かつ末尾差分が maxTailDiffChars 文字以内）。
+    static bool isTailReplacementClone(
+        std::string_view a,
+        std::string_view b,
+        int maxTailDiffChars = hp_ime::kDefaultNodeScoringConfig.cand_tail_clone_max_diff_chars) noexcept
+    {
+        if (a.empty() || b.empty() || a == b || maxTailDiffChars <= 0) return false;
+        size_t pa = 0;
+        size_t pb = 0;
+        int lenA = 0;
+        int lenB = 0;
+        int commonPref = 0;
+        bool stillCommon = true;
+        while (pa < a.size() || pb < b.size()) {
+            uint32_t cpa = 0;
+            uint32_t cpb = 0;
+            const bool hasA = (pa < a.size());
+            const bool hasB = (pb < b.size());
+            if (hasA) {
+                cpa = KanaUtils::decodeUtf8(a, pa);
+                ++lenA;
+            }
+            if (hasB) {
+                cpb = KanaUtils::decodeUtf8(b, pb);
+                ++lenB;
+            }
+            if (stillCommon && hasA && hasB && cpa == cpb) {
+                ++commonPref;
+            } else {
+                stillCommon = false;
+            }
+        }
+        const int minLen = std::min(lenA, lenB);
+        const int maxLen = std::max(lenA, lenB);
+        return minLen >= 2 && commonPref >= 1 && (commonPref * 2 >= minLen) &&
+               (maxLen - commonPref) <= maxTailDiffChars;
+    }
 
     static bool isActionTriggerLabel(std::string_view label) noexcept {
         return label == kSingleKanjiTriggerLabel || label == kReconvertJapaneseTriggerLabel;
@@ -99,6 +139,22 @@ public:
                     s.left_pos_id >= 29u && s.left_pos_id <= 433u);
         };
 
+        // Issue #38: 短縮分割後の残余先頭が人名・助数詞・不自然な単漢字名詞にしかならない場合は抑止
+        auto isUnnaturalShrinkSuffixHead = [&](const hp_ime::WordSegment& s) -> bool {
+            const std::string& surf = s.surface.empty() ? s.yomi : s.surface;
+            if (s.left_pos_id >= cfg.mozc_pos_person_general &&
+                s.left_pos_id <= cfg.mozc_pos_person_surname) {
+                return true;
+            }
+            if (hp_ime::isMozcCounterPos(s.left_pos_id, cfg)) {
+                return true;
+            }
+            if (hp_ime::isSingleCjkKanji(surf)) {
+                return true;
+            }
+            return false;
+        };
+
         auto extractSingleBunsetsu = [&](const std::vector<hp_ime::WordSegment>& segs,
                                          int expectedLen,
                                          std::string& outWord) -> bool {
@@ -139,6 +195,8 @@ public:
 
         auto evalBestSuffixCost = [&](const std::string& suffixYomi,
                                       bool requireNonFuncStart,
+                                      bool forbidUnnaturalHead,
+                                      std::string_view preferredWord,
                                       int32_t& outCost) -> bool {
             if (suffixYomi.empty()) {
                 outCost = 0;
@@ -154,19 +212,44 @@ public:
             } catch (...) {
                 return false;
             }
-            const size_t nPaths = std::min(sufCosts.size(), sufSegLists.size());
+            const size_t nPaths = std::min({sufCands.size(), sufCosts.size(), sufSegLists.size()});
+            // Issue #38: 単一文節・1文字短縮の残余最有力解釈自体が付属語（例: 「ない」「か」「も」）である場合、
+            // 2番手以降の同音漢字（例: 「無い」「化」）を無理に拾って不自然な短縮片を昇格させない
+            if (requireNonFuncStart && forbidUnnaturalHead && nPaths > 0 &&
+                !sufSegLists[0].empty() && isFuncSegment(sufSegLists[0][0])) {
+                return false;
+            }
+            bool foundFallback = false;
+            int32_t fallbackCost = 0;
             for (size_t k = 0; k < nPaths; ++k) {
                 if (sufSegLists[k].empty()) continue;
                 if (requireNonFuncStart && isFuncSegment(sufSegLists[k][0])) {
                     continue;
                 }
-                outCost = sufCosts[k];
+                if (forbidUnnaturalHead && isUnnaturalShrinkSuffixHead(sufSegLists[k][0])) {
+                    continue;
+                }
+                if (!preferredWord.empty() && sufCands[k] == preferredWord) {
+                    outCost = sufCosts[k];
+                    return true;
+                }
+                if (!foundFallback) {
+                    fallbackCost  = sufCosts[k];
+                    foundFallback = true;
+                    if (preferredWord.empty()) {
+                        outCost = fallbackCost;
+                        return true;
+                    }
+                }
+            }
+            if (foundFallback) {
+                outCost = fallbackCost;
                 return true;
             }
             return false;
         };
 
-        // デフォルト区切り（origEnd）における基準コストを算出
+        // デフォルト区切り（origEnd）における基準コストを RerankerV2 選出 1 位（activeSeg.word）と整合させて算出
         const std::string origPrefixYomi = KanaUtils::substrByUtf8Char(windowYomi, 0, origLen);
         const std::string origSuffixYomi =
             (origLen < windowLen) ? KanaUtils::substrByUtf8Char(windowYomi, origLen, windowLen - origLen)
@@ -177,19 +260,33 @@ public:
             std::vector<int32_t>     pCosts;
             try {
                 runtime.stage1().decodeTopN(
-                    ws.stage1(), origPrefixYomi, 1, pCands, &pCosts,
+                    ws.stage1(), origPrefixYomi, cfg.alt_seg_top_n_probe, pCands, &pCosts,
                     nullptr, nullptr, nullptr, /*suppress_english=*/false);
             } catch (...) {
                 return;
             }
             if (pCosts.empty()) return;
             origPrefixCost = pCosts[0];
+            const size_t nPre = std::min(pCands.size(), pCosts.size());
+            for (size_t m = 0; m < nPre; ++m) {
+                if (pCands[m] == activeSeg.word) {
+                    origPrefixCost = pCosts[m];
+                    break;
+                }
+            }
+        }
+        std::string_view preferredOrigSuffix;
+        if (!nextIsPunct && focusedSegmentIndex + 1 < static_cast<int>(currentSegments.size()) &&
+            currentSegments[static_cast<size_t>(focusedSegmentIndex + 1)].yomi == origSuffixYomi) {
+            preferredOrigSuffix = currentSegments[static_cast<size_t>(focusedSegmentIndex + 1)].word;
         }
         int32_t origSuffixCost = 0;
-        if (!evalBestSuffixCost(origSuffixYomi, /*requireNonFuncStart=*/false, origSuffixCost)) {
+        if (!evalBestSuffixCost(origSuffixYomi, /*requireNonFuncStart=*/false,
+                                /*forbidUnnaturalHead=*/false, preferredOrigSuffix, origSuffixCost)) {
             return;
         }
         const int32_t baseCost = origPrefixCost + origSuffixCost;
+        const bool isSingleSeg = (currentSegments.size() == 1);
 
         std::vector<AltBoundaryCandidate> discovered;
         for (int altEnd = minEnd; altEnd <= maxEnd; ++altEnd) {
@@ -197,13 +294,22 @@ public:
             const int altLen = altEnd - start;
             if (altLen <= 0 || altLen > windowLen) continue;
 
+            const bool isShrink = (altLen < origLen);
+            // Issue #38: 単一文節かつ短い読み（origLen <= 3 等）での 1 文字短縮片（き, 2, 3 等）を探索除外
+            if (isShrink && altLen <= 1 && isSingleSeg &&
+                origLen < cfg.alt_seg_min_orig_len_for_single_char_shrink) {
+                continue;
+            }
+
             const std::string prefixYomi = KanaUtils::substrByUtf8Char(windowYomi, 0, altLen);
             const std::string suffixYomi =
                 (altLen < windowLen) ? KanaUtils::substrByUtf8Char(windowYomi, altLen, windowLen - altLen)
                                      : std::string{};
 
+            const bool forbidUnnaturalHead = isShrink && (altLen <= 1 || isSingleSeg);
             int32_t suffixCost = 0;
-            if (!evalBestSuffixCost(suffixYomi, /*requireNonFuncStart=*/true, suffixCost)) {
+            if (!evalBestSuffixCost(suffixYomi, /*requireNonFuncStart=*/true,
+                                    forbidUnnaturalHead, std::string_view{}, suffixCost)) {
                 continue;
             }
 
@@ -673,14 +779,45 @@ public:
         }
 
         // 5. N-best 上位分割パス候補（Viterbi + KenLM + Reranker）
+        // Issue #38: 同一プレフィックス末尾差し替えクローン（同仕様も+X, 2+X 等）の連続上位枠を
+        // cand_prefix_clone_max_consecutive 件までに制限し、溢れたクローンより先に数詞・nbestStem を差し込む。
         if (runtime.enginesReady()) {
+            const auto& cfg = hp_ime::kDefaultNodeScoringConfig;
             const hp_ime::LeftContextView* segLeftCtx = (focusedSegmentIndex == 0) ? leftCtx : nullptr;
             std::vector<std::string> nbestFull;
             ViterbiEngine::rankTopCandidates(runtime, ws, activeSeg.yomi, 12, nbestFull, nullptr, segLeftCtx);
-            size_t pushedNbest = 0;
-            for (const auto& c : nbestFull) {
-                pushCandidate(c);
-                if (++pushedNbest >= 2) break;
+
+            std::vector<std::string> acceptedPrimary;
+            acceptedPrimary.reserve(kNbestFullRankLimit + 1u);
+            if (!activeSeg.word.empty()) {
+                acceptedPrimary.push_back(activeSeg.word);
+            }
+            std::vector<std::string> primaryNbest;
+            std::vector<std::string> deferredClones;
+            primaryNbest.reserve(kNbestFullRankLimit);
+            deferredClones.reserve(kNbestFullRankLimit);
+
+            const size_t fullLimit = std::min(nbestFull.size(), kNbestFullRankLimit);
+            for (size_t idx = 0; idx < fullLimit; ++idx) {
+                const std::string& cand = nbestFull[idx];
+                if (cand.empty() || seen.count(cand) > 0u) continue;
+                size_t cloneMatches = 0;
+                for (const auto& existing : acceptedPrimary) {
+                    if (isTailReplacementClone(existing, cand, cfg.cand_tail_clone_max_diff_chars)) {
+                        ++cloneMatches;
+                    }
+                }
+                if (cloneMatches >= cfg.cand_prefix_clone_max_consecutive) {
+                    deferredClones.push_back(cand);
+                } else {
+                    acceptedPrimary.push_back(cand);
+                    primaryNbest.push_back(cand);
+                }
+            }
+
+            size_t pushedPrimary = 0;
+            for (; pushedPrimary < primaryNbest.size() && pushedPrimary < 2u; ++pushedPrimary) {
+                pushCandidate(primaryNbest[pushedPrimary]);
             }
 
             // 数詞＋助数詞候補および一般記号候補を 1 ページ目（上位 9 件以内）へ確実に配置
@@ -693,8 +830,8 @@ public:
                 pushSymbolView();
             }
 
-            for (size_t idx = pushedNbest; idx < nbestFull.size() && idx < 8; ++idx) {
-                pushCandidate(nbestFull[idx]);
+            for (; pushedPrimary < primaryNbest.size(); ++pushedPrimary) {
+                pushCandidate(primaryNbest[pushedPrimary]);
             }
 
             if (!suffixWord.empty() && stemYomi != activeSeg.yomi) {
@@ -707,6 +844,11 @@ public:
                     }
                     pushCandidate(c);
                 }
+            }
+
+            // プレフィックス多様性制御で後置したクローン候補を語幹別解釈の後ろへ補完
+            for (const auto& deferred : deferredClones) {
+                pushCandidate(deferred);
             }
 
             // 6. 単一文節時の辞書完全一致候補（Issue #15 / #21: 統一ノードペナルティで単体漢字・短単語・

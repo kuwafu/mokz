@@ -62,6 +62,25 @@ public:
         return std::isfinite(score) ? score : kNonFiniteScoreFallback;
     }
 
+    // Issue #38: RerankerV2 への構造ガードペナルティ適用を一元化（二重計上防止済みの cand_node_penalties のみ減算）
+    static inline void applyRerankerV2NodePenalties(
+        const hp_ime::Stage1Workspace& s1ws,
+        std::vector<float>& scores,
+        const hp_ime::NodeScoringConfig& scoringCfg) noexcept
+    {
+        const size_t penLimit = std::min(scores.size(), hp_ime::kMaxRankCandidates);
+        for (size_t i = 0; i < penLimit; ++i) {
+            const int32_t guardPen = s1ws.cand_node_penalties[i];
+            const float pen = (guardPen > 0)
+                                  ? static_cast<float>(guardPen) * scoringCfg.reranker_v2_penalty_scale
+                                  : 0.0f;
+            scores[i] = sanitizeRankScore(sanitizeRankScore(scores[i]) - (std::isfinite(pen) ? pen : 0.0f));
+        }
+        for (size_t i = penLimit; i < scores.size(); ++i) {
+            scores[i] = sanitizeRankScore(scores[i]);
+        }
+    }
+
     static std::vector<ViterbiSegment> convertToSegments(
         const EngineRuntime& runtime,
         EngineWorkspace& ws,
@@ -294,15 +313,7 @@ public:
             runtime.rerankerV2().scoreCandidates(
                 ws.reranker().v2, cands, ws.stage1().cand_features,
                 ws.stage1().cand_feature_count, leftCtx, scores.data());
-            const size_t penLimit = std::min(cands.size(), hp_ime::kMaxRankCandidates);
-            for (size_t i = 0; i < penLimit; ++i) {
-                const float pen = static_cast<float>(ws.stage1().cand_node_penalties[i]) *
-                                  scoringCfg.reranker_v2_penalty_scale;
-                scores[i] = sanitizeRankScore(sanitizeRankScore(scores[i]) - (std::isfinite(pen) ? pen : 0.0f));
-            }
-            for (size_t i = penLimit; i < cands.size(); ++i) {
-                scores[i] = sanitizeRankScore(scores[i]);
-            }
+            applyRerankerV2NodePenalties(ws.stage1(), scores, scoringCfg);
             std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
                 return scores[a] > scores[b];
             });
@@ -429,15 +440,7 @@ private:
             runtime.rerankerV2().scoreCandidates(
                 ws.reranker().v2, cands, ws.stage1().cand_features,
                 ws.stage1().cand_feature_count, leftCtx, scores.data());
-            const size_t penLimit = std::min(cands.size(), hp_ime::kMaxRankCandidates);
-            for (size_t i = 0; i < penLimit; ++i) {
-                const float pen = static_cast<float>(ws.stage1().cand_node_penalties[i]) *
-                                  scoringCfg.reranker_v2_penalty_scale;
-                scores[i] = sanitizeRankScore(sanitizeRankScore(scores[i]) - (std::isfinite(pen) ? pen : 0.0f));
-            }
-            for (size_t i = penLimit; i < cands.size(); ++i) {
-                scores[i] = sanitizeRankScore(scores[i]);
-            }
+            applyRerankerV2NodePenalties(ws.stage1(), scores, scoringCfg);
             float bestGbdt = -std::numeric_limits<float>::infinity();
             for (size_t i = 0; i < cands.size(); ++i) {
                 if (std::isfinite(scores[i]) && scores[i] > bestGbdt) {
@@ -485,7 +488,18 @@ private:
                     yomi = preedit.substr(sb, eb - sb);
                 }
                 std::string surface = seg.surface.empty() ? yomi : seg.surface;
-                const POS pos = classifyWord(surface, yomi);
+                POS pos = classifyWord(surface, yomi);
+                // Issue #38: Mozc id.def の平仮名助動詞 (29..267, 例: どうしよ+う) / 助詞 (268..433) を
+                // 文節結合側でも正確に認識し、単一文節の不要な分断（[どうしよ][うもない] 等）を防ぐ
+                if (!isFunctionPos(pos) && hp_ime::isPureHiragana(surface)) {
+                    if (seg.left_pos_id >= scoringCfg.mozc_pos_aux_start &&
+                        seg.left_pos_id <= scoringCfg.mozc_pos_aux_end) {
+                        pos = POS_AUX;
+                    } else if (seg.left_pos_id >= scoringCfg.mozc_pos_particle_start &&
+                               seg.left_pos_id <= scoringCfg.mozc_pos_particle_end) {
+                        pos = POS_PARTICLE;
+                    }
+                }
                 const bool isEn = ((seg.flags & hp_ime::kBeamFlagEnglish) != 0u);
                 rawSegments.push_back(RawSegment{
                     startChar, endChar, std::move(surface), yomi, yomi, "", pos, isEn
@@ -555,13 +569,17 @@ private:
             }
         }
 
-        // Issue #10: 複数桁の漢数字断片（例: [1][万][5][戦][7][百]）を単一文節へ統合
+        // Issue #10 / #38: 複数桁の漢数字断片（例: [1][万][5][戦][7][百], [に][線に][十六年に]）を単一文節へ統合
         if (chunks.size() >= 2) {
+            auto isNumeralHomophoneSuffix = [](std::string_view suf) noexcept -> bool {
+                // 漢数字の読み「に(2)」「し(4)」「ご(5)」「く(9)」が誤って助詞・活用語尾に吸収された場合のみ継続走査
+                return suf == "に" || suf == "し" || suf == "ご" || suf == "く";
+            };
             std::vector<RawSegment> numMerged;
             numMerged.reserve(chunks.size());
             for (size_t i = 0; i < chunks.size();) {
                 size_t bestEnd = i;
-                NumberConverter::ParsedNumber bestParsed{};
+                std::string bestSurface;
                 std::string bestStem;
                 if (chunks[i].suffixWord.empty()) {
                     std::string accumYomi = chunks[i].yomi;
@@ -571,12 +589,25 @@ private:
                             chunks[j].stemYomi.empty() ? chunks[j].yomi : chunks[j].stemYomi;
                         std::string candidateStem = accumYomi + nextStem;
                         NumberConverter::ParsedNumber parsed{};
+                        NumberConverter::ParsedNumeralWithCounter parsedWithCounter{};
                         if (NumberConverter::parseMultiDigitKanjiCompound(candidateStem, parsed)) {
-                            bestEnd    = j;
-                            bestParsed = parsed;
-                            bestStem   = std::move(candidateStem);
+                            bestEnd     = j;
+                            bestSurface = NumberConverter::formatKanjiPositional(
+                                parsed.value, parsed.explicitIchiSen);
+                            bestStem    = std::move(candidateStem);
+                        } else if (NumberConverter::parseNumeralWithCounter(candidateStem, parsedWithCounter) &&
+                                   parsedWithCounter.number.unitCount >= 1 &&
+                                   parsedWithCounter.number.componentCount >= 2) {
+                            std::string primary = NumberConverter::primarySurfaceForSegment(candidateStem);
+                            if (!primary.empty()) {
+                                bestEnd     = j;
+                                bestSurface = std::move(primary);
+                                bestStem    = std::move(candidateStem);
+                            }
                         }
-                        if (!chunks[j].suffixWord.empty()) break;
+                        if (!chunks[j].suffixWord.empty() && !isNumeralHomophoneSuffix(chunks[j].suffixWord)) {
+                            break;
+                        }
                         accumYomi += chunks[j].yomi;
                     }
                 }
@@ -591,9 +622,7 @@ private:
                         if (k == i) mergedSeg.yomi = chunks[k].yomi;
                         else mergedSeg.yomi += chunks[k].yomi;
                     }
-                    mergedSeg.word = NumberConverter::formatKanjiPositional(
-                                         bestParsed.value, bestParsed.explicitIchiSen) +
-                                     mergedSeg.suffixWord;
+                    mergedSeg.word = std::move(bestSurface) + mergedSeg.suffixWord;
                     mergedSeg.pos  = chunks[bestEnd].pos;
                     numMerged.push_back(std::move(mergedSeg));
                     i = bestEnd + 1;

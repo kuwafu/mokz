@@ -31,6 +31,7 @@ std::filesystem::path findDictToolFile(const char* name) {
         std::filesystem::path("dict_tools") / name,
         std::filesystem::path("../dict_tools") / name,
         std::filesystem::path("../../dict_tools") / name,
+        std::filesystem::path("../../../dict_tools") / name,
         std::filesystem::path("/home/admin/fcitx5-mokz/dict_tools") / name,
     };
     std::error_code ec;

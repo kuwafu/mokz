@@ -55,6 +55,12 @@ struct NodeScoringConfig {
     int32_t oov_fallback_cost                  = 18000;
     int32_t pos_oob_fallback_cost              = 3000;
     int32_t second_parent_margin               = 1200;
+    size_t  func_token_max_parents             = 4u;    // Issue #38: 高頻度付属語（助詞・助動詞等）展開時の上位親保持数
+    size_t  normal_token_max_parents           = 2u;    // 通常自立語展開時の上位親保持数
+    int32_t func_token_deep_parent_margin      = 4500;  // Issue #38: depth>=2 の付属語接続時の親採用マージン（3/4-gram 評価前脱落防止）
+    uint32_t normal_token_parent_accepted_limit  = 3u;  // 通常語スライス内で複数親を許可する上位トークン数
+    uint32_t func_token_parent_accepted_limit    = 4u;  // 付属語スライス内で複数親を許可する上位トークン数
+    uint32_t counter_token_parent_accepted_limit = 8u;  // 助数詞スライス内で複数親を許可する上位トークン数
     int32_t predictive_len_penalty_per_byte    = 220;
 
     float   lm_4gram_weight                    = -380.0f;
@@ -66,9 +72,9 @@ struct NodeScoringConfig {
     float   lm_1gram_weight                    = -250.0f;
     int32_t lm_1gram_backoff_deep_penalty      = 450;
     int32_t lm_1gram_backoff_shallow_penalty   = 200;
-    float   lm_unk_log_prob                    = -6.5f;
-    int32_t lm_unk_deep_penalty                = 850;
-    int32_t lm_unk_shallow_penalty             = 400;
+    float   lm_unk_log_prob                    = -6.0f; // Issue #38: 1-gram 下限と整合する UNK log-prob (-250*-6.0=+1500)
+    int32_t lm_unk_deep_penalty                = 450;   // Issue #38: 1-gram 換算項加算後の深部 UNK バックオフペナルティ (計 +1950)
+    int32_t lm_unk_shallow_penalty             = 200;   // Issue #38: 1-gram 換算項加算後の浅部 UNK バックオフペナルティ (計 +1700)
 
     // -------------------------------------------------------------------------
     // 5. Stage 2 リランカ統合定数 ＆ 英日スプリッタ検証閾値
@@ -102,6 +108,9 @@ struct NodeScoringConfig {
     size_t  alt_seg_top_n_probe                = 6u;    // 代替区切りパス探索時の Stage1 decodeTopN 候補数
     size_t  alt_seg_promote_start_rank         = 1u;    // 上位浮上開始位置（0-indexed: 1 = 2 位）
     size_t  alt_seg_promote_max_count          = 3u;    // 上位浮上最大件数（2〜4 位の最大 3 件）
+    int     alt_seg_min_orig_len_for_single_char_shrink = 4; // Issue #38: 単一文節で 1 文字短縮を許可する最小元文字数
+    size_t  cand_prefix_clone_max_consecutive  = 2u;    // Issue #38: 同一プレフィックス末尾差し替えクローンの連続上位上限
+    int     cand_tail_clone_max_diff_chars     = 2;     // Issue #38: 末尾差し替えクローンとみなす末尾差分文字数上限
 
     // -------------------------------------------------------------------------
     // 8. Issue #26 / #27: 名字（人名・姓）過剰優先抑止 ＆ 人名文脈回復定数
@@ -119,6 +128,18 @@ struct NodeScoringConfig {
     int32_t surname_high_cost_threshold        = 7500;  // 低頻度・希少名字への追加ペナルティ閾値
     int32_t surname_high_cost_extra_penalty    = 1400;  // 低頻度・希少名字への追加下方修正量
     int32_t surname_person_context_recovery    = 2400;  // 人名接尾辞 (さん/くん/氏) や下の名 (1922) 後続時の回復量
+
+    // -------------------------------------------------------------------------
+    // 9. Issue #38: 数詞＋助数詞単漢字ペナルティ回復定数 (Mozc id.def 実測範囲)
+    // -------------------------------------------------------------------------
+    uint16_t mozc_pos_numeral_start            = 2044u; // Mozc id.def: 名詞,数 (2044=算用数字, 2046=漢数字, 2047=万, 2051..2058=十/千/百 等)
+    uint16_t mozc_pos_numeral_end              = 2058u;
+    uint16_t mozc_pos_counter_start            = 2004u; // Mozc id.def: 名詞,接尾,助数詞 (2004=分, 2011=個/円/年/話/人/本/枚/日/秒/件/番/度/冊/匹/歳/点, 2014=回, 2015=時, 2017=次)
+    uint16_t mozc_pos_counter_end              = 2017u;
+    uint16_t mozc_pos_aux_start                = 29u;   // Mozc id.def: 助動詞
+    uint16_t mozc_pos_aux_end                  = 267u;
+    uint16_t mozc_pos_particle_start           = 268u;  // Mozc id.def: 助詞
+    uint16_t mozc_pos_particle_end             = 433u;
 };
 
 inline constexpr NodeScoringConfig kDefaultNodeScoringConfig{};
@@ -475,6 +496,98 @@ inline constexpr int32_t computeJapaneseNodePenalty(
     }
 
     return penalty;
+}
+
+// Issue #38: 数詞 (POS 2044..2058) および助数詞接尾 (POS 2004..2017) 判定・単漢字ペナルティ回復
+inline constexpr bool isMozcNumeralPos(
+    uint16_t right_pos_id,
+    const NodeScoringConfig& cfg = kDefaultNodeScoringConfig
+) noexcept {
+    return right_pos_id >= cfg.mozc_pos_numeral_start && right_pos_id <= cfg.mozc_pos_numeral_end;
+}
+
+inline constexpr bool isMozcCounterPos(
+    uint16_t left_pos_id,
+    const NodeScoringConfig& cfg = kDefaultNodeScoringConfig
+) noexcept {
+    return left_pos_id >= cfg.mozc_pos_counter_start && left_pos_id <= cfg.mozc_pos_counter_end;
+}
+
+inline constexpr int32_t computeSingleKanjiNodePenalty(
+    std::string_view surface,
+    int yomi_char_len,
+    const NodeScoringConfig& cfg = kDefaultNodeScoringConfig
+) noexcept {
+    if (!isSingleCjkKanji(surface)) return 0;
+    int32_t pen = cfg.single_kanji_base_penalty;
+    if (yomi_char_len == 1) {
+        pen += cfg.single_kanji_one_char_yomi_extra;
+    }
+    return pen;
+}
+
+// 数詞直後に接続する助数詞単漢字（例: 2個, 100円, 3話, 2026年, 4回, 2時）の単体漢字ペナルティ回復量
+inline constexpr int32_t computeCounterSingleKanjiRecovery(
+    uint16_t prev_right_pos_id,
+    std::string_view surface,
+    int yomi_char_len,
+    uint16_t left_pos_id,
+    const NodeScoringConfig& cfg = kDefaultNodeScoringConfig
+) noexcept {
+    if (!isMozcNumeralPos(prev_right_pos_id, cfg) || !isMozcCounterPos(left_pos_id, cfg)) {
+        return 0;
+    }
+    return computeSingleKanjiNodePenalty(surface, yomi_char_len, cfg);
+}
+
+// Issue #38: RerankerV2 向け後段ガードペナルティ算出。
+// Stage 1 特徴量 (S1F_STAGE1_TOTAL_COST / S1F_WORD_COST_SUM / S1F_SHORT_PENALTY_COUNT) に既に反映済みの
+// 通常語短単語ペナルティ (short_word_1char/2char, short_high_cost) および数詞直後の助数詞単漢字は
+// 二重減算せず、学習後に追加した構造ガード（かな由来算用数字・非助数詞単漢字・短カタカナ・名字）のみ返す。
+inline constexpr int32_t computeRerankerV2JapaneseGuardPenalty(
+    uint16_t prev_right_pos_id,
+    std::string_view surface,
+    std::string_view yomi,
+    int yomi_char_len,
+    uint16_t left_pos_id,
+    int16_t tok_cost,
+    const NodeScoringConfig& cfg = kDefaultNodeScoringConfig,
+    bool is_secondary_surname_alias = false
+) noexcept {
+    if (surface.empty() || isJapanesePunctuationPos(left_pos_id) || isSingleGreekLetter(surface)) {
+        return 0;
+    }
+
+    if (isPureArabicDigits(surface)) {
+        return !isPureArabicDigits(yomi) ? cfg.arabic_numeral_from_kana_penalty : 0;
+    }
+
+    int32_t guard_pen = 0;
+
+    // 非助数詞の単体漢字ガード（数詞直後の助数詞単漢字は完全免除）
+    if (isSingleCjkKanji(surface) &&
+        !(isMozcNumeralPos(prev_right_pos_id, cfg) && isMozcCounterPos(left_pos_id, cfg))) {
+        guard_pen += computeSingleKanjiNodePenalty(surface, yomi_char_len, cfg);
+    }
+
+    // 短カタカナノイズガード（例: シテ, キルカ）
+    if (yomi_char_len >= 1 && yomi_char_len <= 4 && isPureKatakana(surface)) {
+        if (tok_cost >= cfg.short_katakana_high_cost_threshold) {
+            guard_pen += cfg.short_katakana_high_penalty;
+        } else if (tok_cost >= cfg.short_katakana_mid_cost_threshold) {
+            guard_pen += cfg.short_katakana_mid_penalty;
+        } else {
+            guard_pen += cfg.short_katakana_base_penalty;
+        }
+        if (yomi_char_len == 1) {
+            guard_pen += cfg.short_word_1char_penalty;
+        }
+    }
+
+    // 名字ガード（人名文脈回復は呼び出し側で後続ノードにより相殺）
+    guard_pen += computeSurnameNodePenalty(left_pos_id, tok_cost, cfg, is_secondary_surname_alias);
+
+    return guard_pen;
 }
 
 // 英語辞書 (en_dict.bin) 由来ノードに対する統一スコア調整（正 = ペナルティ、負 = 非分割ボーナス）

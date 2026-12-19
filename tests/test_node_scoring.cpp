@@ -6,6 +6,7 @@
 #include "mokz/nlp/engine_workspace.hpp"
 #include "mokz/nlp/viterbi.hpp"
 #include "mokz/session/candidate_builder.hpp"
+#include "mokz/session/left_context.hpp"
 #include "mokz/session/mokz_session.hpp"
 
 #include <dict_format.hpp>
@@ -1011,6 +1012,493 @@ MOKZ_TEST(Issue26And27_SyntheticNoUnrequestedMiddleDotAndSurnameBalance) {
     }
 
     std::filesystem::remove_all(synDir, ec);
+}
+
+// ---------------------------------------------------------------------------
+// 5. Issue #38 合成モデル回帰テスト
+//    (1) 助数詞単漢字ペナルティ回復 & RerankerV2 二重減算抑止
+//    (2) KenLM UNK コスト逆転バグ修正 (1-gram ヒット < UNK)
+//    (3) Stage 1 付属語展開のゼロヒープ上位 4 親保持
+//    (4) CandidateBuilder 1 文字短縮 2 位昇格抑止 & プレフィックスクローン多様性制御
+// ---------------------------------------------------------------------------
+MOKZ_TEST(Issue38_SyntheticCounterRecoveryKenLmUnkMultiParentAndCandidateBuilder) {
+    constexpr auto& cfg = hp_ime::kDefaultNodeScoringConfig;
+
+    // 1. constexpr / ゼロヒープ判定ヘルパ検証
+    static_assert(hp_ime::isMozcNumeralPos(2044));
+    static_assert(hp_ime::isMozcNumeralPos(2046));
+    static_assert(!hp_ime::isMozcNumeralPos(1851));
+    static_assert(hp_ime::isMozcCounterPos(2011));
+    static_assert(hp_ime::isMozcCounterPos(2014));
+    static_assert(hp_ime::isMozcCounterPos(2015));
+    static_assert(!hp_ime::isMozcCounterPos(1851));
+    static_assert(hp_ime::computeCounterSingleKanjiRecovery(2044, "個", 1, 2011) ==
+                  cfg.single_kanji_base_penalty + cfg.single_kanji_one_char_yomi_extra);
+    static_assert(hp_ime::computeCounterSingleKanjiRecovery(2044, "円", 2, 2011) ==
+                  cfg.single_kanji_base_penalty);
+    static_assert(hp_ime::computeCounterSingleKanjiRecovery(1851, "個", 1, 2011) == 0);
+    static_assert(hp_ime::computeRerankerV2JapaneseGuardPenalty(2044, "個", "こ", 1, 2011, 4256) == 0);
+    static_assert(hp_ime::computeRerankerV2JapaneseGuardPenalty(0, "切る", "きる", 2, 799, 5341) == 0);
+    static_assert(hp_ime::computeRerankerV2JapaneseGuardPenalty(0, "2", "に", 1, 2044, 2169) ==
+                  cfg.arabic_numeral_from_kana_penalty);
+    static_assert(hp_ime::computeRerankerV2JapaneseGuardPenalty(0, "似", "に", 1, 701, 4000) ==
+                  cfg.single_kanji_base_penalty + cfg.single_kanji_one_char_yomi_extra);
+
+    EXPECT_TRUE(mokz::CandidateBuilder::isTailReplacementClone("同仕様もない", "同仕様も無い"));
+    EXPECT_TRUE(mokz::CandidateBuilder::isTailReplacementClone("同仕様もない", "同仕様も内"));
+    EXPECT_TRUE(mokz::CandidateBuilder::isTailReplacementClone("2個", "2戸"));
+    EXPECT_TRUE(mokz::CandidateBuilder::isTailReplacementClone("きるか", "きる化"));
+    EXPECT_FALSE(mokz::CandidateBuilder::isTailReplacementClone("切るか", "着るか"));
+    EXPECT_FALSE(mokz::CandidateBuilder::isTailReplacementClone("どうしようもない", "同仕様もない"));
+    EXPECT_FALSE(mokz::CandidateBuilder::isTailReplacementClone("2個", "二個"));
+
+    // 2. 実 1..4-gram エントリを持つ合成 dict + kenlm.binary を構築
+    const auto synDir = std::filesystem::temp_directory_path() / "mokz_test_issue38_syn";
+    std::error_code ec;
+    std::filesystem::remove_all(synDir, ec);
+    std::filesystem::create_directories(synDir, ec);
+
+    struct Entry {
+        std::string yomi;
+        std::string surf;
+        uint16_t    lpos;
+        uint16_t    rpos;
+        int16_t     cost;
+    };
+    const std::vector<Entry> entries = {
+        // ケース 1: どうしようもない (同仕様 UNK vs どうしよ 1-gram + う 2-gram + も 3-gram + ない 4-gram)
+        {"どうしよう", "同仕様",   2615, 1858, 6404},
+        {"どうしよう", "同士よう", 1851, 1851, 7200},
+        {"どうしよ",   "どうしよ",   22,  634, 5117},
+        {"う",         "う",      35,   35, 2620},
+        {"も",         "も",     284,  284, 1718},
+        {"ない",       "ない",  2426, 2426, 2500},
+        {"ない",       "無い",  2428, 2428, 3600},
+        {"ない",       "泣い",   701,  701, 4100},
+        {"ない",       "鳴い",   701,  701, 4300},
+        {"ない",       "内",    1851, 1851, 4200},
+        // ケース 2: きるか (4 親: 切る/きる/着る/斬る + 助詞 か ＆ 短縮ノイズ き + ルカ)
+        {"きる", "切る", 799,  799, 5341},
+        {"きる", "きる", 799,  799, 5800},
+        {"きる", "着る", 799,  799, 6000},
+        {"きる", "斬る", 799,  799, 6100},
+        {"か",   "か",   325,  325, 1700},
+        {"き",   "き",  1851, 1851, 4500},
+        {"るか", "ルカ", 1922, 1922, 4800},
+        // ケース 3: 2こ (数詞 2 + 助数詞単漢字 個/戸 vs 平仮名 こ vs 娘)
+        {"2",    "2",   2044, 2044, 2918},
+        {"こ",   "個",  2011, 2011, 4256},
+        {"こ",   "戸",  2011, 2011, 6050},
+        {"こ",   "こ",  1851, 1851, 5800},
+        {"こ",   "娘",  1851, 1851, 5200},
+    };
+
+    marisa::Keyset ks;
+    std::map<std::string, std::vector<Entry>> grouped;
+    for (const auto& e : entries) grouped[e.yomi].push_back(e);
+    for (const auto& [y, _] : grouped) ks.push_back(y.c_str(), y.size());
+
+    marisa::Trie trie;
+    trie.build(ks);
+    const auto triePath = synDir / "tmp_issue38.marisa";
+    trie.save(triePath.string().c_str());
+    std::ifstream tif(triePath, std::ios::binary);
+    std::vector<char> trieBytes((std::istreambuf_iterator<char>(tif)),
+                                std::istreambuf_iterator<char>());
+    tif.close();
+    std::filesystem::remove(triePath, ec);
+
+    std::vector<uint32_t>           tokenOffsets(trie.size() + 1, 0);
+    std::vector<hp_ime::WordToken>  tokens;
+    std::string                     strPool;
+    marisa::Agent                   ag;
+    std::vector<std::vector<Entry>> byId(trie.size());
+    for (const auto& [y, vec] : grouped) {
+        ag.set_query(y.c_str(), y.size());
+        if (trie.lookup(ag)) byId[ag.key().id()] = vec;
+    }
+    for (size_t id = 0; id < trie.size(); ++id) {
+        tokenOffsets[id] = static_cast<uint32_t>(tokens.size());
+        for (const auto& e : byId[id]) {
+            hp_ime::WordToken wt{};
+            wt.string_offset = static_cast<uint32_t>(strPool.size());
+            strPool.append(e.surf);
+            strPool.push_back('\0');
+            wt.left_pos_id  = e.lpos;
+            wt.right_pos_id = e.rpos;
+            wt.cost         = e.cost;
+            wt.flags        = 0;
+            tokens.push_back(wt);
+        }
+    }
+    tokenOffsets[trie.size()] = static_cast<uint32_t>(tokens.size());
+
+    constexpr uint32_t kPosDim = 2672;
+    std::vector<int16_t> posMatrix(static_cast<size_t>(kPosDim) * kPosDim, 2000);
+    for (uint32_t r = 0; r < kPosDim; ++r) {
+        posMatrix[static_cast<size_t>(r) * kPosDim + 0] = 0;
+    }
+    auto setPos = [&](uint16_t r, uint16_t l, int16_t c) {
+        posMatrix[static_cast<size_t>(r) * kPosDim + l] = c;
+    };
+    setPos(0, 2615, 4509);
+    setPos(0, 1851, 4500);
+    setPos(0, 22,   3934);
+    setPos(634, 35, 14);
+    setPos(1858, 284, 2221);
+    setPos(1851, 284, 2200);
+    setPos(35,   284, 5115);
+    setPos(284, 2426, 900);
+    setPos(284, 2428, 1200);
+    setPos(284, 701,  1500);
+    setPos(284, 1851, 1500);
+    setPos(0,   799,  2623);
+    setPos(799, 325,  1000);
+    setPos(0,  2044,  1500);
+    setPos(2044, 2011, 500);
+    setPos(2044, 1851, 2000);
+
+    hp_ime::DictHeader dh{};
+    std::memcpy(dh.magic, "MYIMEDIC", 8);
+    dh.version                 = 1;
+    dh.marisa_size             = static_cast<uint32_t>(trieBytes.size());
+    dh.marisa_offset           = hp_ime::align64(sizeof(hp_ime::DictHeader));
+    const uint64_t tokOff      = hp_ime::align64(dh.marisa_offset + dh.marisa_size);
+    const uint64_t tokOffBytes = (static_cast<uint64_t>(trie.size()) + 1ULL) * sizeof(uint32_t);
+    dh.token_table_offset      = hp_ime::align64(tokOff + tokOffBytes);
+    dh.token_count             = static_cast<uint32_t>(tokens.size());
+    dh.token_stride            = sizeof(hp_ime::WordToken);
+    dh.string_pool_offset =
+        hp_ime::align64(dh.token_table_offset + tokens.size() * sizeof(hp_ime::WordToken));
+    dh.string_pool_size   = static_cast<uint32_t>(strPool.size());
+    dh.pos_count          = kPosDim;
+    dh.pos_matrix_offset  = hp_ime::align64(dh.string_pool_offset + dh.string_pool_size);
+    const uint64_t totalDictSize = dh.pos_matrix_offset + posMatrix.size() * sizeof(int16_t);
+
+    std::vector<char> dictBuf(totalDictSize, 0);
+    std::memcpy(dictBuf.data(), &dh, sizeof(dh));
+    std::memcpy(dictBuf.data() + dh.marisa_offset, trieBytes.data(), trieBytes.size());
+    std::memcpy(dictBuf.data() + tokOff, tokenOffsets.data(), tokOffBytes);
+    std::memcpy(dictBuf.data() + dh.token_table_offset, tokens.data(),
+                tokens.size() * sizeof(hp_ime::WordToken));
+    std::memcpy(dictBuf.data() + dh.string_pool_offset, strPool.data(), strPool.size());
+    std::memcpy(dictBuf.data() + dh.pos_matrix_offset, posMatrix.data(),
+                posMatrix.size() * sizeof(int16_t));
+    {
+        std::ofstream ofs(synDir / "dict.bin", std::ios::binary | std::ios::trunc);
+        ofs.write(dictBuf.data(), static_cast<std::streamsize>(dictBuf.size()));
+    }
+
+    // 合成 kenlm.binary（1-gram: 切る/どうしよ/斬る/も/ない/か, 2-gram: どうしよ->う,
+    // 3-gram: どうしよ,う->も, 4-gram: どうしよ,う,も->ない）
+    auto cb = std::make_unique<hp_ime::QuantCodebook>();
+    std::memset(cb.get(), 0, sizeof(hp_ime::QuantCodebook));
+    cb->prob_table[0][1] = -5.79f; // 切る / 斬る
+    cb->prob_table[0][2] = -5.33f; // どうしよ
+    cb->prob_table[0][3] = -3.40f; // か / も / ない
+    cb->prob_table[1][1] = -0.18f; // どうしよ -> う
+    cb->prob_table[2][1] = -0.23f; // どうしよ, う -> も
+    cb->prob_table[3][1] = -0.24f; // どうしよ, う, も -> ない
+
+    const uint32_t hKiru     = hp_ime::hashWord("切る");
+    const uint32_t hZan      = hp_ime::hashWord("斬る");
+    const uint32_t hDoushiyo = hp_ime::hashWord("どうしよ");
+    const uint32_t hU        = hp_ime::hashWord("う");
+    const uint32_t hMo       = hp_ime::hashWord("も");
+    const uint32_t hNai      = hp_ime::hashWord("ない");
+    const uint32_t hKa       = hp_ime::hashWord("か");
+
+    std::vector<hp_ime::UnigramEntry> unigrams = {
+        {hKiru, 1, 0, 0}, {hZan, 1, 0, 0}, {hDoushiyo, 2, 0, 0},
+        {hMo,   3, 0, 0}, {hNai, 3, 0, 0}, {hKa,       3, 0, 0},
+    };
+    std::sort(unigrams.begin(), unigrams.end(),
+              [](const auto& a, const auto& b) { return a.w1 < b.w1; });
+    std::vector<hp_ime::BigramEntry> bigrams = {
+        {(static_cast<uint64_t>(hDoushiyo) << 32) | hU, 1, 0, 0},
+    };
+    std::vector<hp_ime::TrigramEntry> trigrams = {
+        {(static_cast<uint64_t>(hDoushiyo) << 32) | hU, hMo, 1, 0, 0},
+    };
+    std::vector<hp_ime::FourgramEntry> fourgrams = {
+        {(static_cast<uint64_t>(hDoushiyo) << 32) | hU,
+         (static_cast<uint64_t>(hMo) << 32) | hNai, 1, {0}},
+    };
+
+    hp_ime::KenLM4Header lh{};
+    std::memcpy(lh.magic, "MYKENLM4", 8);
+    lh.version    = 1;
+    lh.max_order  = 4;
+    lh.counts[0]  = static_cast<uint32_t>(unigrams.size());
+    lh.counts[1]  = static_cast<uint32_t>(bigrams.size());
+    lh.counts[2]  = static_cast<uint32_t>(trigrams.size());
+    lh.counts[3]  = static_cast<uint32_t>(fourgrams.size());
+    lh.offsets[0] = hp_ime::align64(sizeof(hp_ime::KenLM4Header) + sizeof(hp_ime::QuantCodebook));
+    lh.offsets[1] = hp_ime::align64(lh.offsets[0] + unigrams.size() * sizeof(hp_ime::UnigramEntry));
+    lh.offsets[2] = hp_ime::align64(lh.offsets[1] + bigrams.size() * sizeof(hp_ime::BigramEntry));
+    lh.offsets[3] = hp_ime::align64(lh.offsets[2] + trigrams.size() * sizeof(hp_ime::TrigramEntry));
+    const uint64_t totalLmBytes =
+        hp_ime::align64(lh.offsets[3] + fourgrams.size() * sizeof(hp_ime::FourgramEntry));
+
+    std::vector<char> lmBuf(totalLmBytes, 0);
+    std::memcpy(lmBuf.data(), &lh, sizeof(lh));
+    std::memcpy(lmBuf.data() + sizeof(hp_ime::KenLM4Header), cb.get(), sizeof(hp_ime::QuantCodebook));
+    std::memcpy(lmBuf.data() + lh.offsets[0], unigrams.data(),
+                unigrams.size() * sizeof(hp_ime::UnigramEntry));
+    std::memcpy(lmBuf.data() + lh.offsets[1], bigrams.data(),
+                bigrams.size() * sizeof(hp_ime::BigramEntry));
+    std::memcpy(lmBuf.data() + lh.offsets[2], trigrams.data(),
+                trigrams.size() * sizeof(hp_ime::TrigramEntry));
+    std::memcpy(lmBuf.data() + lh.offsets[3], fourgrams.data(),
+                fourgrams.size() * sizeof(hp_ime::FourgramEntry));
+    {
+        std::ofstream ofs(synDir / "kenlm.binary", std::ios::binary | std::ios::trunc);
+        ofs.write(lmBuf.data(), static_cast<std::streamsize>(lmBuf.size()));
+    }
+
+    // 最小ダミー reranker.bin
+    constexpr uint32_t kVocab = 16;
+    auto align64Sz = [](size_t v) { return (v + 63) & ~size_t(63); };
+    hp_ime::RerankerHeader rhdr{};
+    std::memcpy(rhdr.magic, "MYGRULM1", 8);
+    rhdr.version         = 1;
+    rhdr.vocab_size      = kVocab;
+    rhdr.embed_dim       = 64;
+    rhdr.hidden_dim      = 128;
+    rhdr.num_layers      = 2;
+    rhdr.char_map_count  = 1;
+    rhdr.char_map_offset = 64;
+    rhdr.weights_offset  = 128;
+    size_t off           = rhdr.weights_offset;
+    auto advance         = [&](size_t len) { off = align64Sz(off + len); };
+    advance(kVocab * 64); advance(kVocab * sizeof(float));
+    advance(384 * 64); advance(384 * sizeof(float)); advance(384 * sizeof(float));
+    advance(384 * 128); advance(384 * sizeof(float)); advance(384 * sizeof(float));
+    advance(384 * 128); advance(384 * sizeof(float)); advance(384 * sizeof(float));
+    advance(384 * 128); advance(384 * sizeof(float)); advance(384 * sizeof(float));
+    advance(64 * 128); advance(64 * sizeof(float)); advance(64 * sizeof(float));
+    advance(kVocab * sizeof(float));
+    std::vector<char> rrBuf(off, 0);
+    std::memcpy(rrBuf.data(), &rhdr, sizeof(rhdr));
+    hp_ime::CharMapEntry cme{0x4ECA, 4, 0};
+    std::memcpy(rrBuf.data() + rhdr.char_map_offset, &cme, sizeof(cme));
+    {
+        std::ofstream ofs(synDir / "reranker.bin", std::ios::binary | std::ios::trunc);
+        ofs.write(rrBuf.data(), static_cast<std::streamsize>(rrBuf.size()));
+    }
+
+    mokz::EngineRuntime rt;
+    EXPECT_TRUE(rt.initEnginesOnly(synDir));
+    if (auto p = findRepoFile("dict_tools/reranker_v2.bin"); !p.empty()) {
+        EXPECT_TRUE(rt.loadRerankerV2(p));
+    }
+    mokz::EngineWorkspace ws;
+
+    // 3. KenLM UNK コスト逆転解消: 1-gram ("切る", lp=-5.79) < UNK ("着る")
+    {
+        const uint32_t bos = hp_ime::hashWord("<s>");
+        const auto s1Gram  = rt.stage1().evaluateHybrid4Gram(bos, bos, bos, hKiru, 1);
+        const auto sUnk    = rt.stage1().evaluateHybrid4Gram(bos, bos, bos, hp_ime::hashWord("着る"), 1);
+        EXPECT_EQ(s1Gram.matched_order, uint8_t{1});
+        EXPECT_EQ(sUnk.matched_order, uint8_t{0});
+        EXPECT_TRUE(s1Gram.cost_adjustment < sUnk.cost_adjustment);
+    }
+
+    // 4. Stage 1 複数親保持: きるか で全 4 親（切るか/きるか/着るか/斬るか）が到達し、切るか が Stage 1 #1
+    {
+        std::vector<std::string> cands;
+        std::vector<int32_t> costs;
+        rt.stage1().decodeTopN(ws.stage1(), "きるか", 12, cands, &costs);
+        EXPECT_FALSE(cands.empty());
+        EXPECT_EQ(cands[0], std::string("切るか"));
+        EXPECT_TRUE(findIndex(cands, "きるか") >= 0);
+        EXPECT_TRUE(findIndex(cands, "着るか") >= 0);
+        EXPECT_TRUE(findIndex(cands, "斬るか") >= 0);
+
+        // CandidateBuilder で 1 文字短縮「き」が 2 位へ割り込まないこと
+        auto segs = mokz::ViterbiEngine::convertToSegments(rt, ws, "きるか");
+        std::vector<mokz::CandidateEntry> candEntries;
+        mokz::CandidateBuilder::buildConversionCandidatesDynamic(
+            rt, ws, "きるか", "kiruka", segs, 0, candEntries);
+        for (size_t i = 0; i < std::min<size_t>(candEntries.size(), 5u); ++i) {
+            EXPECT_TRUE(candEntries[i].text != std::string("き"));
+        }
+    }
+
+    // 5. Stage 1 深部付属語マージン拡張: どうしようもない が 3/4-gram 評価に到達すること
+    {
+        std::vector<std::string> cands;
+        std::vector<int32_t> costs;
+        rt.stage1().decodeTopN(ws.stage1(), "どうしようもない", 12, cands, &costs);
+        EXPECT_TRUE(findIndex(cands, "どうしようもない") >= 0);
+
+        // CandidateBuilder のプレフィックスクローン多様性制御（同仕様も+X が 1..5 位を独占しないこと）
+        auto segs = mokz::ViterbiEngine::convertToSegments(rt, ws, "どうしようもない");
+        std::vector<mokz::CandidateEntry> candEntries;
+        mokz::CandidateBuilder::buildConversionCandidatesDynamic(
+            rt, ws, "どうしようもない", "doushiyoumonai", segs, 0, candEntries);
+        size_t samePrefixTop5 = 0;
+        for (size_t i = 0; i < std::min<size_t>(candEntries.size(), 5u); ++i) {
+            if (candEntries[i].text.rfind("同仕様も", 0) == 0) {
+                ++samePrefixTop5;
+            }
+        }
+        EXPECT_TRUE(samePrefixTop5 <= cfg.cand_prefix_clone_max_consecutive);
+    }
+
+    // 6. 助数詞単漢字回復 & RerankerV2 二重減算是正: 2こ -> 2個 が pen=0 で 1 位、1 文字「2」非割り込み
+    {
+        std::vector<std::string> cands;
+        std::vector<int32_t> costs;
+        rt.stage1().decodeTopN(ws.stage1(), "2こ", 8, cands, &costs);
+        EXPECT_FALSE(cands.empty());
+        EXPECT_EQ(cands[0], std::string("2個"));
+        EXPECT_EQ(ws.stage1().cand_node_penalties[0], 0);
+
+        for (auto backend : {mokz::RerankerBackend::GruV1, mokz::RerankerBackend::CnnGbdtV2}) {
+            if (backend == mokz::RerankerBackend::CnnGbdtV2 && !rt.hasRerankerV2()) continue;
+            rt.setRerankerBackend(backend);
+            auto segs = mokz::ViterbiEngine::convertToSegments(rt, ws, "2こ");
+            EXPECT_EQ(joinSegments(segs), std::string("2個"));
+            std::vector<mokz::CandidateEntry> candEntries;
+            mokz::CandidateBuilder::buildConversionCandidatesDynamic(
+                rt, ws, "2こ", "2ko", segs, 0, candEntries);
+            EXPECT_FALSE(candEntries.empty());
+            EXPECT_EQ(candEntries[0].text, std::string("2個"));
+            for (size_t i = 0; i < std::min<size_t>(candEntries.size(), 5u); ++i) {
+                EXPECT_TRUE(candEntries[i].text != std::string("2"));
+            }
+        }
+    }
+
+    // 7. 固定バッファ推論パスのゼロヒープ保証を Issue #38 パスでも厳格検証
+    {
+        std::string_view outJp[4]{};
+        (void)rt.stage1().decodeTopNJapaneseFixed(ws.stage1(), "きるか", 4, outJp);
+        (void)rt.stage1().decodeTopNJapaneseFixed(ws.stage1(), "どうしようもない", 4, outJp);
+
+        ScopedZeroAllocCheck zeroAlloc;
+        const size_t n1 = rt.stage1().decodeTopNJapaneseFixed(ws.stage1(), "きるか", 4, outJp);
+        const size_t n2 = rt.stage1().decodeTopNJapaneseFixed(ws.stage1(), "どうしようもない", 4, outJp);
+        EXPECT_EQ(zeroAlloc.count(), size_t{0});
+        EXPECT_TRUE(n1 >= 4u);
+        EXPECT_TRUE(n2 >= 2u);
+    }
+
+    std::filesystem::remove_all(synDir, ec);
+}
+
+// ---------------------------------------------------------------------------
+// 6. 実モデル（利用可能な環境のみ実行）での Issue #38 回帰検証
+// ---------------------------------------------------------------------------
+MOKZ_TEST(Issue38_RealModelsIfInstalled) {
+    const std::filesystem::path candidates[] = {
+        std::filesystem::path(R"(C:\Program Files\Mokz\data)"),
+        std::filesystem::path("/usr/share/fcitx5/mokz"),
+    };
+    std::filesystem::path dataDir;
+    std::error_code ec;
+    for (const auto& d : candidates) {
+        if (std::filesystem::is_regular_file(d / "dict.bin", ec) &&
+            std::filesystem::is_regular_file(d / "kenlm.binary", ec) &&
+            std::filesystem::is_regular_file(d / "reranker.bin", ec)) {
+            dataDir = d;
+            break;
+        }
+    }
+    if (dataDir.empty()) return;
+
+    mokz::EngineRuntime rt;
+    EXPECT_TRUE(rt.initEnginesOnly(dataDir));
+    if (!rt.hasRerankerV2()) return;
+    rt.setRerankerBackend(mokz::RerankerBackend::CnnGbdtV2);
+    mokz::EngineWorkspace ws;
+
+    auto evalWithCtx = [&](const std::string& yomi, std::string_view leftCtxUtf8,
+                           std::vector<mokz::CandidateEntry>& outEntries) {
+        mokz::LeftContextBuffer lc;
+        if (!leftCtxUtf8.empty()) lc.appendCommitted(leftCtxUtf8, &rt.stage1());
+        const auto lcView = lc.makeView(&rt.stage1());
+        const hp_ime::LeftContextView* lcPtr = leftCtxUtf8.empty() ? nullptr : &lcView;
+        auto segs = mokz::ViterbiEngine::convertToSegments(
+            rt, ws, yomi, mokz::emptyIntSet(), nullptr, lcPtr);
+        EXPECT_FALSE(segs.empty());
+        mokz::CandidateBuilder::buildConversionCandidatesDynamic(
+            rt, ws, yomi, yomi, segs, 0, outEntries, nullptr, lcPtr);
+        return joinSegments(segs);
+    };
+
+    // Case 1: どうしようもない（LeftContext="とはいえRustでも" / "とはいえ日本語でも" / 空）
+    for (std::string_view ctx : {"とはいえRustでも", "とはいえ日本語でも", ""}) {
+        std::vector<mokz::CandidateEntry> entries;
+        const std::string top = evalWithCtx("どうしようもない", ctx, entries);
+        EXPECT_EQ(top, std::string("どうしようもない"));
+        EXPECT_FALSE(entries.empty());
+        EXPECT_EQ(entries[0].text, std::string("どうしようもない"));
+        size_t cloneCountTop5 = 0;
+        for (size_t i = 0; i < std::min<size_t>(entries.size(), 5u); ++i) {
+            if (entries[i].text.rfind("同仕様も", 0) == 0) ++cloneCountTop5;
+        }
+        EXPECT_TRUE(cloneCountTop5 <= 2u);
+    }
+
+    // Case 2: きるか（LeftContext="先にさっきのissues" / "先にさっきの問題" / 空）
+    for (std::string_view ctx : {"先にさっきのissues", "先にさっきの問題", ""}) {
+        std::vector<mokz::CandidateEntry> entries;
+        (void)evalWithCtx("きるか", ctx, entries);
+        EXPECT_FALSE(entries.empty());
+        int kirukaRank = -1;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (i < 5u) {
+                EXPECT_TRUE(entries[i].text != std::string("き")); // 2 位の謎 1 文字「き」消滅
+            }
+            if (kirukaRank < 0 && entries[i].text == "切るか") {
+                kirukaRank = static_cast<int>(i);
+            }
+        }
+        EXPECT_TRUE(kirukaRank >= 0 && kirukaRank <= 2);
+        if (ctx != "先にさっきのissues") {
+            EXPECT_EQ(kirukaRank, 0);
+        }
+    }
+
+    // Case 3a: 2こ（LeftContext="それとこの" / 空）-> 2個 が 1 位 & 1 文字「2」消滅
+    for (std::string_view ctx : {"それとこの", ""}) {
+        std::vector<mokz::CandidateEntry> entries;
+        const std::string top = evalWithCtx("2こ", ctx, entries);
+        EXPECT_EQ(top, std::string("2個"));
+        EXPECT_FALSE(entries.empty());
+        EXPECT_EQ(entries[0].text, std::string("2個"));
+        for (size_t i = 0; i < std::min<size_t>(entries.size(), 5u); ++i) {
+            EXPECT_TRUE(entries[i].text != std::string("2"));
+        }
+    }
+
+    // Case 3b/c/d/e: にこ / 100えん / 2026ねん / 3わ で劣化なし & 単一数字 2 位割り込みなし
+    {
+        std::vector<mokz::CandidateEntry> entries;
+        (void)evalWithCtx("にこ", "", entries);
+        bool hasNikoKanji = false;
+        for (size_t i = 0; i < std::min<size_t>(entries.size(), 6u); ++i) {
+            if (entries[i].text == "二個" || entries[i].text == "2個") hasNikoKanji = true;
+        }
+        EXPECT_TRUE(hasNikoKanji);
+
+        EXPECT_EQ(evalWithCtx("100えん", "", entries), std::string("100円"));
+        for (size_t i = 0; i < std::min<size_t>(entries.size(), 5u); ++i) {
+            EXPECT_TRUE(entries[i].text != std::string("100"));
+        }
+
+        EXPECT_EQ(evalWithCtx("2026ねん", "", entries), std::string("2026年"));
+        for (size_t i = 0; i < std::min<size_t>(entries.size(), 5u); ++i) {
+            EXPECT_TRUE(entries[i].text != std::string("2026"));
+        }
+
+        EXPECT_EQ(evalWithCtx("3わ", "", entries), std::string("3話"));
+        for (size_t i = 0; i < std::min<size_t>(entries.size(), 5u); ++i) {
+            EXPECT_TRUE(entries[i].text != std::string("3"));
+        }
+    }
 }
 
 MOKZ_TEST_MAIN()

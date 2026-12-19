@@ -30,6 +30,7 @@ std::filesystem::path findEnDictPath() {
         std::filesystem::path("dict_tools/en_dict.bin"),
         std::filesystem::path("../dict_tools/en_dict.bin"),
         std::filesystem::path("../../dict_tools/en_dict.bin"),
+        std::filesystem::path("../../../dict_tools/en_dict.bin"),
         std::filesystem::path("/home/admin/fcitx5-mokz/dict_tools/en_dict.bin"),
     };
     std::error_code ec;

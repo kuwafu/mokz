@@ -241,10 +241,11 @@ public:
     static constexpr size_t   kMaxChars          = Stage1Workspace::kMaxChars;
     static constexpr size_t   kMaxArenaNodes     = Stage1Workspace::kMaxArenaNodes;
     static constexpr size_t   kBucketCap         = Stage1Workspace::kBucketCap;
-    static constexpr size_t   kPrePruneWidth     = 36;   // Stage 1a: POS粗削り幅
-    static constexpr size_t   kBeamWidth         = 20;   // Stage 1b: 4-gram確定ビーム幅
-    static constexpr size_t   kMaxTokensPerSlice = 24;   // 同一読みスライスあたり最大展開語数
-    static constexpr int32_t  kMarginCutoff      = 5500; // 相対マージン足切り閾値
+    static constexpr size_t   kPrePruneWidth      = 36;   // Stage 1a: POS粗削り幅
+    static constexpr size_t   kBeamWidth          = 20;   // Stage 1b: 4-gram確定ビーム幅
+    static constexpr size_t   kMaxTokensPerSlice  = 24;   // 同一読みスライスあたり最大展開語数
+    static constexpr size_t   kMaxParentsPerToken = 4u;   // Issue #38: トークンあたりゼロヒープ最大親保持数
+    static constexpr int32_t  kMarginCutoff       = 5500; // 相対マージン足切り閾値
     static constexpr int32_t  kInfCost           = 1000000000;
     static constexpr uint32_t kDictFormatVersion = 1u;
     static constexpr uint32_t kKenLmFormatVersion = 1u;
@@ -917,8 +918,12 @@ public:
         }
 
         // 5. UNK (コーパス未観測遷移)
+        // Issue #38: Unigram テーブルを有する実 LM では 1-gram と同一スケールで lm_unk_log_prob を換算し、
+        // UNK (+400) が 1-gram ヒット (+1500..+1650) より安くなるコスト逆転を解消する。
         const int32_t unk_pen = (depth >= 2) ? cfg.lm_unk_deep_penalty : cfg.lm_unk_shallow_penalty;
-        return {cfg.lm_unk_log_prob, 0, unk_pen};
+        const int32_t unk_lm_term =
+            (lm_hdr_->counts[0] > 0u) ? saturateFloatToInt32(cfg.lm_1gram_weight * cfg.lm_unk_log_prob) : 0;
+        return {cfg.lm_unk_log_prob, 0, saturateAddInt32(unk_lm_term, unk_pen)};
     }
 
     // Top-N 変換候補を返す（完全 const・スレッド安全・巨大スタック不使用）
@@ -1528,9 +1533,24 @@ public:
                         alias_pen;
                     const bool allowed_after_en = isAllowedAfterEnglishPos(tok.left_pos_id);
                     const bool is_person_follower = isMozcPersonNameFollower(surf, tok.left_pos_id, cfg);
+                    const bool is_counter_tok = isMozcCounterPos(tok.left_pos_id, cfg);
+                    const int32_t counter_single_kanji_pen =
+                        is_counter_tok ? computeSingleKanjiNodePenalty(surf, char_len, cfg) : 0;
+                    const bool is_func_tok =
+                        isProtectedHiraganaFunctionToken(surf, tok.left_pos_id, tok.cost, cfg);
+                    const size_t max_parents = std::min<size_t>(
+                        kMaxParentsPerToken,
+                        std::max<size_t>(1u, is_func_tok ? cfg.func_token_max_parents
+                                                         : cfg.normal_token_max_parents));
 
-                    int32_t best_c1 = kInfCost, best_c2 = kInfCost, best_en_c = kInfCost, best_ja_c = kInfCost;
-                    int32_t best_p1 = -1,       best_p2 = -1,       best_en_p = -1,       best_ja_p = -1;
+                    int32_t best_c[kMaxParentsPerToken];
+                    int32_t best_p[kMaxParentsPerToken];
+                    for (size_t pk = 0; pk < kMaxParentsPerToken; ++pk) {
+                        best_c[pk] = kInfCost;
+                        best_p[pk] = -1;
+                    }
+                    int32_t best_en_c = kInfCost, best_ja_c = kInfCost;
+                    int32_t best_en_p = -1,       best_ja_p = -1;
 
                     for (uint16_t bi = 0; bi < b_cnt; ++bi) {
                         const int32_t p_idx = static_cast<int32_t>(b_start + bi);
@@ -1552,20 +1572,30 @@ public:
                              isMozcPersonSurnamePos(prev.right_pos_id, cfg))
                                 ? -cfg.surname_person_context_recovery
                                 : 0;
+                        const int32_t counter_ctx_bonus =
+                            (!prev_is_en && counter_single_kanji_pen > 0 &&
+                             isMozcNumeralPos(prev.right_pos_id, cfg))
+                                ? -counter_single_kanji_pen
+                                : 0;
+                        const int32_t ctx_adj = saturateAddInt32(
+                            saturateAddInt32(en_ret_pen, person_ctx_bonus), counter_ctx_bonus);
                         const int32_t c = saturateAddInt32(
                             prev.cum_cost,
-                            saturateAddInt32(saturateAddInt32(pos_trans, tok_eff_cost),
-                                             saturateAddInt32(en_ret_pen, person_ctx_bonus)));
+                            saturateAddInt32(saturateAddInt32(pos_trans, tok_eff_cost), ctx_adj));
                         if (prev_is_en) {
                             if (c < best_en_c) { best_en_c = c; best_en_p = p_idx; }
                         } else {
                             if (c < best_ja_c) { best_ja_c = c; best_ja_p = p_idx; }
                         }
-                        if (c < best_c1) {
-                            best_c2 = best_c1; best_p2 = best_p1;
-                            best_c1 = c;       best_p1 = p_idx;
-                        } else if (c < best_c2) {
-                            best_c2 = c;       best_p2 = p_idx;
+                        if (c < best_c[max_parents - 1u]) {
+                            size_t ins = max_parents - 1u;
+                            while (ins > 0u && c < best_c[ins - 1u]) {
+                                best_c[ins] = best_c[ins - 1u];
+                                best_p[ins] = best_p[ins - 1u];
+                                --ins;
+                            }
+                            best_c[ins] = c;
+                            best_p[ins] = p_idx;
                         }
                     }
 
@@ -1580,21 +1610,46 @@ public:
                         });
                     };
 
-                    push_ja_candidate(best_p1, best_c1);
-                    const bool pushed_p2 = (accepted < 3 && best_p2 >= 0 && best_c2 < best_c1 + cfg.second_parent_margin);
-                    if (pushed_p2) {
-                        push_ja_candidate(best_p2, best_c2);
+                    int32_t pushed_p[kMaxParentsPerToken];
+                    size_t  pushed_cnt = 0;
+                    if (best_p[0] >= 0) {
+                        push_ja_candidate(best_p[0], best_c[0]);
+                        pushed_p[pushed_cnt++] = best_p[0];
                     }
+                    const bool allow_multi_parent =
+                        is_func_tok
+                            ? (accepted < cfg.func_token_parent_accepted_limit)
+                            : (is_counter_tok
+                                   ? (accepted < cfg.counter_token_parent_accepted_limit)
+                                   : (accepted < cfg.normal_token_parent_accepted_limit));
+                    if (allow_multi_parent && best_p[0] >= 0) {
+                        for (size_t pk = 1u; pk < max_parents; ++pk) {
+                            if (best_p[pk] < 0) continue;
+                            const bool deep_lm_ctx =
+                                is_func_tok && ws.arena[best_p[pk]].depth >= 2u && lm_hdr_->counts[0] > 0u;
+                            const int32_t pk_margin =
+                                deep_lm_ctx ? cfg.func_token_deep_parent_margin : cfg.second_parent_margin;
+                            if (best_c[pk] < saturateAddInt32(best_c[0], pk_margin)) {
+                                push_ja_candidate(best_p[pk], best_c[pk]);
+                                pushed_p[pushed_cnt++] = best_p[pk];
+                            }
+                        }
+                    }
+                    auto already_pushed = [&](int32_t p_idx) noexcept -> bool {
+                        for (size_t pk = 0u; pk < pushed_cnt; ++pk) {
+                            if (pushed_p[pk] == p_idx) return true;
+                        }
+                        return false;
+                    };
                     // 英語親・日本語親の双方から助詞等へ伸びる並列競合パス（sudoで vs す度で）を対称に保存
-                    if (accepted < 3 && best_en_p >= 0 && best_en_p != best_p1 &&
-                        !(pushed_p2 && best_en_p == best_p2) &&
-                        best_en_c < best_c1 + kMarginCutoff) {
-                        push_ja_candidate(best_en_p, best_en_c);
-                    }
-                    if (accepted < 3 && best_ja_p >= 0 && best_ja_p != best_p1 &&
-                        !(pushed_p2 && best_ja_p == best_p2) &&
-                        best_ja_c < best_c1 + kMarginCutoff) {
-                        push_ja_candidate(best_ja_p, best_ja_c);
+                    if (accepted < cfg.normal_token_parent_accepted_limit && best_p[0] >= 0) {
+                        const int32_t sym_cutoff = saturateAddInt32(best_c[0], kMarginCutoff);
+                        if (best_en_p >= 0 && !already_pushed(best_en_p) && best_en_c < sym_cutoff) {
+                            push_ja_candidate(best_en_p, best_en_c);
+                        }
+                        if (best_ja_p >= 0 && !already_pushed(best_ja_p) && best_ja_c < sym_cutoff) {
+                            push_ja_candidate(best_ja_p, best_ja_c);
+                        }
                     }
                     ++accepted;
                 }
@@ -1777,15 +1832,28 @@ public:
                             const std::string_view node_yomi = yomi.substr(
                                 char_offsets[bn.start_char],
                                 char_offsets[bn.end_char] - char_offsets[bn.start_char]);
+                            const bool is_alias_surname = isSecondarySurnameAliasForYomi(
+                                ws.part_agent, node_yomi, bn.token_idx, surf, tok.left_pos_id);
                             int32_t node_pen = computeJapaneseNodePenalty(
                                 surf, node_yomi, char_len, tok.left_pos_id, tok.cost, cfg);
-                            if (isSecondarySurnameAliasForYomi(ws.part_agent, node_yomi, bn.token_idx, surf, tok.left_pos_id)) {
+                            if (is_alias_surname) {
                                 node_pen += computeSurnameNodePenalty(tok.left_pos_id, tok.cost, cfg, true);
+                            }
+                            const int32_t counter_recovery =
+                                computeCounterSingleKanjiRecovery(prev_rid, surf, char_len, lid, cfg);
+                            if (counter_recovery > 0) {
+                                node_pen = std::max<int32_t>(0, node_pen - counter_recovery);
                             }
                             wcost = static_cast<float>(static_cast<int32_t>(tok.cost) + node_pen);
                             if (node_pen > 0) {
                                 ++short_pen_cnt;
-                                cand_node_pen += node_pen;
+                            }
+                            // Issue #38: Stage 1 特徴量へ既に反映済みの通常短単語・回復済み助数詞ペナルティは
+                            // RerankerV2 向け cand_node_penalties へ二重計上しない
+                            const int32_t v2_guard_pen = computeRerankerV2JapaneseGuardPenalty(
+                                prev_rid, surf, node_yomi, char_len, lid, tok.cost, cfg, is_alias_surname);
+                            if (v2_guard_pen > 0) {
+                                cand_node_pen += v2_guard_pen;
                             }
                             if (isMozcPersonSurnamePos(prev_rid, cfg) && isMozcPersonNameFollower(surf, lid, cfg)) {
                                 cand_node_pen = std::max<int32_t>(0, cand_node_pen - cfg.surname_person_context_recovery);
@@ -2160,9 +2228,22 @@ public:
                                 surf, yomi_slice, char_len, tok.left_pos_id, tok.cost, cfg) +
                             alias_pen;
                         const bool is_person_follower = isMozcPersonNameFollower(surf, tok.left_pos_id, cfg);
+                        const bool is_counter_tok = isMozcCounterPos(tok.left_pos_id, cfg);
+                        const int32_t counter_single_kanji_pen =
+                            is_counter_tok ? computeSingleKanjiNodePenalty(surf, char_len, cfg) : 0;
+                        const bool is_func_tok =
+                            isProtectedHiraganaFunctionToken(surf, tok.left_pos_id, tok.cost, cfg);
+                        const size_t max_parents = std::min<size_t>(
+                            kMaxParentsPerToken,
+                            std::max<size_t>(1u, is_func_tok ? cfg.func_token_max_parents
+                                                             : cfg.normal_token_max_parents));
 
-                        int32_t best_c1 = kInfCost, best_c2 = kInfCost;
-                        int32_t best_p1 = -1,       best_p2 = -1;
+                        int32_t best_c[kMaxParentsPerToken];
+                        int32_t best_p[kMaxParentsPerToken];
+                        for (size_t pk = 0; pk < kMaxParentsPerToken; ++pk) {
+                            best_c[pk] = kInfCost;
+                            best_p[pk] = -1;
+                        }
                         for (uint16_t bi = 0; bi < b_cnt; ++bi) {
                             const int32_t p_idx  = static_cast<int32_t>(b_start + bi);
                             const BeamNode& prev = ws.arena[p_idx];
@@ -2170,34 +2251,59 @@ public:
                                 (is_person_follower && isMozcPersonSurnamePos(prev.right_pos_id, cfg))
                                     ? -cfg.surname_person_context_recovery
                                     : 0;
-                            const int32_t c = prev.cum_cost +
-                                              getPosCost(prev.right_pos_id, tok.left_pos_id) +
-                                              tok_eff_cost + person_ctx_bonus;
-                            if (c < best_c1) {
-                                best_c2 = best_c1; best_p2 = best_p1;
-                                best_c1 = c;       best_p1 = p_idx;
-                            } else if (c < best_c2) {
-                                best_c2 = c;       best_p2 = p_idx;
+                            const int32_t counter_ctx_bonus =
+                                (counter_single_kanji_pen > 0 && isMozcNumeralPos(prev.right_pos_id, cfg))
+                                    ? -counter_single_kanji_pen
+                                    : 0;
+                            const int32_t c = saturateAddInt32(
+                                prev.cum_cost,
+                                saturateAddInt32(
+                                    saturateAddInt32(getPosCost(prev.right_pos_id, tok.left_pos_id), tok_eff_cost),
+                                    saturateAddInt32(person_ctx_bonus, counter_ctx_bonus)));
+                            if (c < best_c[max_parents - 1u]) {
+                                size_t ins = max_parents - 1u;
+                                while (ins > 0u && c < best_c[ins - 1u]) {
+                                    best_c[ins] = best_c[ins - 1u];
+                                    best_p[ins] = best_p[ins - 1u];
+                                    --ins;
+                                }
+                                best_c[ins] = c;
+                                best_p[ins] = p_idx;
                             }
                         }
 
-                        if (best_p1 >= 0) {
-                            const uint8_t d1 = static_cast<uint8_t>(
-                                ws.arena[best_p1].depth < 254 ? ws.arena[best_p1].depth + 1 : 254);
+                        if (best_p[0] >= 0) {
+                            const uint8_t d0 = static_cast<uint8_t>(
+                                ws.arena[best_p[0]].depth < 254 ? ws.arena[best_p[0]].depth + 1 : 254);
                             push_to_bucket(end_char, BeamNode{
-                                tok_idx, best_p1, best_c1, {0, 0, 0},
+                                tok_idx, best_p[0], best_c[0], {0, 0, 0},
                                 tok.right_pos_id, static_cast<uint8_t>(pos), static_cast<uint8_t>(end_char),
-                                d1, 0, 0, 0
+                                d0, 0, 0, 0
                             });
-                        }
-                        if (accepted < 3 && best_p2 >= 0 && best_c2 < best_c1 + cfg.second_parent_margin) {
-                            const uint8_t d2 = static_cast<uint8_t>(
-                                ws.arena[best_p2].depth < 254 ? ws.arena[best_p2].depth + 1 : 254);
-                            push_to_bucket(end_char, BeamNode{
-                                tok_idx, best_p2, best_c2, {0, 0, 0},
-                                tok.right_pos_id, static_cast<uint8_t>(pos), static_cast<uint8_t>(end_char),
-                                d2, 0, 0, 0
-                            });
+                            const bool allow_multi_parent =
+                                is_func_tok
+                                    ? (accepted < cfg.func_token_parent_accepted_limit)
+                                    : (is_counter_tok
+                                           ? (accepted < cfg.counter_token_parent_accepted_limit)
+                                           : (accepted < cfg.normal_token_parent_accepted_limit));
+                            if (allow_multi_parent) {
+                                for (size_t pk = 1u; pk < max_parents; ++pk) {
+                                    if (best_p[pk] < 0) continue;
+                                    const bool deep_lm_ctx =
+                                        is_func_tok && ws.arena[best_p[pk]].depth >= 2u && lm_hdr_->counts[0] > 0u;
+                                    const int32_t pk_margin =
+                                        deep_lm_ctx ? cfg.func_token_deep_parent_margin : cfg.second_parent_margin;
+                                    if (best_c[pk] < saturateAddInt32(best_c[0], pk_margin)) {
+                                        const uint8_t dk = static_cast<uint8_t>(
+                                            ws.arena[best_p[pk]].depth < 254 ? ws.arena[best_p[pk]].depth + 1 : 254);
+                                        push_to_bucket(end_char, BeamNode{
+                                            tok_idx, best_p[pk], best_c[pk], {0, 0, 0},
+                                            tok.right_pos_id, static_cast<uint8_t>(pos), static_cast<uint8_t>(end_char),
+                                            dk, 0, 0, 0
+                                        });
+                                    }
+                                }
+                            }
                         }
                         ++accepted;
                     }
