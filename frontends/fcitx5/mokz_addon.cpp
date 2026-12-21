@@ -8,14 +8,23 @@
 #include <fcitx/inputmethodengine.h>
 #include <fcitx/inputpanel.h>
 #include <fcitx/instance.h>
+#include <fcitx-config/configuration.h>
+#include <fcitx-config/enum.h>
+#include <fcitx-config/option.h>
+#include <fcitx-config/rawconfig.h>
 #include <fcitx-utils/key.h>
 #include <fcitx-utils/log.h>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <iterator>
 #include <memory>
+#include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
+
+#include "mokz/config/mokz_config.hpp"
 
 #include "mokz/engine_runtime.hpp"
 #include "mokz/platform/storage_paths.hpp"
@@ -233,6 +242,35 @@ private:
 
 } // namespace
 
+namespace fcitx {
+
+enum class MokzKeymapProfile { Mozc, MsIme };
+FCITX_CONFIG_ENUM_NAME(MokzKeymapProfile, "mozc", "msime")
+
+struct MokzKeymapProfileAnnotation {
+    bool skipDescription() const { return false; }
+    bool skipSave() const { return false; }
+    void dumpDescription(RawConfig& config) const {
+        config.setValueByPath("IsEnum", "True");
+        config.setValueByPath("EnumI18n/0", "Mozc (default)");
+        config.setValueByPath("EnumI18n/1", "MS-IME");
+    }
+};
+
+// fcitx5-configtool 連携用スキーマ（正本は config.ini 1 枚のみ。conf/mokz.conf へは保存しない）。
+// 公開項目は Windows configure.bat と対称の 3 項目に限定し、commit_on_segment_move 等の
+// 非表示・未知キーは setConfig() 時に updateConfigFileAtomically() で温存する。
+FCITX_CONFIGURATION(
+    MokzAddonConfig,
+    OptionWithAnnotation<MokzKeymapProfile, MokzKeymapProfileAnnotation> profile{
+        this, "profile", "Keymap Profile", MokzKeymapProfile::Mozc};
+    Option<bool> userDict{
+        this, "user_dict", "User Dictionary (user_dict.tsv)", true};
+    Option<bool> learning{
+        this, "learning", "Learning History", true};);
+
+} // namespace fcitx
+
 class MokzAddon : public fcitx::InputMethodEngineV2 {
 public:
     explicit MokzAddon(fcitx::AddonManager* manager)
@@ -253,6 +291,7 @@ public:
             if (runtime_->userDictEnabled() && !userDataDir.empty()) {
                 userDictWarnings = runtime_->loadUserDictFile(userDataDir / "user_dict.tsv");
             }
+            syncUiConfigFromMokz(runtime_->config());
             FCITX_INFO() << "[MokzAddon] config loaded: " << runtime_->formatConfigSummary()
                          << " warnings=" << (configWarnings.size() + userDictWarnings.size());
             for (const auto& w : configWarnings) {
@@ -293,6 +332,96 @@ public:
         } catch (...) {
             FCITX_ERROR() << "[MokzAddon] Unknown exception caught in ~MokzAddon saveHistory.";
         }
+    }
+
+    const fcitx::Configuration* getConfig() const override try {
+        if (runtime_) {
+            const auto reloadRes = runtime_->reloadConfigAndUserDictIfChanged();
+            if (reloadRes.configChanged || reloadRes.userDictChanged) {
+                FCITX_INFO() << "[MokzAddon] config reloaded: " << runtime_->formatConfigSummary()
+                             << " config_changed=" << (reloadRes.configChanged ? "true" : "false")
+                             << " user_dict_changed=" << (reloadRes.userDictChanged ? "true" : "false")
+                             << " warnings=" << reloadRes.warnings.size();
+                for (const auto& w : reloadRes.warnings) {
+                    FCITX_WARN() << "[MokzAddon] " << w;
+                }
+            }
+            syncUiConfigFromMokz(runtime_->config());
+        }
+        return &uiConfig_;
+    } catch (const std::exception& e) {
+        FCITX_ERROR() << "[MokzAddon] Exception caught in getConfig firewall: " << e.what();
+        return &uiConfig_;
+    } catch (...) {
+        FCITX_ERROR() << "[MokzAddon] Unknown exception caught in getConfig firewall.";
+        return &uiConfig_;
+    }
+
+    void setConfig(const fcitx::RawConfig& raw) override try {
+        if (!runtime_) {
+            return;
+        }
+        mokz::ConfigPatch patch;
+        bool hasInvalid = false;
+
+        if (const auto node = raw.get("profile")) {
+            if (const auto parsed = mokz::parseProfileValue(node->value())) {
+                patch.profile = *parsed;
+            } else {
+                hasInvalid = true;
+                FCITX_WARN() << "[MokzAddon] Ignoring invalid profile value in setConfig: '"
+                             << node->value() << "'";
+            }
+        }
+        if (const auto node = raw.get("user_dict")) {
+            if (const auto parsed = mokz::parseIniBoolValue(node->value())) {
+                patch.userDict = *parsed;
+            } else {
+                hasInvalid = true;
+                FCITX_WARN() << "[MokzAddon] Ignoring invalid user_dict value in setConfig: '"
+                             << node->value() << "'";
+            }
+        }
+        if (const auto node = raw.get("learning")) {
+            if (const auto parsed = mokz::parseIniBoolValue(node->value())) {
+                patch.learning = *parsed;
+            } else {
+                hasInvalid = true;
+                FCITX_WARN() << "[MokzAddon] Ignoring invalid learning value in setConfig: '"
+                             << node->value() << "'";
+            }
+        }
+
+        if (patch.empty()) {
+            if (hasInvalid) {
+                FCITX_WARN() << "[MokzAddon] setConfig contained no valid settings; config.ini unchanged";
+            }
+            syncUiConfigFromMokz(runtime_->config());
+            return;
+        }
+
+        const auto configPath = mokz::resolveDefaultConfigPath();
+        std::string writeError;
+        if (!mokz::updateConfigFileAtomically(configPath, patch, &writeError)) {
+            FCITX_ERROR() << "[MokzAddon] Failed to save config.ini (" << configPath.string()
+                          << "): " << writeError;
+            syncUiConfigFromMokz(runtime_->config());
+            return;
+        }
+
+        reloadFromDiskAndSync(false);
+    } catch (const std::exception& e) {
+        FCITX_ERROR() << "[MokzAddon] Exception caught in setConfig firewall: " << e.what();
+    } catch (...) {
+        FCITX_ERROR() << "[MokzAddon] Unknown exception caught in setConfig firewall.";
+    }
+
+    void reloadConfig() override try {
+        reloadFromDiskAndSync(true);
+    } catch (const std::exception& e) {
+        FCITX_ERROR() << "[MokzAddon] Exception caught in reloadConfig firewall: " << e.what();
+    } catch (...) {
+        FCITX_ERROR() << "[MokzAddon] Unknown exception caught in reloadConfig firewall.";
     }
 
     std::vector<fcitx::InputMethodEntry> listInputMethods() override {
@@ -435,6 +564,52 @@ private:
         };
     }
 
+    void syncUiConfigFromMokz(const mokz::MokzConfig& cfg) const {
+        uiConfig_.profile.setValue(
+            cfg.profile == mokz::KeymapProfile::MsIme
+                ? fcitx::MokzKeymapProfile::MsIme
+                : fcitx::MokzKeymapProfile::Mozc);
+        uiConfig_.userDict.setValue(cfg.userDict);
+        uiConfig_.learning.setValue(cfg.learning);
+    }
+
+    void syncIdleSessionsProfile() {
+        if (!instance_ || !runtime_ || !propertyRegistered_) {
+            return;
+        }
+        const auto profile = runtime_->activeProfile();
+        instance_->inputContextManager().foreach([this, profile](fcitx::InputContext* ic) {
+            if (auto* state = stateFor(ic)) {
+                if (!state->session().hasComposition()) {
+                    state->session().setProfile(profile);
+                }
+            }
+            return true;
+        });
+    }
+
+    void reloadFromDiskAndSync(bool reloadUserDictAlways) {
+        if (!runtime_) {
+            return;
+        }
+        const bool prevUserDict = runtime_->userDictEnabled();
+        const auto configPath   = mokz::resolveDefaultConfigPath();
+        auto warnings           = runtime_->loadAndApplyConfigFile(configPath);
+        if (runtime_->userDictEnabled() && (reloadUserDictAlways || !prevUserDict)) {
+            auto udWarnings = runtime_->loadUserDictFile();
+            warnings.insert(warnings.end(),
+                            std::make_move_iterator(udWarnings.begin()),
+                            std::make_move_iterator(udWarnings.end()));
+        }
+        syncUiConfigFromMokz(runtime_->config());
+        syncIdleSessionsProfile();
+        FCITX_INFO() << "[MokzAddon] config reloaded: " << runtime_->formatConfigSummary()
+                     << " warnings=" << warnings.size();
+        for (const auto& w : warnings) {
+            FCITX_WARN() << "[MokzAddon] " << w;
+        }
+    }
+
     void renderOutput(fcitx::InputContext* ic, const mokz::SessionOutput& out) {
         mokz::fcitx5_ui::PreeditRenderer::renderSessionOutput(ic, out, makeSelectCallback());
     }
@@ -444,6 +619,7 @@ private:
     fcitx::FactoryFor<MokzIcState>       factory_;
     bool                                 propertyRegistered_ = false;
     std::shared_ptr<AddonLifetimeRef>    aliveRef_;
+    mutable fcitx::MokzAddonConfig       uiConfig_;
 };
 
 class MokzAddonFactory : public fcitx::AddonFactory {
