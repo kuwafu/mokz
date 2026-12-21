@@ -2,7 +2,7 @@
 set -euo pipefail
 
 PKG_NAME="mokz"
-VERSION="${VERSION:-2.1.1}"
+VERSION="${VERSION:-2.2.0}"
 ARCH="amd64"
 RELEASE_SHA256=""
 
