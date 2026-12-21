@@ -104,7 +104,7 @@ jobs:
           esac
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Source build verification (Fcitx5 + IBus + CTest)
         run: |
@@ -227,7 +227,7 @@ jobs:
       MODEL_ARCHIVE_SHA256: "b29fc0959126e2d9a16c435a9a8e5798058eaaf6086925ad3948cbd04d43dc3c"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Configure and build (MSVC x64 Release)
         shell: pwsh
@@ -291,7 +291,7 @@ jobs:
           if (!(Test-Path "dist-win\unpacked\install.bat")) { throw "install.bat missing in unpacked package" }
 
       - name: Upload Windows MSVC build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: mokz-windows-x64-ci
           path: dist-win/unpacked

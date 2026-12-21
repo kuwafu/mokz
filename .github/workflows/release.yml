@@ -52,7 +52,7 @@ jobs:
             binutils
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Resolve release tag and version
         id: meta
@@ -139,7 +139,7 @@ jobs:
           ls -lh dist/
 
       - name: Upload Linux release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: linux-release-assets
           path: |
@@ -154,7 +154,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Resolve release tag and version
         id: meta
@@ -226,7 +226,7 @@ jobs:
             -OutputDir "dist"
 
       - name: Upload Windows release artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows-release-assets
           path: dist/mokz-v*-windows-x64.zip
@@ -260,13 +260,13 @@ jobs:
           echo "prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
 
       - name: Download Linux release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: linux-release-assets
           path: release-assets
 
       - name: Download Windows release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: windows-release-assets
           path: release-assets
