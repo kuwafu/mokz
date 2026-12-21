@@ -415,14 +415,14 @@ MOKZ_TEST(IBusKeyTranslator_ReleaseModifiersAndPassthrough) {
     EXPECT_EQ(translateIBusKey('a', 0, kSuperMask).code, mokz::KeyCode::Unknown);
     EXPECT_EQ(translateIBusKey(kKeyTab, 0, kHyperMask).code, mokz::KeyCode::Unknown);
 
-    // IME 切替トグル・Home/End・純粋修飾キーは非消費
+    // IME 切替トグル・純粋修飾キーは非消費（Home/End は Phase 2 で KeyCode::Home/End として正式対応）
     EXPECT_EQ(translateIBusKey(kKeyZenkakuHankaku, 0, 0).code, mokz::KeyCode::Unknown);
     EXPECT_EQ(translateIBusKey(kKeyKanji, 0, 0).code, mokz::KeyCode::Unknown);
     EXPECT_EQ(translateIBusKey(kKeyMuhenkan, 0, 0).code, mokz::KeyCode::Unknown);
     EXPECT_EQ(translateIBusKey(kKeyHenkan, 0, 0).code, mokz::KeyCode::Unknown);
     EXPECT_EQ(translateIBusKey(kKeyEisuToggle, 0, 0).code, mokz::KeyCode::Unknown);
-    EXPECT_EQ(translateIBusKey(kKeyHome, 0, 0).code, mokz::KeyCode::Unknown);
-    EXPECT_EQ(translateIBusKey(kKeyEnd, 0, 0).code, mokz::KeyCode::Unknown);
+    EXPECT_EQ(translateIBusKey(kKeyHome, 0, 0).code, mokz::KeyCode::Home);
+    EXPECT_EQ(translateIBusKey(kKeyEnd, 0, 0).code, mokz::KeyCode::End);
     EXPECT_EQ(translateIBusKey(0xffe1u /* Shift_L */, 0, kShiftMask).code, mokz::KeyCode::Unknown);
     EXPECT_EQ(translateIBusKey(0xffe3u /* Control_L */, 0, kControlMask).code, mokz::KeyCode::Unknown);
 
@@ -782,10 +782,13 @@ MOKZ_TEST(IBusE2E_MultiSessionSingletonIndependence) {
     EXPECT_TRUE(sessionB.hasComposition());
     EXPECT_TRUE(sessionB.leftContext().empty());
 
-    // sessionB を変換・候補クリック選択（selectCandidate）しても sessionA に影響しない
+    // sessionB を変換（β）・候補窓展開（γ）・候補クリック選択（selectCandidate）しても sessionA に影響しない
     const auto convB = sendIBusKey(sessionB, kKeySpace);
     EXPECT_TRUE(convB.consumed);
     EXPECT_EQ(joinPreedit(convB.output), std::string("データ"));
+    const auto gammaB = sendIBusKey(sessionB, kKeySpace);
+    EXPECT_TRUE(gammaB.consumed);
+    EXPECT_TRUE(gammaB.output.candidates.visible);
     const auto clickedB = sessionB.selectCandidate(0);
     EXPECT_TRUE(clickedB.consumed);
     EXPECT_EQ(clickedB.committedText, std::string("データ"));
@@ -873,33 +876,33 @@ MOKZ_TEST(IBusE2E_CandidateNavigationAndDataDirResolution) {
     EXPECT_TRUE(l1.showCaret);
     EXPECT_EQ(l1.cursorChar, l1.totalChars);
 
-    // Issue #29: γ (1列リスト) で Right -> Enter を挟まず選択候補を反映してポップを閉じ、
-    // 複数文節時は即座に隣文節へ移行 (γ -> β、縦棒は全体末尾を維持)
+    // Phase 3 確定仕様: γ (1列リスト) で Right -> Enter を挟まず候補窓を開いたまま (γ維持)
+    // 複数文節時は即座に隣文節へ移行 (縦棒は全体末尾を維持)
     if (conv3.output.preeditSegments.size() > 1u) {
         const auto mvRightGamma = sendIBusKey(session, kKeyRight);
         EXPECT_TRUE(mvRightGamma.consumed);
-        EXPECT_FALSE(mvRightGamma.output.candidates.visible);
+        EXPECT_TRUE(mvRightGamma.output.candidates.visible);
         EXPECT_TRUE(mvRightGamma.output.committedText.empty());
         EXPECT_EQ(mvRightGamma.output.activeSegmentIndex, 1);
         const PreeditLayout lGammaR = buildPreeditLayout(mvRightGamma.output);
         EXPECT_TRUE(lGammaR.showCaret);
         EXPECT_EQ(lGammaR.cursorChar, lGammaR.totalChars);
 
-        // 再度 γ に入り Enter で γ -> β 復帰（Δ確定しない）も維持されること
+        // γ のまま Space で候補選択継続、既定 mozc プロファイルの Enter で Δ 確定 -> IDLE
         const auto reGamma = sendIBusKey(session, kKeySpace);
         EXPECT_TRUE(reGamma.output.candidates.visible);
-        const auto toBeta = sendIBusKey(session, kKeyReturn);
-        EXPECT_TRUE(toBeta.consumed);
-        EXPECT_FALSE(toBeta.output.candidates.visible);
-        EXPECT_TRUE(toBeta.output.hasComposition);
-        EXPECT_TRUE(toBeta.output.committedText.empty());
+        const auto committed = sendIBusKey(session, kKeyReturn);
+        EXPECT_TRUE(committed.consumed);
+        EXPECT_FALSE(committed.output.candidates.visible);
+        EXPECT_FALSE(committed.output.hasComposition);
+        EXPECT_FALSE(committed.output.committedText.empty());
     } else {
-        // 単一文節時は Enter で γ -> β 復帰（Δ確定しない）
-        const auto toBeta = sendIBusKey(session, kKeyReturn);
-        EXPECT_TRUE(toBeta.consumed);
-        EXPECT_FALSE(toBeta.output.candidates.visible);
-        EXPECT_TRUE(toBeta.output.hasComposition);
-        EXPECT_TRUE(toBeta.output.committedText.empty());
+        // 単一文節時も既定 mozc プロファイルの Enter で Δ 確定 -> IDLE
+        const auto committed = sendIBusKey(session, kKeyReturn);
+        EXPECT_TRUE(committed.consumed);
+        EXPECT_FALSE(committed.output.candidates.visible);
+        EXPECT_FALSE(committed.output.hasComposition);
+        EXPECT_FALSE(committed.output.committedText.empty());
     }
 
     // Issue #20: IBus 経路での英語文節フォールバック候補注入＆F6..F8 貫通
@@ -977,7 +980,7 @@ MOKZ_TEST(IBusE2E_SingleColumnCapabilitiesDirectSegmentMove) {
         EXPECT_FALSE(session.isGridColumnNavigationActive());
 
         auto leftMove = sendIBusKey(session, kKeyLeft);
-        EXPECT_FALSE(leftMove.output.candidates.visible);
+        EXPECT_TRUE(leftMove.output.candidates.visible);
         EXPECT_FALSE(leftMove.output.singleKanjiExpanded);
         EXPECT_EQ(leftMove.output.activeSegmentIndex, lastSeg - 1);
     }
