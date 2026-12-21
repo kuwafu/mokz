@@ -1,38 +1,34 @@
-# Mokz for Fcitx5 — ソースコード配布版
+# Mokz for Linux — ソースコード配布版
 
-お使いの環境（Ubuntu 22.04 / Debian 12 / Fedora / Arch Linux 等）のコンパイラ・glibc に合わせてローカルビルド＆インストールするためのソース配布パッケージです。
-marisa-trie のソースおよび辞書・モデルバイナリ（data/）を同梱しているため、追加のライブラリビルドなしで導入できます。
+お使いの環境（Ubuntu 22.04 / 24.04 / Fedora / Arch Linux 等）のコンパイラ・glibc に合わせてローカルビルド＆インストールするためのソース配布パッケージです。
+`marisa-trie` のソースおよび辞書・モデルバイナリ（`data/`）を同梱しています。
 
 ## 1. ビルドに必要なパッケージの導入
 
 - Debian / Ubuntu 系:
 
-    sudo apt update && sudo apt install -y build-essential cmake pkg-config libfcitx5core-dev
+    sudo apt update && sudo apt install -y build-essential cmake pkg-config libfcitx5core-dev fcitx5 libibus-1.0-dev libglib2.0-dev
 
-- Fedora / RHEL 系:
+- Fedora 系:
 
-    sudo dnf install -y gcc-c++ cmake pkgconf-pkg-config fcitx5-devel
+    sudo dnf install -y gcc-c++ cmake make pkgconf-pkg-config fcitx5 fcitx5-devel ibus-devel glib2-devel
 
 - Arch Linux 系:
 
-    sudo pacman -S --needed base-devel cmake pkgconf fcitx5
+    sudo pacman -S --needed base-devel cmake pkgconf fcitx5 ibus
 
 ## 2. ビルド ＆ インストール
 
-    tar -xzf fcitx5-mokz-v1.1.2-source.tar.gz
-    cd fcitx5-mokz-v1.1.2-source
+    tar -xzf mokz-v<VERSION>-source.tar.gz
+    cd mokz-v<VERSION>-source
     sudo ./build_and_install.sh
-    fcitx5 -r -d
 
-再起動後、Fcitx5 設定 (fcitx5-configtool) を開き、入力メソッド一覧から「Mokz」を追加してください。
+- **Fcitx5**: X11 環境は `fcitx5 -r -d`、Wayland 環境は**ログアウト → 再ログイン**後、Fcitx5 設定から「Mokz」を追加してください。
+- **IBus**: 一般ユーザー権限で `ibus write-cache && ibus restart` を実行し、GNOME / IBus 設定から「日本語 → Mokz」を追加してください。
+- **設定変更**: `mokz config`（`--profile mozc|msime` / `--user-dict on|off` / `--learning on|off` / `--show` / `--reset`）。
 
 ## 3. アンインストール
 
     sudo ./uninstall.sh
-    fcitx5 -r -d
 
-※ユーザー学習データは ~/.local/share/fcitx5/mokz に保持されます。
-
-## 反映方法の注意（Wayland / X11）
-- **Wayland 環境（KDE Plasma 6 / GNOME 等）**: `fcitx5 -r -d` を手動実行するとコンポジタとの接続が切れる場合があります。インストール後は **ログアウト → 再ログイン**（またはシステム設定の仮想キーボード再適用）で反映してください。
-- **X11 環境**: `fcitx5 -r -d` で再起動して反映できます。
+※ 設定（`~/.config/mokz/config.ini`）およびユーザー辞書・学習データ（`~/.local/share/fcitx5/mokz`）は保持されます。不要な場合は手動で削除してください。

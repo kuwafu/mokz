@@ -1,304 +1,365 @@
 # Mokz
 
-**超低レイテンシ・完全ローカル動作のクロスプラットフォーム日本語 IME**（Linux Fcitx5 / Windows 10・11 TSF 対応）
+C++20 製の完全ローカル日本語 IME です（**非 LLM・`llama.cpp` 不要・GPU 不要・外部通信ゼロ**）。
+文章生成は行わず、**辞書 + 4-gram 言語モデル + 品詞連接行列で候補を生成**し、**軽量識別モデル（Bi-CNN + GBDT）で候補を並び替え**ます。
+単一コア（`mokz_core`）を **Windows 10/11（TSF）** と **Linux（Fcitx5 / IBus）** で共有し、設定正本 `config.ini` 1 枚で **Mozc 互換 / MS-IME 互換** を切り替えられます。
 
-C++20 ネイティブ実装の共通変換コア（`mokz_core`）に、ゼロコピー辞書ロード・x86_64 SIMD ランタイム自動最適化・2 段階ハイブリッド変換（MARISA-Trie + 4-gram KenLM + INT8 軽量 GRU リランカー）を組み合わせ、打鍵から変換候補表示までストレスのない応答速度と省フットプリントを実現しています。
-
----
-
-## 技術的ハイライト
-
-### 1. 異常なまでの低レイテンシ設計
-- **ゼロコピー辞書・モデルロード**:
-  Linux では `mmap(PROT_READ, MAP_SHARED)` ＋ `madvise(MADV_WILLNEED)`、Windows では `CreateFileMappingW(PAGE_READONLY)` ＋ `MapViewOfFile` ＋ `PrefetchVirtualMemory` を採用。64 バイト厳密アライメント済みのバイナリ辞書・言語モデルをパースやヒープコピーなしで直接参照します。
-- **探索時の動的メモリアロケーション抑止**:
-  ビーム探索の仮説バッファ（`buckets[121][96]`・`arena[8192]`）およびニューラルリランカー用 Trie アリーナ（`trie_arena[384]`・`p_cache[384][64]`）をセッション／接続ごとの `EngineWorkspace` に事前確保して再利用。変換エンジン本体（`Stage1Engine` / `RerankerEngine`）は完全 `const`・スレッド安全で、スタック消費も最小限（Linux GCC `-Wstack-usage=8192` 警告ゼロ）に抑えています。
-- **2 段階ハイブリッド推論パイプライン**:
-  - **Stage 1（高速ビーム／ビタビ探索）**: MARISA-Trie（1,605,223 トークン、12 バイト固定長 `WordToken`、Mozc 品詞連接行列 `2,672 × 2,672`）と 8-bit 量子化 4-gram 言語モデル（538,740 N-gram エントリ、FNV-1a 32-bit ハッシュ比較）で上位パスを高速探索。
-  - **Stage 2（INT8 軽量 GRU リランカー）**: 2 層文字単位 GRU（`vocab=4,000` / `embed_dim=64` / `hidden_dim=128`、INT8 量子化、モデル容量 501 KiB）で上位候補を**共通接頭辞 Trie** 上で一括スコアリングし、重複する接頭辞の推論計算を排除します。
-
-### 2. x86_64 SIMD アクセラレーター自動最適化
-- 汎用配布バイナリのまま、起動時に 1 回のみ CPUID（`__cpuidex` / `__cpuid_count`）と `xgetbv(0)`（OSXSAVE および XCR0 の AVX `0x06` / AVX-512 `0xE6` 状態保存ビット）を検証し、CPU・OS 双方で安全に実行可能な最速演算カーネルへ関数ポインタを動的ディスパッチします。
-- リランカー演算カーネルを翻訳単位（TU）ごとに分離コンパイルし、以下の優先順で自動選択します：
-  1. **AVX-512 (`AVX512F + AVX512BW + FMA`)**: `reranker_kernel_avx512.cpp`（`/arch:AVX512` / `-mavx512f -mavx512bw -mfma`）
-  2. **AVX2 + FMA**: `reranker_kernel_avx2.cpp`（`/arch:AVX2` / `-mavx2 -mfma`）
-  3. **Scalar フォールバック**: `reranker_kernel_scalar.cpp`（古い CPU や非 x86 環境でも安全に動作）
-- INT8 重みのオンザフライ FP32 展開＋FMA 積和演算に加え、Padé 有理近似を用いたベクトル化 `tanh` / `sigmoid` により、分岐や外部数学ライブラリ呼び出しなしで GRU ステップ演算を完結させています。
-
-### 3. 完全ローカル・省フットプリント
-- クラウド通信や巨大ランタイム（Python / Electron / JVM 等）を一切必要としない純粋な C++20 ネイティブ実装です。`marisa-trie` も静的リンクしており、外部ライブラリ依存を最小化しています。
-- バイナリサイズも極めて軽量です（Windows x64/x86 Release ビルド実測・静的 CRT `/MT` および `/guard:cf` 込み）：
-  - `mokz_server.exe`（x64 変換サーバー）: 約 896 KiB
-  - `mokz_tsf_x64.dll`（64bit TSF TIP）: 約 275 KiB
-  - `mokz_tsf_x86.dll`（32bit TSF TIP）: 約 226 KiB
-- 同梱モデルデータ（計約 68.3 MiB）およびユーザー学習履歴（減衰スコア付き `HistoryManager`）はすべてローカルに完結します。
-
-| データファイル | サイズ | 内容 |
-| --- | --- | --- |
-| `dict.bin` | 58.6 MiB | MARISA-Trie + 1,605,223 トークン + Mozc 品詞連接行列 (`2,672 × 2,672`) |
-| `kenlm.binary` | 9.2 MiB | 8-bit 量子化 4-gram 言語モデル（538,740 エントリ） |
-| `reranker.bin` | 501 KiB | INT8 量子化 2 層文字単位 GRU リランカー（`vocab=4,000, embed=64, hidden=128`） |
-| 組み込み単漢字辞書 | `mokz_core` 内蔵 | Mozc `single_kanji.tsv` ベース（3,726 読み、O(log N) 二分探索） |
-
-### 4. クロスプラットフォーム統一コア
-- 入力状態機械・ローマ字変換・単漢字辞書・ビタビ探索・GRU リランカー・学習履歴を OS 非依存の共通コア（`mokz_core`）に集約し、**Linux（Fcitx5）** と **Windows 10/11（TSF）** で同一の変換品質と操作感を提供します。
+> 現行バージョン: **`2.1.1`**（[CMakeLists.txt](CMakeLists.txt) / [mokz.conf](packaging/conf/addon/mokz.conf)）。v2.1.1 タグ以降の実装（`config.ini` / `mokz config` / テーブル駆動 `MokzSession` / `user_dict.tsv` / IPC v3 / ホットリロード）は `main` ブランチに反映済みで、次リリース前の状態です。
 
 ---
 
-## インストール手順（v1.1.2）
+## 概要サマリー
 
-最新の配布ファイルは [GitHub Releases](https://github.com/kuwafu/mokz/releases) からダウンロードできます。
+| 項目 | 現行仕様・確認済み値 |
+| --- | --- |
+| LLM / GPU / 通信 | 非内蔵（`llama.cpp` 不要・GPU 不要・外部通信ゼロ） |
+| 候補生成（Stage 1） | MARISA-Trie 辞書 + 8-bit 量子化 4-gram KenLM + 品詞連接行列 + 厳選英語辞書 + OOV 限定 1D-CNN BIO Tagger |
+| 候補並び替え（Stage 2） | 既定 `CnnGbdtV2`（Bi-CNN + GBDT/LambdaMART、126 木 / 69 特徴量）。`reranker_v2.bin` 不在時は 2 層 INT8 GRU（`GruV1`）へフォールバック |
+| 動的メモリ確保方針 | 探索・リランカーのスクラッチ領域を `EngineWorkspace` に事前確保して再利用（`RerankerV2` は推論時動的確保ゼロ、GCC `-Wstack-usage=8192` 準拠） |
+| v2 追加アセット合計 | **743,936 B（726.5 KiB）**（`en_dict.bin` + `bio_tagger.bin` + `reranker_v2.bin`、リポジトリ同梱） |
+| Windows x64 生成物サイズ | `mokz_server.exe` 1,219,072 B / `mokz_tsf_x64.dll` 305,152 B / `mokz.exe` 297,472 B（ローカル MSVC x64 Release 実測、静的 CRT） |
+| 対応 OS / フロントエンド | Windows 10/11（TSF x64/x86 + 常駐サーバー）/ Linux（Fcitx5・IBus） |
+| GUI フレームワーク依存 | ゼロ（Electron / Qt 非依存）。設定 UI は別プロセスの標準 PowerShell + WinForms（TSF DLL 非同梱） |
+| CI 検証マトリクス | Ubuntu 22.04 / 24.04・Fedora・Arch Linux・Windows MSVC x64 / x86（[ci.yml](.github/workflows/ci.yml)） |
+
+※ ベース辞書 3 点（`dict.bin` / `kenlm.binary` / `reranker.bin`）は本リポジトリ未同梱で、CI では `v1.0.1` リリースアーカイブから取得します。常駐メモリ（RSS）と変換レイテンシの最新実測ログはリポジトリ内にないため、上記表には記載していません（[ベンチマーク](#ベンチマーク) 参照）。
+
+---
+
+## 主な特徴
+
+- **純粋 C++20・軽量変換コア（`mokz_core` / `hp_ime_static`）**
+  - ゼロコピー読込（Linux: `mmap` + `madvise(MADV_WILLNEED)`、Windows: `CreateFileMappingW` + `MapViewOfFile` + `PrefetchVirtualMemory`）。
+  - すべてのバイナリセクションを 64 バイト境界に配置し、パースやヒープコピーなしで直接参照。
+  - `marisa-trie` は静的リンク。外部 ML ランタイム不要。
+  - SIMD 対応: 既定の `RerankerV2Engine`（`CnnGbdtV2`）はコンパイル時 SSE4.1 / AVX2（`_mm_madd_epi16` 4 チャネルタイリング）＋ スカラフォールバック。フォールバックの `RerankerEngine`（`GruV1`）は起動時 CPUID / `xgetbv(0)` 判定による TU 分離ディスパッチ（AVX-512 / AVX2+FMA / Scalar）。
+- **1 コア × 3 フロントエンド共通化**
+  - Windows はホストアプリにロードされる薄い TSF TIP DLL（`mokz_tsf_x64.dll` / `mokz_tsf_x86.dll`、`mokz_core` 非リンク、`/MT`・`/guard:cf`、`DllMain` Loader Lock 回避）と、64bit 常駐変換サーバー `mokz_server.exe` を Named Pipe IPC v3 で分離。
+  - Linux は Fcitx5 アドオン（`libmokz.so`）と IBus エンジン（`ibus-engine-mokz`）が同じ `mokz_core` を使用。
+  - IPC v3（[protocol.hpp](frontends/windows/ipc/include/mokz/ipc/protocol.hpp)）は固定 24 バイトヘッダ + 明示 LE シリアライズ。`protocol_version` 不一致（旧 v1/v2 混在）時は `HeaderError::VersionMismatch` で安全に切断。AppContainer / LPAC 向け SDDL と二段トークン認証（`TokenUser` / `TokenSessionId` 一致検証）を実装。
+- **GUI フレームワークゼロ・設定正本 `config.ini` 1 枚**
+  - `profile` / `user_dict` / `learning` の 3 項目のみを公開し、CLI（`mokz config`、C++20 標準ライブラリのみ）で対話・非対話の双方から更新可能。
+  - Windows の設定画面は別プロセスの PowerShell + WinForms（`configure.bat` / `configure.ps1`、`ps2exe` 不使用）。内部で `mokz.exe config` を呼び出し、TSF DLL に UI を混在させません。
+- **テーブル駆動プロファイル切替（Mozc 互換 / MS-IME 互換）**
+  - `MokzSession` を `(State, Key) -> Command` テーブル駆動で実装（1 バイナリ、プロファイル別の別ビルドなし）。
+  - `mozc`（既定）では `ε`（文節編集 `SEGMENT_EDITING`）が `static_assert` で到達不能。`msime` のみ `ε` を隔離サブ状態として利用可能。
+  - 予測変換（`Tab` / `↓` / `PgDn`、`Tab+1..9`）は独立サブ状態 `η`（`CONVERT_STAGE1`）として変換候補窓（`γ`）と分離。
+  - 設定・ユーザー辞書の変更は再インストール・DLL 再登録なしで反映（変換ホットパスでは `stat()` ゼロ。`mokz_server` は 1 秒保守タイマー／`CreateSession` 時、Fcitx5 は `activate()` 時、IBus は初期化／`focus_in()`／`enable()` 時に `mtime`・サイズ変化を検知し、プロファイル切替は未確定入力がないタイミングで適用）。
+- **シームレス日英入力・スコア調整**
+  - `DualInputBuffer` でかな文字列と生 ASCII 列の 1 対 1 座標対応を維持し、`en_dict.bin`（名詞・技術用語 35,000 語）の並列ラティス注入と `bio_tagger.bin`（OOV 限定 1D-CNN）による英日境界判定を実施。
+  - `NodeScoringConfig`（[node_scoring_config.hpp](third_party/hp-ime/include/node_scoring_config.hpp)）に単体漢字・短単語・英単語・アラビア数字・4-gram UNK バックオフのコスト定数を集約。
+  - `SingleKanjiDict`（3,726 読み、Mozc `single_kanji.tsv` 由来、二分探索）、数詞・助数詞変換（`NumberConverter`）、記号・ギリシア文字全 24 文字（`SymbolDict`）を内蔵。
+- **手動ユーザー辞書・自動学習の非破壊 ON/OFF**
+  - `user_dict.tsv` と学習履歴（`HistoryManager` / `DecayHistory`）を個別に ON/OFF 可能。OFF 時はファイルを削除せずメモリ上の読込・適用（`learning` は書込も）のみ停止し、誤変換の切り分けや素の辞書での比較に利用可能。
+- **堅牢な配布・保守基盤**
+  - Windows `install.ps1` は旧 `mokz_server.exe` 安全停止、ロック中 DLL の退避＋再起動後削除予約を伴う原子差し替え（失敗時ロールバック）、`Unblock-File`、AppContainer RX 権限付与を実行。
+  - Multi-Distro CI（Ubuntu 22.04 / 24.04・Fedora・Arch Linux・Windows MSVC x64 / x86）でビルド・`ldd` 依存検証・CTest を自動実行。
+
+---
+
+## モデル・辞書アセット構成
+
+| ファイル | 格納元 | サイズ | 確認済み構造・役割 |
+| --- | --- | --- | --- |
+| `dict.bin` | ベース配布 (`v1.0.1`) | ※1 | `MYIMEDIC` v1。MARISA-Trie + 12 B `WordToken` + Mozc 品詞連接行列（`pos_count=2,672`） |
+| `kenlm.binary` | ベース配布 (`v1.0.1`) | ※1 | `MYKENLM4` v1。8-bit 量子化 4-gram 言語モデル（`QuantCodebook` 7,168 B） |
+| `reranker.bin` | ベース配布 (`v1.0.1`) | ※1 | `MYGRULM1` v1。2 層 INT8 GRU（`embed=64, hidden=128`）。`reranker_v2.bin` 不在時のフォールバック |
+| `en_dict.bin` | リポ同梱 (`dict_tools/`) | 483.6 KiB (495,168 B) | `MOKZENDC` v1。35,000 語（Tier 1: 32,285 / Tier 2: 2,715）の厳選英語辞書 |
+| `bio_tagger.bin` | リポ同梱 (`dict_tools/`) | 54.4 KiB (55,744 B) | `MOKZBIO1` v1。OOV 限定 3 層 1D-CNN（`vocab=128, max_len=64, embed=64, hidden=64, kernels=5/3/3, 4 classes, 53,700 params`） |
+| `reranker_v2.bin` | リポ同梱 (`dict_tools/`) | 188.5 KiB (193,024 B) | `MYRNKV2` v1。Bi-CNN（`vocab=2,863, emb=32, c1a=16, c1b=16, c2=32, fc1=16, out=5`）+ GBDT（126 木 / 69 特徴量 / 3,544 ノード） |
+| 単漢字辞書 | `mokz_core` 内蔵 | — | 3,726 読み（Mozc `single_kanji.tsv` 由来、O(log N) 二分探索） |
+
+※1: `dict.bin` / `kenlm.binary` / `reranker.bin` は本リポジトリ内に未配置のため、正確なバイト数・トークン数・N-gram 件数は未再計測です。CI（[.github/workflows/release.yml](.github/workflows/release.yml)）は `v1.0.1` リリースアーカイブ（SHA-256 検証付き）から取得しています。
+
+---
+
+## インストール
+
+[GitHub Releases](https://github.com/kuwafu/mokz/releases) の配布物を使用します（`2.1.1` 以降、`release.yml` が生成するファイル名基準）。
 
 | 対象環境 | 配布ファイル |
 | --- | --- |
-| **Windows 10 / 11 (x64)** | `fcitx5-mokz-v1.1.2-windows-x64.zip` |
-| **Ubuntu / Debian (amd64)** | `fcitx5-mokz_1.1.2_amd64.deb` |
-| **Linux 汎用 (Fedora / Ubuntu / Arch / x86_64)** | `fcitx5-mokz-v1.1.2-x86_64.tar.gz` |
-| **Linux ソースコード版（ローカルビルド）** | `fcitx5-mokz-v1.1.2-source.tar.gz` |
+| Windows 10 / 11 (x64) | `mokz-v<VERSION>-windows-x64.zip` |
+| Ubuntu / Debian (amd64) | `mokz_<VERSION>_amd64.deb` |
+| Linux 汎用 (x86_64) | `mokz-v<VERSION>-x86_64.tar.gz` |
+| Linux ソースコード版 | `mokz-v<VERSION>-source.tar.gz` |
 
 ### Windows 10 / 11 (x64)
 
-1. [Releases](https://github.com/kuwafu/mokz/releases) から `fcitx5-mokz-v1.1.2-windows-x64.zip` をダウンロードし、任意のフォルダへ**すべて展開（解凍）**します（ZIP の中から直接実行せず、必ず展開してください）。
-2. 展開したフォルダ直下にある `install.bat` をダブルクリックします。
-   - **Windows Defender SmartScreen（「Windows によって PC が保護されました」）が表示された場合**: 「**詳細情報**」をクリックし、「**実行**」を選択してください。
-   - ユーザーアカウント制御（UAC）の昇格ダイアログで「**はい**」を選択すると、インストーラー（`install.ps1`）が展開ファイルおよびインストール先へ自動で `Unblock-File` を適用したうえで、`C:\Program Files\Mokz` への配置・x64/x86 TSF DLL 登録・常駐変換サーバー起動までを一括で行います。
-3. 完了後、タスクバーの言語切替または **`Win + Space`** で **Mokz Japanese IME** を選択すると利用できます。
-4. **アンインストールする場合**: 展開フォルダ内の `uninstall.bat` をダブルクリックします（学習履歴は `%LOCALAPPDATA%\Mokz` に保持されます）。
+1. ZIP を任意のフォルダへ**すべて展開**します（ZIP 内から直接実行しない）。
+2. 展開フォルダ直下の `install.bat` をダブルクリックし、UAC で「はい」を選択します。
+   - SmartScreen が表示された場合は「詳細情報」→「実行」。
+   - 配置先は `C:\Program Files\Mokz` です。`mokz_server.exe`・`mokz_tsf_x64.dll`・`mokz_tsf_x86.dll`・`mokz_ipc_cli.exe`・`mokz.exe`・`configure.ps1`・`configure.bat`・辞書データが配置されます。
+   - 対話実行時はインストール末尾で初期設定ダイアログが開きます（非対話／自動化時は `install.ps1 -NoWizard`）。
+3. タスクバーの言語切替または `Win + Space` で **Mokz Japanese IME** を選択します。
+4. 更新前から起動中のアプリに最新 DLL を反映するには、該当アプリの再起動または再サインインを行ってください。
+5. アンインストールは展開フォルダ直下の `uninstall.bat` を実行します（`%LOCALAPPDATA%\Mokz` の設定・辞書・学習履歴は残ります）。
 
 ### Linux
 
-#### Ubuntu / Debian 系（`.deb` パッケージ）
-
-[Releases](https://github.com/kuwafu/mokz/releases) から `fcitx5-mokz_1.1.2_amd64.deb` をダウンロードしてインストールします（`/usr/lib/x86_64-linux-gnu/fcitx5/` および `/usr/share/fcitx5/` に配置されます）。
+#### Ubuntu / Debian（`.deb`）
 
 ```bash
-sudo apt install ./fcitx5-mokz_1.1.2_amd64.deb
+sudo apt install ./mokz_<VERSION>_amd64.deb
 ```
 
-手元のリリースアーカイブやローカルビルド成果物から `.deb` を生成することもできます：
+配置先: `/usr/lib/x86_64-linux-gnu/fcitx5/libmokz.so`、`/usr/libexec/ibus-engine-mokz`、`/usr/share/ibus/component/mokz.xml`、`/usr/bin/mokz`、`/usr/share/fcitx5/mokz/`。`postinst` は完全非対話で、`mokz config` の案内のみ出力します。
+
+手元ビルドやリリースアーカイブから `.deb` を生成する場合:
 
 ```bash
-# リリースアーカイブから生成
-./packaging/deb/build-deb.sh --archive /path/to/fcitx5-mokz-v1.1.2-x86_64.tar.gz
-
-# ローカルビルド成果物から生成
+./packaging/deb/build-deb.sh --archive /path/to/mokz-v<VERSION>-x86_64.tar.gz
 ./packaging/deb/build-deb.sh --from-build --build-dir ./build --data-dir /usr/share/fcitx5/mokz
 ```
 
-#### Arch Linux 系（`PKGBUILD`）
-
-同梱の [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD)（`fcitx5-mokz-bin`）を使用してパッケージを作成・インストールできます（`/usr/lib/fcitx5/` および `/usr/share/fcitx5/` に配置されます）。
+#### 汎用バイナリアーカイブ（Fedora / Ubuntu / Arch / x86_64）
 
 ```bash
-git clone https://github.com/kuwafu/mokz.git
-cd mokz/packaging/arch
-makepkg -si
-```
-
-#### 汎用バイナリアーカイブ（Fedora / Ubuntu / Arch 共通 / x86_64）
-
-[Releases](https://github.com/kuwafu/mokz/releases) から `fcitx5-mokz-v1.1.2-x86_64.tar.gz` をダウンロードして実行します（`/usr/lib64/fcitx5/` や `/usr/lib/x86_64-linux-gnu/fcitx5/` 等を自動判別して配置します）。
-
-```bash
-F=$(find . ~/Downloads ~/ダウンロード -maxdepth 1 -name "fcitx5-mokz-v1.1.2-x86_64.tar.gz" 2>/dev/null | head -n1) && \
-tar -xzf "$F" && \
-cd fcitx5-mokz-v1.1.2-x86_64 && \
+tar -xzf mokz-v<VERSION>-x86_64.tar.gz
+cd mokz-v<VERSION>-x86_64
 sudo ./install.sh
 ```
 
-> **Note:** インストール後の反映は、X11 環境では `fcitx5 -r -d`、Wayland 環境（KDE Plasma 6 / GNOME / Hyprland 等）では**ログアウト → 再ログイン**を推奨します。反映後、Fcitx5 の設定画面（`fcitx5-configtool` 等）から **Mokz** を入力メソッドに追加してください。
+- **Fcitx5**: X11 は `fcitx5 -r -d`、Wayland は再ログイン後、Fcitx5 設定から **Mokz** を追加。
+- **IBus**: 一般ユーザー権限で `ibus write-cache && ibus restart` 実行後、設定から「日本語 → **Mokz**」を追加（`mokz.xml` は `<layout>default</layout>`）。
 
-#### ディストロ別 依存パッケージ
+#### Arch Linux（`PKGBUILD`）
 
-| ディストリビューション | 実行時依存パッケージ | ソースビルド用依存パッケージ |
-| --- | --- | --- |
-| **Ubuntu / Debian** | `fcitx5` (`fcitx5-config-qt`) | `build-essential`, `cmake`, `pkg-config`, `libfcitx5core-dev` |
-| **Fedora** | `fcitx5` (`fcitx5-configtool`) | `gcc-c++`, `cmake`, `make`, `pkgconf-pkg-config`, `fcitx5-devel` |
-| **Arch Linux** | `fcitx5` (`fcitx5-configtool`) | `base-devel`, `cmake`, `pkgconf`, `fcitx5` |
+同梱の [packaging/arch/PKGBUILD](packaging/arch/PKGBUILD) を使用できます（`source` URL に旧ファイル名 `fcitx5-mokz-v...` が残っているため、現行 `mokz-v...` アーカイブへ合わせる際は `source` を確認してください）。
 
 ---
 
-## 主な機能・操作キーバインド
+## 基本操作・プロファイル別キーバインド
 
-- **高精度な連文節変換・予測候補・単漢字／数詞／記号変換**:
-  - 1 回目の `Space` で自動文節区切り変換を開始し、`Tab` / `↓` の予測候補選択と分離。
-  - 通常の変換候補リスト末尾に **「単漢字...」専用枠**を配置し、選択・決定時に **3,726 読みの単漢字変換候補**（送り仮名除外語幹 `ちい` → `小`、`うつく` → `美` 等を含む）へ展開します。候補数が 1 列（9 件）を超えて 2 列目以降へ進むと、最大 **4 列 × 9 行のコンパクトな複数列グリッド表示**へ展開し、`←` / `→` キーで列移動できます。
-  - 数詞・助数詞（`いちわ` → `一羽`・`1羽` 等）および複数桁漢数字（`一万五千七百` 等）の一括変換、さらに括弧・記号類（`かっこ` / `にじゅうかぎかっこ` / `きごう` → `『』`・`【】`・`〈〉`・`《》`・`〔〕`・`・`・`※`・`〒` 等）の変換に対応。
-  - 1 文字目の未確定子音（例: `k`）からの前方一致リアルタイム予測に対応。
-- **`Shift + 大文字` による一時英語入力モード & 日英自動境界判別**:
-  - 入力中・変換中・予測選択中のいずれからでも、`Shift + 英字 (A-Z)` を入力すると**直前の未確定日本語文を確定せずそのまま保持**し、IME を一時英語入力モードへ切り替えます（Windows タスクバー表示も「A」へ連動）。
-  - 確定されるまで半角英数字・半角スペース・記号をそのまま入力でき、`Enter` で確定した瞬間に自動で日本語入力（「あ」）へ復帰します。また、大文字起点の英語語幹に日本語ローマ字を続けて入力した場合（例: `GitHubwo` → `GitHubを`、`Windowsnosettei` → `Windowsの設定`）、境界を自動判別してシームレスに日本語入力・変換へ移行します。
-- **未確定状態を維持したままの「半角/全角」切替**:
-  - 確定前に `半角/全角`（または US 配列の `Alt + \``）を押しても未確定コンポジションを破棄・強制確定せず、そのまま英数入力⇔かな入力をシームレスに切り替えられます（管理者権限の Windows 11 モダンアプリにも対応）。
+既定プロファイルは **`mozc`** です。`config.ini` / `mokz config` / `configure.bat` で `msime` へ切り替えられます。
+
+状態記号: `IDLE` = 未入力、`α` = 読み入力中、`β` = 変換済み（候補窓閉）、`γ` = 変換済み（候補窓開）、`ε` = 文節読み編集（`msime` 専用）、`η` = 予測候補選択（`Tab` / `↓` / `PgDn` 起点の隔離サブ状態）。
+
+### 共通操作
 
 | キー | 動作 |
 | --- | --- |
-| `Space` | 自動文節区切り変換を開始（変換中は次候補へ移動） |
-| `Tab` / `Shift + Tab` | 予測候補リストの選択移動（前候補・次候補） |
-| `←` / `→` | 入力中はカーソル移動、変換中は文節選択移動（複数列グリッド展開中は列移動） |
-| `Shift + ←` / `Shift + →` | 変換中のフォーカス文節境界を手動伸縮（後続のみ局所再分割） |
-| `↑` / `↓` / `PageUp` / `PageDown` | 候補の選択移動・ページ切り替え |
-| `Tab + 1` 〜 `9`（候補表示中） | 現在列の候補を番号で即時確定（単体数字キーは通常の数字入力） |
-| `Enter` | 確定（「単漢字...」枠選択時は単漢字一覧へ展開、一時英語入力モード中は確定と同時に日本語入力へ復帰） |
-| `BackSpace`（変換・予測選択中） | 表示中の変換テキストの末尾 1 文字を削除してその場で確定 |
-| `Shift + 英字 (A-Z)` | 未確定日本語を保持したまま一時英語入力モードへ切替 |
-| `半角/全角` / `Alt + \`` | 未確定コンポジションを保持したまま日本語（あ）⇔ 英数（A）切替 |
-| `F6` / `F7` / `F8` / `F9` / `F10` | ひらがな / 全角カタカナ / 半角カタカナ / 全角英数 / 半角英数へ変換 |
-| `Ctrl + D` / `Shift + BackSpace` / `Shift + Delete` | 選択中の学習履歴候補を削除 |
-| `Escape` | 変換キャンセル／未確定入力の取り消し |
+| `半角/全角` / `Alt + \`` | 日本語（あ）⇔ 英数（A）切替（Windows では未確定文字列を保持したまま切替） |
+| 印字文字（`β` / `γ` / `η` 中） | 現在の変換を自動確定し、新規読み入力（`α`）を開始 |
+| `Shift + 英字 (A-Z)` | 未確定日本語を保持したまま一時英語入力モードへ切替（確定または日本語戻り目で復帰） |
+| `Space`（`IDLE`） | 日本語モード中は全角スペース U+3000（`Shift+Space` で半角 U+0020）。英数モード時は透過 |
+| `Space`（`α`） | 連文節変換開始 → `β`（候補窓は閉じたまま） |
+| `Space` / `Shift + Space`（`β` / `γ`） | 次候補 / 前候補を選択 → `γ` |
+| `Tab` / `Shift + Tab`（`α`） | 予測候補選択 → `η`（候補あり時） |
+| `Tab + 1`〜`9`（`γ` / `η`・`α` サジェスト中） | 番号で候補選択確定（単体数字キーは通常入力） |
+| `←` / `→`（`β` / `γ`） | 隣接文節へフォーカス移動（通常時は候補窓を開いたまま `γ` 維持。Windows 複数列グリッド時は端列越えで移動） |
+| `Shift + ←` / `→`（`β` / `γ`） | フォーカス文節を伸縮して再分割 |
+| `Ctrl + ↓` / `Ctrl + N`（`β` / `γ`） | 先頭文節のみ部分確定し、残りを先頭文節として継続 |
+| `Ctrl + D` / `Ctrl + Delete`（`γ` / `η`） | 選択中の学習履歴候補を削除（`learning = false` 時は no-op） |
+| `F6`〜`F10` | ひらがな / 全角カタカナ / 半角カタカナ / 全角英数 / 半角英数へ変換 → `β` |
+
+- 履歴削除キーは旧 `Shift + BackSpace` / `Shift + Delete` から `Ctrl + D` / `Ctrl + Delete`（`γ` / `η` 限定）へ移行しています。
+- Windows TSF では `hasComposition == false`（`OFF` / `IDLE`）時に `Ctrl+*` を IPC 0 回でアプリへ透過し、変換中のみ `Ctrl+Z` / `Ctrl+N` / `Ctrl+Enter` / `Ctrl+BS` / `Ctrl+←` / `Ctrl+→` / `Ctrl+↓` / `Ctrl+D` / `Ctrl+Delete`（`Ctrl+Shift+*` は除外）を転送します。
+
+### `mozc`（既定）と `msime` の主な差分
+
+| キー | 状態 | `mozc` | `msime` |
+| --- | --- | --- | --- |
+| `Enter` / `Ctrl+Enter` | `γ` | 通常確定（アクション項目は展開） | 候補を確定して窓を閉じる → `β`（アクション項目は展開） |
+| `Escape` | `β` | 読みへ全戻し → `α` | 選択文節を読みに戻す → `ε` |
+| `Escape` | `γ` | 読みへ全戻し → `α` | 候補窓を閉じる（選択保持）→ `β` |
+| `Escape` | `ε` | （到達不能） | 編集開始前の `β` / `γ` へロールバック |
+| `Shift + Escape` | `β` / `γ` / `ε` | 読みへ全戻し → `α` | 読みへ全戻し → `α` |
+| `Ctrl + Z` | `α` / `β` / `γ` | 消去（`α`）または読みへ全戻し（`β`/`γ`） | アプリへ透過 |
+| `BackSpace` | `β` | 読みへ全戻し → `α` | 文節末尾 1 文字削除 → `ε` |
+| `BackSpace` | `γ` | 読みへ全戻し → `α` | 候補窓を閉じる（選択保持）→ `β` |
+| `Delete` | `β` | 読みへ全戻し → `α` | 全読み展開して先頭 1 文字削除 → `ε` |
+| `Delete` | `γ` | 読みへ全戻し → `α` | 候補窓を閉じる（選択保持）→ `β` |
+| `Ctrl+BS` / `Shift+BS` | `β` / `γ` | 読みへ全戻し → `α` | 選択文節を読みに戻す → `ε` |
+| `↑` / `↓` / `PgUp` / `PgDn` / `Shift+↑/↓` | `β` | 候補選択 / ページ移動 → `γ` | 無効（消費・透過しない） |
+| `Home` / `End` / `Ctrl+←` / `Ctrl+→` | `γ` | 先頭 / 末尾文節へ移動 | 先頭 / 末尾候補へ移動 |
+
+- `msime` の `ε` で編集中文節を 0 文字にしても `ε` のまま待機し、追加の `BS` / `Delete` で隣接文節を削りません。`←` / `→` / `Shift+←` / `Shift+→` で空文節を破棄して `β`（全空なら `IDLE`）、`Enter` で残り全文確定、`Space` で再変換、`F6`〜`F10` で文字種変換、`Ctrl+↓` / `Ctrl+N` で先頭文節部分確定、印字文字で同位置打ち直しが可能です。
 
 ---
 
-## 設定・プロファイル切替・ユーザー辞書
+## 設定・ホットリロード
 
-`mokz` は単一バイナリ・単一コアのまま、正本設定ファイル `config.ini` で **Mozc 互換（既定）** と **MS-IME 互換** を切り替えられます。再インストールや DLL 再登録は不要で、設定・ユーザー辞書の変更はフォーカス切替や保守タイマー等の低頻度タイミングで自動反映されます（未確定入力中のプロファイル変更は確定後に反映）。
-
-### 設定・ユーザー辞書の配置パス
+### 配置パス
 
 | OS | 設定ファイル (`config.ini`) | ユーザー辞書 (`user_dict.tsv`)・学習履歴 |
 | --- | --- | --- |
-| **Windows** | `%LOCALAPPDATA%\Mokz\config.ini` | `%LOCALAPPDATA%\Mokz\user_dict.tsv`（学習履歴と同フォルダ） |
-| **Linux** | `${XDG_CONFIG_HOME:-$HOME/.config}/mokz/config.ini` | `$HOME/.local/share/fcitx5/mokz/user_dict.tsv`（学習履歴と同フォルダ） |
+| Windows | `%LOCALAPPDATA%\Mokz\config.ini` | `%LOCALAPPDATA%\Mokz\` |
+| Linux | `${XDG_CONFIG_HOME:-$HOME/.config}/mokz/config.ini` | `$HOME/.local/share/fcitx5/mokz/` |
 
-### 設定 CLI（`mokz config`）と Windows 設定画面
+※ 環境変数 `MOKZ_CONFIG_PATH` が設定されている場合は `config.ini` のパスとして最優先されます（IBus のユーザーデータディレクトリは `MOKZ_USER_DATA_DIR` で上書き可能）。
 
-```bash
-# 対話式ウィザード（TTY のみ。非 TTY では終了コード 2）
-mokz config
+### `config.ini` スキーマ
 
-# 非対話更新（未指定キーや非公開キー commit_on_segment_move は保持）
-mokz config --profile mozc --user-dict on --learning off
+```ini
+# UI 公開項目（3項目固定）
+profile = mozc                 # mozc | msime
+user_dict = true               # true | false（手動 TSV ユーザー辞書）
+learning = true                # true | false（自動学習・変換履歴）
 
-# 有効設定と config.ini パスの確認
-mokz config --show
-
-# 既定値で config.ini を再生成
-mokz config --reset
+# 上級者向け非公開項目（予約・現時点では未接続）
+commit_on_segment_move = false # false | true
 ```
 
-- **Windows**: `C:\Program Files\Mokz\configure.bat`（PowerShell + WinForms 1 画面。内部で `mokz.exe config` を呼び出し、TSF DLL には UI を同梱しません）から同じ 3 項目（キー操作スタイル・ユーザー辞書・学習機能）の変更と `%LOCALAPPDATA%\Mokz\` の表示ができます。初回導入時 `install.ps1` は対話実行時のみウィザードを起動します（非対話／自動化時は `-NoWizard` を指定）。
-- **Linux**: `fcitx5-configtool`（`FCITX_CONFIGURATION`）連携は未実装（Phase 5 候補）のため、`mokz config` を使用してください。
+- 文字コードは UTF-8（BOM 任意）。`#` および `;` 以降をコメントとして無視し、キー・値は小文字化して解釈します。
+- ファイル欠損時は自動作成せず既定値で起動します。異常値があるキーのみ既定値へフォールバックし、診断ログへ警告を記録します。
 
-`user_dict = false` / `learning = false` を指定しても既存ファイルは削除されず、メモリ上での読み込み・適用（`learning` は書き込みも）のみ停止します。`true` へ戻すと再読み込みされます。
+### `mokz config` CLI（依存ゼロ）
 
-### 手動ユーザー辞書（`user_dict.tsv`）形式
+```bash
+# 対話式ウィザード（TTY 専用。非 TTY では終了コード 2）
+mokz config
 
-- 文字コード: **UTF-8（BOM 任意）**、区切り: **タブ（`\t`）**、列構成: `読み\t表記\t品詞`
-- `#` で始まるコメント行と空行は無視されます。品詞列を省略した場合は一般名詞（`1851`）として登録されます。
-- 対応品詞カテゴリ（Mozc `id.def` 検証済み ID 固定マップ）:
-  - `名詞` / `一般名詞` / `名詞,一般` → `1851`
-  - `サ変名詞` / `サ変` / `名詞,サ変接続` → `1841`
-  - `固有名詞` / `名詞,固有名詞,一般` → `1920`
-  - `人名` / `名詞,固有名詞,人名,一般` → `1921`
-  - `名` / `名詞,固有名詞,人名,名` → `1922`
-  - `姓` / `名詞,固有名詞,人名,姓` → `1923`
-  - `地名` / `地域` / `名詞,固有名詞,地域,一般` → `1924`
-  - `接尾人名` / `名詞,接尾,人名` → `1999`
-  - `数` / `数詞` / `名詞,数` → `2044`
-- 未検証の品詞カテゴリ（例: `副詞` / `感動詞` / `組織` 等）や未知のカテゴリ名はクラッシュせず `1851`（一般名詞）へフォールバックし、1 行警告を出します。
+# 非対話更新（複数指定可。未指定キーや commit_on_segment_move は保持）
+mokz config --profile mozc --user-dict on --learning off
+
+# 有効設定と config.ini パスの表示
+mokz config --show
+
+# 既定値で config.ini を再生成（更新フラグとの同時指定は不可）
+mokz config --reset
+
+# ヘルプ
+mokz config --help
+```
+
+- 終了コード: `0` = 成功 / `1` = I/O・内部エラー / `2` = 引数不正・非 TTY。
+- Windows では `C:\Program Files\Mokz\configure.bat`（PowerShell + WinForms 1 画面）から同じ 3 項目と設定・辞書フォルダを開けます。保存時は内部で `mokz.exe config` を呼び出します。
+
+### 学習機能 OFF（`learning = false`）の挙動
+
+- 既存の学習ファイル（`user_history.dat` / `user_history.dat.decay`）は**削除しません**。
+- 読み込み・参照・確定時書き込み・履歴パージをすべて停止し、素の辞書＋言語モデルのみで動作します。
+- `learning = true` へ戻すと既存ファイルが再読み込みされます。
+
+---
+
+## 手動ユーザー辞書（`user_dict.tsv`）
+
+各 OS のユーザーデータディレクトリ直下の `user_dict.tsv` を読み込みます。
+
+- 形式: **UTF-8（BOM 任意）**、タブ区切り `読み\t表記\t品詞`
+- `#` で始まるコメント行と空行は無視。サイズ上限 2 MiB、エントリ上限 20,000 件。
+- 不正行（タブ欠落・4 列以上・不正 UTF-8・NUL バイト・重複）はスキップして 1 行警告を出します。
+- `user_dict = false` 時はファイルを削除せずメモリから除外・読込スキップします。`true` へ戻すと再読み込みされます。
+- 品詞列を省略した場合、または未知／未検証カテゴリの場合は **`1851`（名詞,一般）へフォールバック**し、1 行警告を出します（リポジトリ内で検証済みの ID のみ固定マップ）。
+
+| 指定できるカテゴリ名 | Mozc 品詞 ID |
+| --- | --- |
+| `名詞` / `一般名詞` / `名詞,一般`（省略時の既定） | `1851` |
+| `サ変名詞` / `サ変` / `名詞,サ変接続` | `1841` |
+| `固有名詞` / `名詞,固有名詞,一般` | `1920` |
+| `人名` / `名詞,固有名詞,人名,一般` | `1921` |
+| `名` / `名詞,固有名詞,人名,名` | `1922` |
+| `姓` / `名詞,固有名詞,人名,姓` | `1923` |
+| `地名` / `地域` / `名詞,固有名詞,地域,一般` | `1924` |
+| `接尾人名` / `名詞,接尾,人名` | `1999` |
+| `数` / `数詞` / `名詞,数` | `2044` |
+
+```tsv
+# コメント行
+もくず	Mokz	固有名詞
+しんご	新語
+```
 
 ---
 
 ## アーキテクチャ
 
-共通コアと各プラットフォームフロントエンドを疎結合に分離したモノレポ構成を採用しています。
-
 ```text
 mokz/
-├── core/                       # OS・UI 非依存の純粋 C++20 共通コア (mokz_core)
-│   ├── include/mokz/           #   RomajiConverter, MokzSession, CandidateBuilder, SingleKanjiDict, NumberConverter, SymbolDict, EnglishJapaneseSplitter, ViterbiEngine, HistoryManager
-│   └── src/                    #   セッション状態機械・組み込み単漢字/数詞/記号辞書・日英境界判別・POSIX/Win32 パス抽象化
+├── cli/                        # 依存ゼロの設定 CLI (mokz / mokz.exe)
+├── core/                       # OS・UI 非依存の純粋 C++20 共通コア (mokz_core, mokz_config)
+│   ├── include/mokz/           #   config, input, nlp, platform, session, storage, engine_runtime
+│   └── src/                    #   mokz_config, mokz_session, user_dict, single_kanji/number/symbol/en_jp
 ├── third_party/
-│   ├── hp-ime/                 # ゼロコピー mmap・Stage1 (MARISA + 4-gram KenLM)・Stage2 (INT8 GRU + SIMD TU 分離)
-│   └── marisa/                 # marisa-trie (静的リンク)
+│   ├── hp-ime/                 # ゼロコピー MappedFile, Stage1, BIO Tagger, Reranker v1/v2, NodeScoringConfig
+│   └── marisa/                 # marisa-trie（静的リンク）
 ├── frontends/
 │   ├── fcitx5/                 # Linux Fcitx5 アドオン (libmokz.so)
 │   ├── ibus/                   # Linux IBus エンジン (ibus-engine-mokz + mokz.xml)
 │   └── windows/                # Windows Out-of-Process 構成
-│       ├── ipc/                #   Named Pipe バイナリ IPC (AppContainer SDDL・二段認証・タイムアウト/CB)
-│       ├── server/             #   常駐変換サーバー mokz_server.exe (x64, 接続別 EngineWorkspace 並列変換)
+│       ├── ipc/                #   Named Pipe IPC v3（SDDL / 二段認証 / Overlapped / サーキットブレーカー）
+│       ├── server/             #   常駐サーバー mokz_server.exe (x64, 接続別 EngineWorkspace)
 │       ├── tsf/                #   薄い TSF TIP DLL (mokz_tsf_x64.dll / mokz_tsf_x86.dll, コア非リンク)
-│       ├── cli/                #   IPC 診断・E2E・並列ストレステスト用 CLI (mokz_ipc_cli.exe)
-│       └── bench/              #   SIMD・辞書ロード・変換/IPC レイテンシ実測ベンチマーク CLI (mokz_bench.exe)
-├── dict_tools/                 # 辞書統合スクリプト (Mozc + single_kanji.tsv + SKK)
-├── packaging/                  # Windows ZIP インストーラー / .deb / Arch PKGBUILD / Linux install.sh
-└── tests/                      # 外部依存ゼロの CTest 単体・並列・IPC・TSF ロジックテスト群
+│       ├── cli/                #   IPC 診断・E2E・負荷テスト CLI (mokz_ipc_cli.exe)
+│       └── bench/              #   ロード・変換・IPC レイテンシ計測 CLI (mokz_bench.exe)
+├── dict_tools/                 # en_dict.bin / bio_tagger.bin / reranker_v2.bin と生成・学習スクリプト
+├── packaging/                  # Windows ZIP / WinForms 設定画面 / .deb / Arch PKGBUILD / Linux scripts
+├── tests/                      # 外部依存ゼロの CTest スイート群
+└── docs/                       # IME_SPEC_NEXT.md, WINDOWS_PORT.md
 ```
 
-Windows 版では、ホストアプリへロードされる TSF TIP DLL（`mokz_tsf_x64.dll` / `mokz_tsf_x86.dll`）から変換エンジンと巨大辞書を完全に分離し、単一の 64bit 常駐プロセス（`mokz_server.exe`）へ Named Pipe IPC で委譲しています。これにより、32bit アプリの仮想空間圧迫やクラッシュ波及を防ぎつつ、Windows 11 AppContainer（新メモ帳・Edge 等）でも安定して動作します。詳細は [`docs/WINDOWS_PORT.md`](docs/WINDOWS_PORT.md) を参照してください。
+設計詳細は [docs/IME_SPEC_NEXT.md](docs/IME_SPEC_NEXT.md) および [docs/WINDOWS_PORT.md](docs/WINDOWS_PORT.md) を参照してください。
 
 ---
 
-## ソースからのビルド方法
+## ビルド・テスト手順
 
-### Linux（Fcitx5 アドオン + CTest）
+### Linux（Fcitx5 + IBus + `mokz` CLI + CTest）
 
 ```bash
-git clone https://github.com/kuwafu/mokz.git
-cd mokz
-
-cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DMOKZ_BUILD_IBUS=AUTO
 cmake --build build -j"$(nproc)"
 ctest --test-dir build --output-on-failure
 sudo cmake --install build
 ```
 
-> **Fedora 等（`lib64` 環境）の場合**: `-DFCITX5_INSTALL_ADDON_DIR=lib64/fcitx5` を指定して configure してください。
-
-### Linux（IBus エンジン `ibus-engine-mokz` / GNOME・Fedora 向け）
-
-`ibus-1.0`（`ibus-devel` / `libibus-1.0-dev`）が導入されている Linux 環境では、`MOKZ_BUILD_IBUS=AUTO`（既定）により `ibus-engine-mokz` と `mokz.xml` が自動ビルドされます（未導入環境では IBus ターゲットのみ安全にスキップされます）。
-
-```bash
-# 依存パッケージ例:
-#   Fedora:        sudo dnf install ibus-devel glib2-devel pkgconf-pkg-config cmake ninja-build gcc-c++
-#   Ubuntu/Debian: sudo apt install libibus-1.0-dev libglib2.0-dev pkg-config cmake ninja-build g++
-
-cmake -B build/ibus-release -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_INSTALL_PREFIX=/usr \
-  -DMOKZ_BUILD_IBUS=ON \
-  -DMOKZ_BUILD_FCITX5=OFF
-cmake --build build/ibus-release -j"$(nproc)"
-ctest --test-dir build/ibus-release --output-on-failure
-
-# インストール（/usr/libexec/ibus-engine-mokz および /usr/share/ibus/component/mokz.xml）
-sudo cmake --install build/ibus-release
-
-# IBus レジストリキャッシュ更新とデーモン再起動
-ibus write-cache
-ibus restart
-```
-
-登録確認と有効化手順：
-1. `/usr/libexec/ibus-engine-mokz --xml` および `ibus list-engine | grep -i mokz` で `mokz` が認識されていることを確認します。
-2. **GNOME 設定 → キーボード → 入力ソース →「＋」→「日本語」→「Mokz」** を追加します（`mokz.xml` は `<layout>default</layout>` のため、US 配列環境でもキーボード配列を上書きしません）。
-3. 辞書・モデルファイルは既定で `/usr/share/fcitx5/mokz`（または環境変数 `MOKZ_DATA_DIR` / XDG データディレクトリ配下の `mokz`）からゼロコピー `mmap` ロードされます。
+- 依存パッケージ例:
+  - Ubuntu / Debian: `build-essential cmake pkg-config libfcitx5core-dev fcitx5 libibus-1.0-dev libglib2.0-dev`
+  - Fedora: `gcc-c++ cmake make pkgconf-pkg-config fcitx5 fcitx5-devel ibus-devel glib2-devel`
+  - Arch Linux: `base-devel cmake pkgconf fcitx5 ibus`
+- Fedora 等の `lib64` 環境では `-DFCITX5_INSTALL_ADDON_DIR=lib64/fcitx5` を指定します。
+- `MOKZ_BUILD_IBUS=AUTO`（既定）は `ibus-1.0` 検出時のみ IBus ターゲットを構築します。
+- 既定プリセット `linux-fcitx5-release` / `linux-asan` も [CMakePresets.json](CMakePresets.json) に用意されています。
 
 ### Windows 10 / 11（MSVC x64 + x86 TSF + CTest）
 
-Visual Studio 2022（C++ デスクトップ開発ワークロード + CMake）環境で、付属の `CMakePresets.json` を利用して x64 全体および x86 TSF DLL をビルドできます。
+Visual Studio 2022（C++ デスクトップ開発ワークロード + CMake）使用時:
 
 ```powershell
-git clone https://github.com/kuwafu/mokz.git
-cd mokz
-
-# 1. Windows x64 Release (Core + IPC + Server + CLI + TSF x64 + 全 8 CTest)
+# x64 Release（Core + Config CLI + IPC + Server + IPC CLI + Bench + TSF x64 + CTest 21 件）
 cmake --preset win-x64-release
 cmake --build --preset win-x64-release
-ctest --preset win-x64-release -V
+ctest --preset win-x64-release --output-on-failure
 
-# 2. Windows x86 Release (IPC + CLI + TSF x86 + IPC/TSF CTest 2 件)
+# x86 Release（IPC + Config CLI + IPC CLI + TSF x86 + CTest 2 件）
 cmake --preset win-x86-tsf-release
 cmake --build --preset win-x86-tsf-release
-ctest --preset win-x86-tsf-release -V
-
-# (任意) ベンチマーク CLI (mokz_bench.exe) をビルドする場合:
-#   -DMOKZ_BUILD_WIN_BENCH=ON を指定して構成・ビルドします。
+ctest --preset win-x86-tsf-release --output-on-failure
 ```
+
+---
+
+## ベンチマーク
+
+最新の実モデル（`dict.bin` / `kenlm.binary` / `reranker.bin` + `en_dict.bin` / `bio_tagger.bin` / `reranker_v2.bin`）配置下での実測ログはリポジトリ内に保存されていないため、レイテンシおよび常駐メモリ（RSS）の数値は未掲載としています。計測には `mokz_bench.exe` を使用できます。
+
+```powershell
+# Windows（既定の辞書探索先は C:\Program Files\Mokz\data）
+.\build\win-x64\frontends\windows\bench\Release\mokz_bench.exe `
+  --data-dir "C:\Program Files\Mokz\data" `
+  --iterations 1000 `
+  --warmup 20
+```
+
+- `--skip-ipc` を付けるとコア単体のみ計測します（既定では `mokz_server.exe` 経由の IPC 往復も含めて計測）。
+- `bio_tagger.bin` 単体推論（500 回）は `test_stage5_ux_and_bio` でも計測されます（参考閾値: ローカル P50 < 0.05 ms、CI P50 < 0.50 ms。環境負荷により揺らぎあり）。
+
+---
+
+## 未実装・将来候補（ロードマップ隔離）
+
+以下は現行実装に**含まれていない予約・検討項目**です。
+
+- **`commit_on_segment_move = true`（パターン B / Phase 5 候補）**: `config.ini` でのパース・保持のみ実装済みで、`MokzSession` の `→` 部分確定オーバーライドおよび複数列グリッド衝突回避は未接続。
+- **`fcitx5-configtool`（`FCITX_CONFIGURATION`）連携**: `packaging/conf/inputmethod/mokz.conf` は `Configurable=False` のまま。Linux は `mokz config` を使用。
+- **未検証の品詞カテゴリ ID 拡充**: `副詞`・`感動詞`・`組織` 等は推測 ID を使わず `1851` へフォールバック。
+- **`Revert` / `Undo` コマンド**: `mokz_session.cpp` 上で予約枠（非消費）のまま。
+- **Windows `install.ps1` / WiX `.msi` 化**: 現行は ZIP + `install.bat` / `install.ps1` 方式。
 
 ---
 
 ## ライセンス
 
-[`LICENSE`](LICENSE) および [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) を参照してください。
+[LICENSE](LICENSE) および [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) を参照してください。
