@@ -135,6 +135,18 @@ public:
         return count;
     }
 
+    static constexpr size_t countUtf16CodeUnits(std::string_view s) noexcept {
+        size_t units = 0;
+        for (size_t i = 0; i < s.size();) {
+            const unsigned char b = static_cast<unsigned char>(s[i]);
+            const size_t step = nextUtf8Step(s, i);
+            if (step == 0u) break;
+            units += (step == 4u && (b & 0xF8u) == 0xF0u) ? 2u : 1u;
+            i += step;
+        }
+        return units;
+    }
+
     static std::string substrByUtf8Char(std::string_view str, int startChar, int charCount) {
         if (startChar < 0 || charCount <= 0 || str.empty()) return {};
         const size_t startIdx = static_cast<size_t>(startChar);

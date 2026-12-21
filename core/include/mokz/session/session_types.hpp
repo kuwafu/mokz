@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -47,6 +48,35 @@ struct FrontendCapabilities {
 
     friend bool operator==(const FrontendCapabilities&, const FrontendCapabilities&) = default;
 };
+
+// 候補グリッドの表示列数を算出する単一真実源 (SSOT)。
+// 判定 (MokzSession) と描画 (SessionOutput / IPC / CandidateWindow) の双方で同一値を使う。
+inline constexpr int computeCandidateGridCols(int candCount,
+                                              int selectedIndex,
+                                              int rowsPerCol,
+                                              const FrontendCapabilities& capabilities,
+                                              bool forceExpanded) noexcept {
+    if (candCount <= 0) {
+        return 0;
+    }
+    const int safeRows = rowsPerCol > 0 ? rowsPerCol : kDefaultCandidatePageSize;
+    if (!capabilities.supportsGridNavigation ||
+        capabilities.maxGridCols <= kSingleColumnGridMaxCols ||
+        candCount <= safeRows) {
+        return kSingleColumnGridMaxCols;
+    }
+    const int sel = std::clamp(selectedIndex, 0, candCount - 1);
+    if (!forceExpanded && sel < safeRows) {
+        return kSingleColumnGridMaxCols;
+    }
+    const int gridCap   = safeRows * capabilities.maxGridCols;
+    const int gridIndex = sel / gridCap;
+    const int gridStart = gridIndex * gridCap;
+    const int gridEnd   = std::min(gridStart + gridCap, candCount);
+    const int pageCount = gridEnd - gridStart;
+    const int rawCols   = (pageCount + safeRows - 1) / safeRows;
+    return std::min(capabilities.maxGridCols, std::max(kSingleColumnGridMaxCols, rawCols));
+}
 
 enum class ImeMode : uint8_t {
     INPUTTING       = 0,
@@ -98,10 +128,20 @@ struct CandidateState {
     int                        pageSize      = kDefaultCandidatePageSize;
     std::vector<std::string>   items;
     std::vector<CandidateKind> itemKinds; // items と 1 対 1 対応（空の場合は全件 Normal）
+    int                        gridCols      = 0; // core 算出の表示列数 (0=非表示, 1..maxGridCols)
 
     CandidateKind kindAt(std::size_t idx) const noexcept {
         return idx < itemKinds.size() ? itemKinds[idx] : CandidateKind::Normal;
     }
+};
+
+// Ctrl+BackSpace 確定取消 (Undo) 時にフロントエンドへ送る安全周囲削除要求。
+// expectedText と直前テキストが完全一致かつ書込可能・選択なしの場合のみ削除を実行する。
+struct UndoCommitRequest {
+    bool          active       = false;
+    std::uint32_t utf8Chars    = 0;
+    std::uint32_t utf16Units   = 0;
+    std::string   expectedText;
 };
 
 // UI フレームワーク非依存のセッション応答スナップショット（Fcitx5 / Windows IPC 共通）
@@ -114,11 +154,13 @@ struct SessionOutput {
     std::vector<PreeditSegment> preeditSegments;
     CandidateState              candidates;
 
-    int  charPos            = 0;
-    int  preeditCursorByte  = 0;
-    int  activeSegmentIndex  = 0;
-    bool tempAsciiMode       = false;
-    bool singleKanjiExpanded = false;
+    int               charPos             = 0;
+    int               preeditCursorByte   = 0;
+    int               activeSegmentIndex  = 0;
+    bool              tempAsciiMode       = false;
+    bool              singleKanjiExpanded = false;
+    UndoCommitRequest undoCommit;
+    bool              canUndoLastCommit   = false;
 };
 
 } // namespace mokz

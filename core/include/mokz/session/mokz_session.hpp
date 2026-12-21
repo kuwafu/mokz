@@ -46,6 +46,16 @@ public:
     void setProfile(KeymapProfile profile) noexcept;
     KeymapProfile profile() const noexcept { return profile_; }
 
+    void setCommitOnSegmentMove(bool enabled) noexcept { commitOnSegmentMove_ = enabled; }
+    bool commitOnSegmentMove() const noexcept { return commitOnSegmentMove_; }
+
+    bool canUndoLastCommit() const noexcept {
+        return lastCommit_.valid && !lastCommit_.committedText.empty();
+    }
+    void clearLastCommit() noexcept { lastCommit_.clear(); }
+    bool isFlatConvertedEdit() const noexcept { return flatConvertedEdit_; }
+    int currentGridCols() const noexcept;
+
     SessionOutput handleKeyEvent(const KeyEvent& ev);
     SessionOutput selectCandidate(int index);
     SessionOutput reconvertFocusedAsJapanese();
@@ -203,8 +213,8 @@ private:
         PredictEnterCommit,
         PredictEscape,
 
-        // ε (SEGMENT_EDITING, msime 専用隔離サブ状態)
-        EnterSegmentEditBackspace,
+        // ε (SEGMENT_EDITING, msime 専用隔離サブ状態: RevertSegmentToEdit / EnterSegmentEditDelete 用)
+        EnterFlatEditBackspace,
         EnterSegmentEditDelete,
         RevertSegmentToEdit,
         SegmentEditBackspace,
@@ -292,6 +302,36 @@ private:
         }
     };
 
+    struct LastCommitRecord {
+        bool                        valid          = false;
+        std::string                 committedText;
+        std::uint32_t               utf8Chars      = 0;
+        std::uint32_t               utf16Units     = 0;
+        SessionState                restoreState   = SessionState::ALPHA;
+        std::string                 preedit;
+        std::string                 rawInput;
+        DualInputBuffer             dualBuffer;
+        std::vector<ViterbiSegment> segments;
+        int                         focusedSegment = 0;
+        bool                        flatConverted  = false;
+        bool                        tempAscii      = false;
+
+        void clear() noexcept {
+            valid          = false;
+            committedText.clear();
+            utf8Chars      = 0;
+            utf16Units     = 0;
+            restoreState   = SessionState::ALPHA;
+            preedit.clear();
+            rawInput.clear();
+            dualBuffer.clear();
+            segments.clear();
+            focusedSegment = 0;
+            flatConverted  = false;
+            tempAscii      = false;
+        }
+    };
+
     struct ResolvedKeyAction {
         SessionCommand command            = SessionCommand::PassThrough;
         KeyId          keyId              = KeyId::Unknown;
@@ -302,8 +342,7 @@ private:
         bool consumed() const noexcept {
             return command != SessionCommand::PassThrough &&
                    command != SessionCommand::IdleEnterClearContext &&
-                   command != SessionCommand::Revert &&
-                   command != SessionCommand::Undo;
+                   command != SessionCommand::Revert;
         }
     };
 
@@ -324,7 +363,18 @@ private:
     std::string commitOnlyFirstSegment();
 
     // 状態 ε (SEGMENT_EDITING) 専用ヘルパ群
-    void enterSegmentEditingFromStage2(SegmentEditEntryMode mode = SegmentEditEntryMode::Backspace);
+    void enterFlatEditFromStage2Backspace();
+    void enterSegmentEditingFromStage2(SegmentEditEntryMode mode = SegmentEditEntryMode::Delete);
+    void saveLastCommitForUndo(const std::string& committedText,
+                               SessionState restoreState,
+                               const std::string& preedit,
+                               const std::string& rawInput,
+                               const DualInputBuffer& dualBuffer,
+                               const std::vector<ViterbiSegment>& segments,
+                               int focusedSegment,
+                               bool flatConverted,
+                               bool tempAscii);
+    SessionOutput performUndoLastCommit();
     bool isSegmentEditEmpty() const noexcept;
     bool expandFixedPrefixToEditPreedit(bool toStart);
     void discardEmptySegmentAndRebuildToBeta(int landingMode);
@@ -354,6 +404,7 @@ private:
     bool isReconvertJapaneseTriggerIndex(int idx) const noexcept;
     bool isActionTriggerIndex(int idx) const noexcept;
     int  findNormalCandidateIndex(std::string_view text) const noexcept;
+    void latchGammaGridIfExpanded() noexcept;
     bool expandSingleKanjiCandidates();
     bool reconvertFocusedSegmentAsJapanese();
     std::string_view buildForcedKanaForRangeFixed(int startChar, int endChar) const noexcept;
@@ -390,15 +441,18 @@ private:
     std::unique_ptr<EngineWorkspace> ownedWorkspace_; // workspace_ より先に宣言（初期化順序依存）
     EngineWorkspace&                 workspace_;
     FrontendCapabilities             capabilities_;
-    KeymapProfile                    profile_ = KeymapProfile::Mozc;
+    KeymapProfile                    profile_             = KeymapProfile::Mozc;
+    bool                             commitOnSegmentMove_ = false;
     RomajiConverter   romajiConverter_;
     DualInputBuffer   dualBuffer_;
     LeftContextBuffer leftContext_;
 
     SessionState state_               = SessionState::IDLE;
     bool tempAsciiMode_       = false;
+    bool flatConvertedEdit_   = false;
     bool stage1FromPending_   = false;
     bool singleKanjiExpanded_ = false;
+    bool gammaGridExpanded_   = false;
     int  charPos_             = 0;
     int  selectedIndex_       = 0;
     int  focusedSegmentIndex_ = 0;
@@ -411,6 +465,7 @@ private:
     int                         gammaBackupFocusedIndex_ = 0;
     std::vector<ViterbiSegment> gammaBackupSegments_;
     SegmentEditState            segEdit_;
+    LastCommitRecord            lastCommit_;
     std::vector<CandidateEntry> currentCandidates_;
 };
 

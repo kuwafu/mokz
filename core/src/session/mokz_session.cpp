@@ -121,7 +121,8 @@ MokzSession::MokzSession(EngineRuntime& runtime, FrontendCapabilities capabiliti
       ownedWorkspace_(std::make_unique<EngineWorkspace>()),
       workspace_(*ownedWorkspace_),
       capabilities_(capabilities.normalized()),
-      profile_(runtime.config().profile) {}
+      profile_(runtime.config().profile),
+      commitOnSegmentMove_(runtime.config().commitOnSegmentMove) {}
 
 MokzSession::MokzSession(EngineRuntime& runtime,
                          EngineWorkspace& externalWorkspace,
@@ -130,7 +131,8 @@ MokzSession::MokzSession(EngineRuntime& runtime,
       ownedWorkspace_(),
       workspace_(externalWorkspace),
       capabilities_(capabilities.normalized()),
-      profile_(runtime.config().profile) {}
+      profile_(runtime.config().profile),
+      commitOnSegmentMove_(runtime.config().commitOnSegmentMove) {}
 
 void MokzSession::setProfile(KeymapProfile profile) noexcept {
     profile_ = profile;
@@ -181,22 +183,38 @@ int MokzSession::findNormalCandidateIndex(std::string_view text) const noexcept 
     return -1;
 }
 
-bool MokzSession::isGridColumnNavigationActive() const noexcept {
-    // A-1: フロントエンド能力 (supportsGridNavigation / pageSize / maxGridCols) に基づき判定する。
-    // Fcitx5 / IBus などの 1 列リスト UI では常に false とし、Left/Right で即前後文節へ直接移行する。
-    if (!capabilities_.supportsGridNavigation || capabilities_.maxGridCols <= kSingleColumnGridMaxCols) {
-        return false;
-    }
+int MokzSession::currentGridCols() const noexcept {
     const int count = static_cast<int>(currentCandidates_.size());
-    const bool popupActive = (state_ == SessionState::GAMMA || state_ == SessionState::ETA);
-    if (!popupActive || count <= capabilities_.pageSize) {
-        return false;
+    if (count <= 0) {
+        return 0;
     }
-    if (state_ == SessionState::GAMMA && singleKanjiExpanded_) {
-        return true;
+    if (state_ == SessionState::ALPHA) {
+        return kSingleColumnGridMaxCols;
     }
-    const int sel = std::clamp(selectedIndex_, 0, count - 1);
-    return sel >= capabilities_.pageSize;
+    if (state_ != SessionState::GAMMA && state_ != SessionState::ETA) {
+        return 0;
+    }
+    const bool forceExpanded =
+        (state_ == SessionState::GAMMA && (singleKanjiExpanded_ || gammaGridExpanded_));
+    return computeCandidateGridCols(
+        count, selectedIndex_, capabilities_.pageSize, capabilities_, forceExpanded);
+}
+
+void MokzSession::latchGammaGridIfExpanded() noexcept {
+    if (commitOnSegmentMove_ &&
+        state_ == SessionState::GAMMA &&
+        !gammaGridExpanded_ &&
+        capabilities_.supportsGridNavigation &&
+        capabilities_.maxGridCols > kSingleColumnGridMaxCols &&
+        static_cast<int>(currentCandidates_.size()) > capabilities_.pageSize &&
+        selectedIndex_ >= capabilities_.pageSize) {
+        gammaGridExpanded_ = true;
+    }
+}
+
+bool MokzSession::isGridColumnNavigationActive() const noexcept {
+    // A-1: core 単一算出の currentGridCols() をそのまま参照し、判定と描画の食い違いを根絶する。
+    return currentGridCols() >= 2;
 }
 
 bool MokzSession::expandSingleKanjiCandidates() {
@@ -497,7 +515,7 @@ std::string MokzSession::makeRawInputtingDisplayText() const {
 
 IntentEvaluation MokzSession::evaluateCurrentIntent() const {
     const std::string rawDisplay = makeRawInputtingDisplayText();
-    if (state_ != SessionState::ALPHA || tempAsciiMode_) {
+    if (state_ != SessionState::ALPHA || tempAsciiMode_ || flatConvertedEdit_) {
         IntentEvaluation res{};
         res.displayText = rawDisplay;
         return res;
@@ -761,6 +779,7 @@ SessionOutput MokzSession::snapshot(bool consumed, std::string committedText) co
     out.committedText       = std::move(committedText);
     out.tempAsciiMode       = tempAsciiMode_;
     out.singleKanjiExpanded = (state_ == SessionState::GAMMA) && singleKanjiExpanded_;
+    out.canUndoLastCommit   = canUndoLastCommit();
 
     const std::string& pending = romajiConverter_.pending();
 
@@ -863,6 +882,7 @@ SessionOutput MokzSession::snapshot(bool consumed, std::string committedText) co
         out.candidates.visible       = true;
         out.candidates.selectedIndex = std::clamp(
             selectedIndex_, 0, static_cast<int>(currentCandidates_.size()) - 1);
+        out.candidates.gridCols      = currentGridCols();
         out.candidates.items.reserve(currentCandidates_.size());
         out.candidates.itemKinds.reserve(currentCandidates_.size());
         for (const auto& entry : currentCandidates_) {
@@ -872,12 +892,18 @@ SessionOutput MokzSession::snapshot(bool consumed, std::string committedText) co
     } else {
         out.candidates.visible       = false;
         out.candidates.selectedIndex = 0;
+        out.candidates.gridCols      = 0;
     }
 
     return out;
 }
 
 void MokzSession::updateInputtingSuggestions() {
+    if (flatConvertedEdit_) {
+        currentCandidates_.clear();
+        selectedIndex_ = 0;
+        return;
+    }
     const std::string display = makeInputtingDisplayText();
     if (display.empty()) {
         currentCandidates_.clear();
@@ -938,6 +964,7 @@ void MokzSession::clearGammaTransientState() noexcept {
     currentCandidates_.clear();
     selectedIndex_       = 0;
     singleKanjiExpanded_ = false;
+    gammaGridExpanded_   = false;
     preSingleKanjiWord_.clear();
 }
 
@@ -1016,6 +1043,7 @@ void MokzSession::enterGammaPopup() {
     }
     targetSeg.candidateIndex = selectedIndex_;
     state_                   = SessionState::GAMMA;
+    latchGammaGridIfExpanded();
 }
 
 void MokzSession::moveGammaCandidateByColumnOrPage(bool moveRight) {
@@ -1028,6 +1056,7 @@ void MokzSession::moveGammaCandidateByColumnOrPage(bool moveRight) {
             applySelectedCandidateToFocused();
         }
         state_ = SessionState::GAMMA;
+        latchGammaGridIfExpanded();
     } else {
         clearGammaTransientState();
         state_ = SessionState::BETA;
@@ -1035,10 +1064,10 @@ void MokzSession::moveGammaCandidateByColumnOrPage(bool moveRight) {
 }
 
 bool MokzSession::tryMoveGammaGridColumn(bool moveRight) {
-    // Issue #29 / A-1: フロントエンドが複数列グリッドをサポートし実際に展開中である場合に限り
-    // グリッド内の左右列移動を行う。1列リスト時および左端列での Left / 右端列での Right は false を返し、
-    // 呼び出し側で選択候補反映＋前／次文節への直接移行 (γ -> β) を行う。
-    if (!isGridColumnNavigationActive()) {
+    // Issue #29 / A-1: core 単一算出の currentGridCols() が 2 列以上のときのみグリッド列移動を行う。
+    // commit_on_segment_move == true 時は誤確定を防ぐため、端列でもグリッド内に留まる。
+    const int cols = currentGridCols();
+    if (cols < 2) {
         return false;
     }
     const int count = static_cast<int>(currentCandidates_.size());
@@ -1050,19 +1079,17 @@ bool MokzSession::tryMoveGammaGridColumn(bool moveRight) {
     const int gridIndex  = sel / gridCap;
     const int gridStart  = gridIndex * gridCap;
     const int gridEnd    = std::min(gridStart + gridCap, count);
-    const int pageCount  = gridEnd - gridStart;
-    const int cols       = std::min(maxCols, (pageCount + rowsPerCol - 1) / rowsPerCol);
     const int localSel   = sel - gridStart;
     const int activeCol  = localSel / rowsPerCol;
 
     if (moveRight) {
         if (activeCol + 1 >= cols) {
-            return false;
+            return commitOnSegmentMove_;
         }
         selectedIndex_ = std::min(sel + rowsPerCol, gridEnd - 1);
     } else {
         if (activeCol <= 0) {
-            return false;
+            return commitOnSegmentMove_;
         }
         selectedIndex_ = std::max(sel - rowsPerCol, gridStart);
     }
@@ -1072,6 +1099,7 @@ bool MokzSession::tryMoveGammaGridColumn(bool moveRight) {
     }
     if (!currentCandidates_.empty()) {
         state_ = SessionState::GAMMA;
+        latchGammaGridIfExpanded();
     } else {
         clearGammaTransientState();
         state_ = SessionState::BETA;
@@ -1154,6 +1182,112 @@ void MokzSession::discardEmptySegmentAndRebuildToBeta(int landingMode) {
     clearGammaTransientState();
     segEdit_.clear();
     state_ = SessionState::BETA;
+}
+
+void MokzSession::enterFlatEditFromStage2Backspace() {
+    // B2 フラット編集 (msime の β + BS):
+    // ε (1 文節閉じ込め・0 文字待機壁) へ入らず、確定前全文を漢字混じりのまま 1 本のフラットバッファへ展開し、
+    // 末尾 1 文字を削除してキャレット末尾で ALPHA へ遷移する。
+    // 以後の BS は文節境界を突き抜けて全消し (IDLE) まで連続削除できる。
+    // flatConvertedEdit_ = true により、漢字混じりバッファの不正学習と不要な予測ポップアップを防止する。
+    std::string flattened = makeDisplayedTextForCommit();
+    KanaUtils::popBackUtf8(flattened);
+
+    currentSegments_.clear();
+    clearGammaTransientState();
+    focusedSegmentIndex_ = 0;
+    stage1FromPending_   = false;
+    segEdit_.clear();
+    romajiConverter_.clear();
+    tempAsciiMode_ = false;
+    rawInput_.clear();
+
+    if (flattened.empty()) {
+        resetInternal();
+        return;
+    }
+
+    currentPreedit_    = truncatePreeditToLimit(flattened);
+    dualBuffer_.assignPlainText(currentPreedit_);
+    charPos_           = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
+    flatConvertedEdit_ = true;
+    state_             = SessionState::ALPHA;
+}
+
+void MokzSession::saveLastCommitForUndo(const std::string& committedText,
+                                        SessionState restoreState,
+                                        const std::string& preedit,
+                                        const std::string& rawInput,
+                                        const DualInputBuffer& dualBuffer,
+                                        const std::vector<ViterbiSegment>& segments,
+                                        int focusedSegment,
+                                        bool flatConverted,
+                                        bool tempAscii) {
+    lastCommit_.clear();
+    if (committedText.empty()) {
+        return;
+    }
+    const size_t u8Chars  = KanaUtils::countUtf8Chars(committedText);
+    const size_t u16Units = KanaUtils::countUtf16CodeUnits(committedText);
+    if (u8Chars == 0u || u16Units == 0u ||
+        u8Chars > static_cast<size_t>(std::numeric_limits<std::uint32_t>::max()) ||
+        u16Units > static_cast<size_t>(std::numeric_limits<std::uint32_t>::max())) {
+        return;
+    }
+    lastCommit_.valid          = true;
+    lastCommit_.committedText  = committedText;
+    lastCommit_.utf8Chars      = static_cast<std::uint32_t>(u8Chars);
+    lastCommit_.utf16Units     = static_cast<std::uint32_t>(u16Units);
+    lastCommit_.restoreState   = restoreState;
+    lastCommit_.preedit        = preedit;
+    lastCommit_.rawInput       = rawInput;
+    lastCommit_.dualBuffer     = dualBuffer;
+    lastCommit_.segments       = segments;
+    lastCommit_.focusedSegment = focusedSegment;
+    lastCommit_.flatConverted  = flatConverted;
+    lastCommit_.tempAscii      = tempAscii;
+}
+
+SessionOutput MokzSession::performUndoLastCommit() {
+    if (!canUndoLastCommit()) {
+        return snapshot(false);
+    }
+
+    LastCommitRecord rec = std::move(lastCommit_);
+    lastCommit_.clear();
+
+    currentPreedit_ = truncatePreeditToLimit(rec.preedit);
+    rawInput_       = std::move(rec.rawInput);
+    dualBuffer_     = std::move(rec.dualBuffer);
+    if (dualBuffer_.kanaCharCount() != KanaUtils::countUtf8Chars(currentPreedit_)) {
+        dualBuffer_.assignPlainText(currentPreedit_);
+    }
+    romajiConverter_.clear();
+    clearGammaTransientState();
+    segEdit_.clear();
+    stage1FromPending_ = false;
+    flatConvertedEdit_ = rec.flatConverted;
+    tempAsciiMode_     = rec.tempAscii;
+
+    if (rec.restoreState == SessionState::BETA && !rec.segments.empty()) {
+        currentSegments_     = std::move(rec.segments);
+        focusedSegmentIndex_ = std::clamp(
+            rec.focusedSegment, 0, static_cast<int>(currentSegments_.size()) - 1);
+        charPos_ = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
+        state_   = SessionState::BETA;
+    } else {
+        currentSegments_.clear();
+        focusedSegmentIndex_ = 0;
+        charPos_             = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
+        state_               = currentPreedit_.empty() ? SessionState::IDLE : SessionState::ALPHA;
+    }
+
+    SessionOutput out           = snapshot(true);
+    out.undoCommit.active       = true;
+    out.undoCommit.utf8Chars    = rec.utf8Chars;
+    out.undoCommit.utf16Units   = rec.utf16Units;
+    out.undoCommit.expectedText = std::move(rec.committedText);
+    return out;
 }
 
 void MokzSession::enterSegmentEditingFromStage2(SegmentEditEntryMode mode) {
@@ -1645,6 +1779,8 @@ std::string MokzSession::commitSegmentEditing() {
     }
 
     leftContext_.appendCommitted(commitStr, &runtime_.stage1());
+    saveLastCommitForUndo(
+        commitStr, SessionState::ALPHA, commitStr, "", DualInputBuffer{}, {}, 0, true, false);
     resetInternal();
     return commitStr;
 }
@@ -1900,11 +2036,14 @@ std::string MokzSession::commitOnlyFirstSegment() {
     const ViterbiSegment seg0 = currentSegments_[0];
     const std::string commitStr = seg0.word;
 
-    if (!seg0.stemYomi.empty() && !seg0.suffixWord.empty() && seg0.word.size() > seg0.suffixWord.size()) {
-        const std::string stemWord = seg0.word.substr(0, seg0.word.size() - seg0.suffixWord.size());
-        runtime_.history().recordCommit(seg0.stemYomi, stemWord);
-    } else {
-        runtime_.history().recordCommit(seg0.yomi, seg0.word);
+    lastCommit_.clear();
+    if (!flatConvertedEdit_) {
+        if (!seg0.stemYomi.empty() && !seg0.suffixWord.empty() && seg0.word.size() > seg0.suffixWord.size()) {
+            const std::string stemWord = seg0.word.substr(0, seg0.word.size() - seg0.suffixWord.size());
+            runtime_.history().recordCommit(seg0.stemYomi, stemWord);
+        } else {
+            runtime_.history().recordCommit(seg0.yomi, seg0.word);
+        }
     }
     leftContext_.appendCommitted(commitStr, &runtime_.stage1());
 
@@ -2100,6 +2239,7 @@ void MokzSession::resetInternal() {
     focusedSegmentIndex_ = 0;
     charPos_             = 0;
     tempAsciiMode_       = false;
+    flatConvertedEdit_   = false;
     stage1FromPending_   = false;
     segEdit_.clear();
     state_               = SessionState::IDLE;
@@ -2223,10 +2363,13 @@ std::string MokzSession::commitStage1Selection() {
                           !currentCandidates_[static_cast<size_t>(selectedIndex_)].isAction())
                              ? currentCandidates_[static_cast<size_t>(selectedIndex_)].text
                              : yomi;
-    if (!wasPending) {
+    if (!wasPending && !flatConvertedEdit_) {
         runtime_.history().recordCommit(yomi, chosen);
     }
     leftContext_.appendCommitted(chosen, &runtime_.stage1());
+    saveLastCommitForUndo(
+        chosen, SessionState::ALPHA, currentPreedit_, rawInput_, dualBuffer_,
+        {}, 0, flatConvertedEdit_, tempAsciiMode_);
     resetInternal();
     return chosen;
 }
@@ -2245,6 +2388,7 @@ std::string MokzSession::commitCurrentSelection() {
                                    : currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].word;
 
     auto learnSegment = [&](const ViterbiSegment& seg) {
+        if (flatConvertedEdit_) return;
         if (!seg.stemYomi.empty() && !seg.suffixWord.empty() && seg.word.size() > seg.suffixWord.size()) {
             const std::string stemWord = seg.word.substr(0, seg.word.size() - seg.suffixWord.size());
             runtime_.history().recordCommit(seg.stemYomi, stemWord);
@@ -2254,8 +2398,15 @@ std::string MokzSession::commitCurrentSelection() {
     };
 
     if (state_ == SessionState::GAMMA && isCurrentSelectionWhole() && currentSegments_.size() == 1) {
-        runtime_.history().recordCommit(currentPreedit_, chosen);
+        if (!flatConvertedEdit_) {
+            runtime_.history().recordCommit(currentPreedit_, chosen);
+        }
         leftContext_.appendCommitted(chosen, &runtime_.stage1());
+        std::vector<ViterbiSegment> savedSegs = currentSegments_;
+        savedSegs[0].word = chosen;
+        saveLastCommitForUndo(
+            chosen, SessionState::BETA, currentPreedit_, rawInput_, dualBuffer_,
+            savedSegs, 0, flatConvertedEdit_, false);
         resetInternal();
         return chosen;
     }
@@ -2268,6 +2419,9 @@ std::string MokzSession::commitCurrentSelection() {
         learnSegment(seg);
     }
     leftContext_.appendCommitted(commitStr, &runtime_.stage1());
+    saveLastCommitForUndo(
+        commitStr, SessionState::BETA, currentPreedit_, rawInput_, dualBuffer_,
+        currentSegments_, focusedSegmentIndex_, flatConvertedEdit_, false);
     resetInternal();
     return commitStr;
 }
@@ -2306,12 +2460,14 @@ SessionOutput MokzSession::selectCandidate(int index) {
 SessionOutput MokzSession::commitOnDeactivate() {
     std::string committed = makeDisplayedTextForCommit();
     resetInternal();
+    lastCommit_.clear();
     leftContext_.clear();
     return snapshot(!committed.empty(), std::move(committed));
 }
 
 SessionOutput MokzSession::reset() {
     resetInternal();
+    lastCommit_.clear();
     leftContext_.clear();
     return snapshot(false);
 }
@@ -2592,7 +2748,7 @@ MokzSession::SessionCommand MokzSession::lookupCommand(KeymapProfile profile,
     static_assert([&]() constexpr {
         for (const auto& row : kMozcTable) {
             for (const C cmd : row) {
-                if (cmd == C::EnterSegmentEditBackspace ||
+                if (cmd == C::EnterFlatEditBackspace ||
                     cmd == C::EnterSegmentEditDelete ||
                     cmd == C::RevertSegmentToEdit ||
                     cmd == C::SegmentEditBackspace ||
@@ -2630,7 +2786,7 @@ MokzSession::SessionCommand MokzSession::lookupCommand(KeymapProfile profile,
         // BETA
         set(S::BETA, K::Escape,         C::RevertSegmentToEdit);
         set(S::BETA, K::CtrlZ,          C::PassThrough);
-        set(S::BETA, K::BackSpace,      C::EnterSegmentEditBackspace);
+        set(S::BETA, K::BackSpace,      C::EnterFlatEditBackspace);
         set(S::BETA, K::CtrlBackSpace,  C::RevertSegmentToEdit);
         set(S::BETA, K::ShiftBackSpace, C::RevertSegmentToEdit);
         set(S::BETA, K::Delete,         C::EnterSegmentEditDelete);
@@ -2774,6 +2930,9 @@ MokzSession::ResolvedKeyAction MokzSession::resolveKeyAction(const KeyEvent& ev)
     case SessionCommand::CandidateFirst:
     case SessionCommand::CandidateLast:
         if (!hasCandidates) res.command = SessionCommand::PassThrough;
+        break;
+    case SessionCommand::Undo:
+        if (!canUndoLastCommit()) res.command = SessionCommand::PassThrough;
         break;
     default:
         break;
@@ -2980,6 +3139,9 @@ SessionOutput MokzSession::handleTempAsciiKey(const KeyEvent& ev, const Resolved
         flushPendingAtCursor();
         std::string commitStr = currentPreedit_;
         leftContext_.appendCommitted(commitStr, &runtime_.stage1());
+        saveLastCommitForUndo(
+            commitStr, SessionState::ALPHA, currentPreedit_, rawInput_, dualBuffer_,
+            {}, 0, flatConvertedEdit_, true);
         resetInternal();
         return snapshot(true, std::move(commitStr));
     }
@@ -3137,6 +3299,9 @@ SessionOutput MokzSession::handleInputtingKey(const KeyEvent& ev, const Resolved
     }
 
     case SessionCommand::EnterPredictTab:
+        if (flatConvertedEdit_) {
+            return snapshot(true);
+        }
         tempAsciiMode_     = false;
         stage1FromPending_ = !romajiConverter_.pending().empty() && romajiConverter_.pending() != "n";
         if (currentCandidates_.empty()) {
@@ -3169,6 +3334,7 @@ SessionOutput MokzSession::handleInputtingKey(const KeyEvent& ev, const Resolved
 
     case SessionCommand::InsertSpace:
     case SessionCommand::InsertAltSpace: {
+        lastCommit_.clear();
         std::string spaceStr = (action.command == SessionCommand::InsertAltSpace)
                                    ? std::string(" ")
                                    : std::string("\xE3\x80\x80");
@@ -3188,13 +3354,21 @@ SessionOutput MokzSession::handleInputtingKey(const KeyEvent& ev, const Resolved
             !intentEval.displayText.empty()) {
             std::string commitStr = intentEval.displayText;
             leftContext_.appendCommitted(commitStr, &runtime_.stage1());
+            saveLastCommitForUndo(
+                commitStr, SessionState::ALPHA, currentPreedit_, rawInput_, dualBuffer_,
+                {}, 0, flatConvertedEdit_, false);
             resetInternal();
             return snapshot(true, std::move(commitStr));
         }
         flushPendingAtCursor();
         std::string commitStr = currentPreedit_;
-        runtime_.history().recordCommit(commitStr, commitStr);
+        if (!flatConvertedEdit_) {
+            runtime_.history().recordCommit(commitStr, commitStr);
+        }
         leftContext_.appendCommitted(commitStr, &runtime_.stage1());
+        saveLastCommitForUndo(
+            commitStr, SessionState::ALPHA, currentPreedit_, rawInput_, dualBuffer_,
+            {}, 0, flatConvertedEdit_, false);
         resetInternal();
         return snapshot(true, std::move(commitStr));
     }
@@ -3294,6 +3468,7 @@ SessionOutput MokzSession::handleStage1Key(const KeyEvent& ev, const ResolvedKey
         std::string committed = makeDisplayedTextForCommit();
         KanaUtils::popBackUtf8(committed);
         leftContext_.appendCommitted(committed, &runtime_.stage1());
+        lastCommit_.clear();
         resetInternal();
         return snapshot(true, std::move(committed));
     }
@@ -3335,6 +3510,7 @@ SessionOutput MokzSession::handleStage1Key(const KeyEvent& ev, const ResolvedKey
 
     case SessionCommand::CommitAndInsertChar: {
         std::string committed = commitStage1Selection();
+        lastCommit_.clear();
         rawInput_ += ev.ascii;
         auto res = romajiConverter_.feedWithUnits(ev.ascii);
         if (!res.units.empty()) {
@@ -3371,6 +3547,7 @@ void MokzSession::resizeFocusedSegmentInStage2(bool expand) {
 
     const bool keepGamma = (state_ == SessionState::GAMMA);
     singleKanjiExpanded_ = false;
+    gammaGridExpanded_   = false;
     preSingleKanjiWord_.clear();
 
     seg.endChar       = newEnd;
@@ -3533,6 +3710,7 @@ SessionOutput MokzSession::handleStage2Key(const KeyEvent& ev, const ResolvedKey
             }
             selectedIndex_ = targetIdx;
             applySelectedCandidateToFocused();
+            latchGammaGridIfExpanded();
         }
         return snapshot(true);
     }
@@ -3547,8 +3725,8 @@ SessionOutput MokzSession::handleStage2Key(const KeyEvent& ev, const ResolvedKey
         }
         return snapshot(true);
 
-    case SessionCommand::EnterSegmentEditBackspace:
-        enterSegmentEditingFromStage2(SegmentEditEntryMode::Backspace);
+    case SessionCommand::EnterFlatEditBackspace:
+        enterFlatEditFromStage2Backspace();
         return snapshot(true);
 
     case SessionCommand::EnterSegmentEditDelete:
@@ -3575,11 +3753,20 @@ SessionOutput MokzSession::handleStage2Key(const KeyEvent& ev, const ResolvedKey
         if (state_ == SessionState::GAMMA && tryMoveGammaGridColumn(isRight)) {
             return snapshot(true);
         }
+        if (commitOnSegmentMove_) {
+            if (isRight) {
+                return snapshot(true, commitOnlyFirstSegment());
+            }
+            return snapshot(true);
+        }
         moveSegmentFocusFromStage2(isRight ? 1 : -1);
         return snapshot(true);
     }
 
     case SessionCommand::SegmentFocusFirst:
+        if (commitOnSegmentMove_) {
+            return snapshot(true);
+        }
         moveSegmentFocusTo(0);
         return snapshot(true);
 
@@ -3596,6 +3783,7 @@ SessionOutput MokzSession::handleStage2Key(const KeyEvent& ev, const ResolvedKey
             if (!isActionTriggerIndex(selectedIndex_)) {
                 applySelectedCandidateToFocused();
             }
+            latchGammaGridIfExpanded();
         }
         return snapshot(true);
 
@@ -3613,6 +3801,7 @@ SessionOutput MokzSession::handleStage2Key(const KeyEvent& ev, const ResolvedKey
                 if (!isActionTriggerIndex(selectedIndex_)) {
                     applySelectedCandidateToFocused();
                 }
+                latchGammaGridIfExpanded();
             }
         }
         return snapshot(true);
@@ -3658,6 +3847,7 @@ SessionOutput MokzSession::handleStage2Key(const KeyEvent& ev, const ResolvedKey
 
     case SessionCommand::CommitAndInsertChar: {
         std::string committed = commitCurrentSelection();
+        lastCommit_.clear();
         rawInput_ += ev.ascii;
         auto res = romajiConverter_.feedWithUnits(ev.ascii);
         if (!res.units.empty()) {
@@ -3928,6 +4118,12 @@ SessionOutput MokzSession::handleSegmentEditingKey(const KeyEvent& ev, const Res
 
 SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
     const ResolvedKeyAction action = resolveKeyAction(ev);
+    if (state_ == SessionState::IDLE && action.command == SessionCommand::Undo) {
+        return performUndoLastCommit();
+    }
+    if (state_ == SessionState::IDLE && action.keyId != KeyId::Unknown) {
+        lastCommit_.clear();
+    }
     switch (action.command) {
     case SessionCommand::PassThrough:
     case SessionCommand::Revert:
