@@ -535,6 +535,154 @@ MOKZ_TEST(Phase3EpsilonZeroCharWaitEscapeAndFixedPrefixExpand) {
         }
     }
 
+    // 7. 回帰: 3 文節 (今日は | 良い | 天気) の中間/先頭を 0 文字化して脱出した後も
+    //    rightSegments の startChar / endChar が二重加算されず、再選択・伸縮・文字種変換が破綻しないこと
+    {
+        const std::vector<mokz::KeyEvent> exitKeys = {
+            specialKey(mokz::KeyCode::Left),
+            specialKey(mokz::KeyCode::Right),
+            specialKey(mokz::KeyCode::Space),
+            specialKey(mokz::KeyCode::F6),
+            specialKey(mokz::KeyCode::F7),
+            specialKey(mokz::KeyCode::F8),
+            specialKey(mokz::KeyCode::F9),
+            specialKey(mokz::KeyCode::F10),
+        };
+        for (const auto& exitEv : exitKeys) {
+            (void)enterMiddleZeroChar();
+            auto exited = sendChecked(exitEv);
+            EXPECT_EQ(session.state(), mokz::SessionState::BETA);
+            EXPECT_EQ(exited.preeditSegments.size(), size_t{2});
+            if (exitEv.code == mokz::KeyCode::Left) {
+                EXPECT_EQ(exited.activeSegmentIndex, 0);
+                // 右文節 ("天気") へ移動して境界整合を検証
+                exited = sendChecked(specialKey(mokz::KeyCode::Right));
+            }
+            EXPECT_EQ(exited.activeSegmentIndex, 1);
+            EXPECT_EQ(exited.charPos, static_cast<int>(mokz::KanaUtils::countUtf8Chars(joinPreedit(exited))));
+            EXPECT_EQ(exited.preeditCursorByte, static_cast<int>(joinPreedit(exited).size()));
+
+            // F9 / F10 は "てんき" のローマ字/全角英数表現になるため、伸縮テストはかな系脱出で確認
+            if (exitEv.code != mokz::KeyCode::F9 && exitEv.code != mokz::KeyCode::F10) {
+                // Shift+Left で "天気"(yomi "てんき": [4,7)) を 1 文字縮小 -> [4,6) + [6,7)("き") へ分割できること
+                auto shrunk = sendChecked(specialKey(mokz::KeyCode::Left, mokz::KeyMod_Shift));
+                EXPECT_EQ(session.state(), mokz::SessionState::BETA);
+                EXPECT_EQ(shrunk.preeditSegments.size(), size_t{3});
+                EXPECT_EQ(shrunk.preeditSegments[0].text, std::string("今日は"));
+                EXPECT_EQ(shrunk.preeditSegments[2].text, std::string("き"));
+                EXPECT_EQ(shrunk.charPos, static_cast<int>(mokz::KanaUtils::countUtf8Chars(joinPreedit(shrunk))));
+                EXPECT_EQ(shrunk.preeditCursorByte, static_cast<int>(joinPreedit(shrunk).size()));
+            }
+
+            // γ 再選択で右文節候補 ("転機") が引けること（startChar/endChar 破損時は空になる）
+            if (exitEv.code != mokz::KeyCode::F9 && exitEv.code != mokz::KeyCode::F10) {
+                // 縮小後を戻して再選択
+                auto restored = sendChecked(specialKey(mokz::KeyCode::Right, mokz::KeyMod_Shift));
+                EXPECT_EQ(restored.preeditSegments.size(), size_t{2});
+            }
+            auto gamma = sendChecked(specialKey(mokz::KeyCode::Space));
+            EXPECT_EQ(session.state(), mokz::SessionState::GAMMA);
+            EXPECT_TRUE(gamma.candidates.visible);
+            EXPECT_TRUE(std::find(gamma.candidates.items.begin(),
+                                  gamma.candidates.items.end(),
+                                  "転機") != gamma.candidates.items.end());
+        }
+
+        // 非空 ε + F7 (handleFnKey 経路) でも rightSegments が二重加算されないこと
+        {
+            session.reset();
+            for (char c : std::string("kyouhaiitenki")) (void)sendChecked(asciiKey(c));
+            (void)sendChecked(specialKey(mokz::KeyCode::Space)); // ["今日は", "良い", "天気"]
+            (void)sendChecked(specialKey(mokz::KeyCode::Right)); // seg 1: "良い"
+            (void)sendChecked(specialKey(mokz::KeyCode::BackSpace)); // ε: fixedPrefix="良", remaining="い"
+            auto fn = sendChecked(specialKey(mokz::KeyCode::F7)); // β: ["今日は", "イ", "天気"]
+            EXPECT_EQ(session.state(), mokz::SessionState::BETA);
+            EXPECT_EQ(fn.preeditSegments.size(), size_t{3});
+            EXPECT_EQ(fn.preeditSegments[1].text, std::string("イ"));
+            EXPECT_EQ(fn.preeditSegments[2].text, std::string("天気"));
+            auto mv = sendChecked(specialKey(mokz::KeyCode::Right));
+            EXPECT_EQ(mv.activeSegmentIndex, 2);
+            auto shrunk = sendChecked(specialKey(mokz::KeyCode::Left, mokz::KeyMod_Shift));
+            EXPECT_EQ(shrunk.preeditSegments.size(), size_t{4});
+            EXPECT_EQ(shrunk.preeditSegments[3].text, std::string("き"));
+        }
+
+        // 先頭文節 ("今日は") を 0 文字化して → 脱出した場合も後続 ("良い" / "天気") の境界が壊れないこと
+        {
+            session.reset();
+            for (char c : std::string("kyouhaiitenki")) (void)sendChecked(asciiKey(c));
+            (void)sendChecked(specialKey(mokz::KeyCode::Space)); // ["今日は", "良い", "天気"]
+            (void)sendChecked(specialKey(mokz::KeyCode::BackSpace)); // "今日"
+            (void)sendChecked(specialKey(mokz::KeyCode::BackSpace)); // "今"
+            auto z0 = sendChecked(specialKey(mokz::KeyCode::BackSpace)); // ""
+            EXPECT_EQ(session.state(), mokz::SessionState::EPSILON);
+            EXPECT_EQ(z0.preeditSegments[0].text, std::string(""));
+            auto ex0 = sendChecked(specialKey(mokz::KeyCode::Right));
+            EXPECT_EQ(session.state(), mokz::SessionState::BETA);
+            EXPECT_EQ(ex0.preeditSegments.size(), size_t{2});
+            EXPECT_EQ(ex0.activeSegmentIndex, 0);
+            EXPECT_EQ(ex0.preeditSegments[0].text, std::string("良い"));
+            EXPECT_EQ(ex0.preeditSegments[1].text, std::string("天気"));
+            // seg 0 ("良い") を 1 文字縮小 -> "い" + "いてんき" 系で境界が保たれること
+            auto sh0 = sendChecked(specialKey(mokz::KeyCode::Left, mokz::KeyMod_Shift));
+            EXPECT_EQ(sh0.preeditSegments[0].text, std::string("い"));
+            auto mv1 = sendChecked(specialKey(mokz::KeyCode::Right));
+            EXPECT_EQ(mv1.activeSegmentIndex, 1);
+        }
+    }
+
+    // 8. 回帰: 0 文字待機 ε（および非空 fixedPrefix 末尾）で pending ローマ字 ('n' / 'sh') を入力した際、
+    //    charPos / preeditCursorByte が pending の末尾を指すこと
+    {
+        // 中間 0 文字待機 ε: "今日は" (3 chars / 9 bytes) | [] | "天気"
+        (void)enterMiddleZeroChar();
+        auto pn = sendChecked(asciiKey('n'));
+        EXPECT_EQ(session.state(), mokz::SessionState::EPSILON);
+        EXPECT_EQ(pn.preeditSegments[1].text, std::string("n"));
+        EXPECT_EQ(pn.charPos, 4);
+        EXPECT_EQ(pn.preeditCursorByte, 10);
+        // BS で pending を消すと 0 文字待機位置 (3 / 9) に戻る
+        auto cleared = sendChecked(specialKey(mokz::KeyCode::BackSpace));
+        EXPECT_EQ(session.state(), mokz::SessionState::EPSILON);
+        EXPECT_EQ(cleared.preeditSegments[1].text, std::string(""));
+        EXPECT_EQ(cleared.charPos, 3);
+        EXPECT_EQ(cleared.preeditCursorByte, 9);
+        // 複数バイト ASCII pending ("sh") でも末尾を指すこと
+        (void)sendChecked(asciiKey('s'));
+        auto psh = sendChecked(asciiKey('h'));
+        EXPECT_EQ(psh.preeditSegments[1].text, std::string("sh"));
+        EXPECT_EQ(psh.charPos, 5);
+        EXPECT_EQ(psh.preeditCursorByte, 11);
+
+        // 非空 fixedPrefix 末尾: "今日は" (3/9) | ["良"(1/3)] | "天気" + 'n' -> 5 / 13
+        session.reset();
+        for (char c : std::string("kyouhaiitenki")) (void)sendChecked(asciiKey(c));
+        (void)sendChecked(specialKey(mokz::KeyCode::Space));
+        (void)sendChecked(specialKey(mokz::KeyCode::Right));
+        auto fp = sendChecked(specialKey(mokz::KeyCode::BackSpace)); // "良"
+        EXPECT_EQ(fp.charPos, 4);
+        EXPECT_EQ(fp.preeditCursorByte, 12);
+        auto fpn = sendChecked(asciiKey('n'));
+        EXPECT_EQ(fpn.preeditSegments[1].text, std::string("良n"));
+        EXPECT_EQ(fpn.charPos, 5);
+        EXPECT_EQ(fpn.preeditCursorByte, 13);
+
+        // 末尾文節 0 文字待機 ε: "今日は" (3/9) | "良い" (2/6) | [] + 'n' -> 6 / 16
+        session.reset();
+        for (char c : std::string("kyouhaiitenki")) (void)sendChecked(asciiKey(c));
+        (void)sendChecked(specialKey(mokz::KeyCode::Space));
+        (void)sendChecked(specialKey(mokz::KeyCode::Right));
+        (void)sendChecked(specialKey(mokz::KeyCode::Right));
+        (void)sendChecked(specialKey(mokz::KeyCode::BackSpace));
+        auto tailZero = sendChecked(specialKey(mokz::KeyCode::BackSpace));
+        EXPECT_EQ(tailZero.charPos, 5);
+        EXPECT_EQ(tailZero.preeditCursorByte, 15);
+        auto tailN = sendChecked(asciiKey('n'));
+        EXPECT_EQ(tailN.preeditSegments[2].text, std::string("n"));
+        EXPECT_EQ(tailN.charPos, 6);
+        EXPECT_EQ(tailN.preeditCursorByte, 16);
+    }
+
     std::filesystem::remove_all(synthDir, ec);
 }
 

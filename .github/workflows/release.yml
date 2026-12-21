@@ -306,71 +306,68 @@ jobs:
 
           | 対象環境 | ダウンロードファイル | 内容 |
           | --- | --- | --- |
-          | **Windows 10 / 11 (x64)** | `mokz-v__VERSION__-windows-x64.zip` | x64/x86 TSF DLL + `mokz_server.exe` + 全辞書・v2 モデル同梱（展開後 `install.bat`） |
-          | **Linux 汎用 (Fedora / Ubuntu / Arch / x86_64)** | `mokz-v__VERSION__-x86_64.tar.gz` | Fcitx5 (`libmokz.so`) + IBus (`ibus-engine-mokz`, `mokz.xml`) + 全辞書・v2 モデル同梱（`sudo ./install.sh`） |
-          | **Ubuntu / Debian 系 (amd64)** | `mokz___VERSION___amd64.deb` | Fcitx5 + IBus + 全辞書・v2 モデル同梱（`sudo apt install ./mokz___VERSION___amd64.deb`） |
+          | **Windows 10 / 11 (x64)** | `mokz-v__VERSION__-windows-x64.zip` | x64/x86 TSF DLL + `mokz_server.exe` + `mokz.exe` + `configure.bat` / `configure.ps1` + 全辞書・v2 モデル同梱（展開後 `install.bat`） |
+          | **Linux 汎用 (Fedora / Ubuntu / Arch / x86_64)** | `mokz-v__VERSION__-x86_64.tar.gz` | Fcitx5 (`libmokz.so`) + IBus (`ibus-engine-mokz`, `mokz.xml`) + `mokz` CLI + 全辞書・v2 モデル同梱（`sudo ./install.sh`） |
+          | **Ubuntu / Debian 系 (amd64)** | `mokz___VERSION___amd64.deb` | Fcitx5 + IBus + `mokz` CLI + 全辞書・v2 モデル同梱（`sudo apt install ./mokz___VERSION___amd64.deb`） |
           | **Linux ソースコード版** | `mokz-v__VERSION__-source.tar.gz` | ソース一式 + `marisa-trie` + 全辞書・v2 モデル同梱（`sudo ./build_and_install.sh`） |
           | **チェックサム** | `SHA256SUMS.txt` | 全配布パッケージの SHA-256 チェックサム |
 
           ---
 
-          ### 再構築概要（v1 ベースライン → 第1〜9段）
+          ### 概要（__TAG__）
 
-          1. **第1段（Windows TSF 安定化）**: 非同期 `EditSession` 厳密 FIFO 直列化キュー（`edit_session_queue.hpp`）による確定直後打鍵の文字順逆転防止、およびハイフン長音フォールバック修正。
-          2. **第2段（厳選英語辞書 `en_dict.bin` / 483.6 KiB）**: 日本語一般語との衝突を排除したキュレーション英単語・IT 固有名詞 Trie をゼロコピー `mmap` 形式で構築。
-          3. **第3段（座標同期デュアルバッファ）**: かな文字列と生 ASCII キー列の 1 対 1 座標対応を常時維持する `DualInputBuffer` を `MokzSession` へ統合。
-          4. **第4段（Stage 1 英日並列ラティス＆助詞連接制限）**: `Stage1Engine` に英語ノード並列注入と後続助詞・機能語連接制限を統合し、日本語誤爆ゼロのまま `githubni` → `GitHubに` / `NATde` → `NATで` 等を実現。
-          5. **第5段（シームレス UX 意図層＆OOV 限定 BIO Tagger `bio_tagger.bin` / 54.4 KiB）**: 打鍵中リアルタイムプレエディット切替（`GitHub` / `GitHubに`）、`github` + `Space` 即確定（`GitHub `）、未知英単語向け INT8 1D-CNN BIO Tagger（`mokzni` → `mokzに`）を統合。
-          6. **第6段（Stage 2 リランカー `reranker_v2.bin` / 188.5 KiB & 左文脈バッファ）**: 確定済み左文脈 `LeftContextBuffer` と Bi-CNN + LambdaMART 識別的リランカーを統合。
-          7. **第7段（Linux IBus フロントエンド `ibus-engine-mokz`）**: プロセス内シングルトン `EngineRuntime` 共有・独立セッション・`<layout>default</layout>`・`IBUS_ENGINE_PREEDIT_COMMIT` 対応のネイティブ IBus エンジンを新設。
-          8. **第8段（GitHub Issues 全件監査 & Windows UI/TSF 仕上げ）**: 既存 Issue #1〜#15 全件の非再発を確認し、Windows 候補窓の 4K DPI 二重拡大防止・高コントラスト対応・バッチ中間チラつき抑止・フォーカス移動時左文脈クリアを実施。
-          9. **第9段（3 フロントエンド挙動パリティ統一 & リリース統合）**: Fcitx5 / IBus に `Tab + 1〜9` 同時押し候補選択・`Super` 透過・テンキー統一・`MOKZ_DATA_DIR` 探索統一を横展開し、全プラットフォームで v2 アセット（計 +726.5 KiB）を完全同梱。
+          - **完全ローカル・非 LLM 設計**: `llama.cpp` 不要・GPU 不要・外部通信ゼロ。文章生成は行わず、**辞書 + 4-gram KenLM + 品詞連接行列 + 厳選英語辞書 + OOV 限定 BIO Tagger** で候補を生成し、**`CnnGbdtV2`（Bi-CNN + GBDT、126 木 / 69 特徴量）** で並び替えます（`reranker_v2.bin` 不在時は 2 層 INT8 GRU `GruV1` へフォールバック）。
+          - **1 バイナリ・1 コア・正本 `config.ini` 1 枚**: Windows（TSF x64/x86 + `mokz_server.exe`）と Linux（Fcitx5 / IBus）で共通コア `mokz_core` を共有し、テーブル駆動 `MokzSession` で **`mozc`（既定）/ `msime`** を切り替えます。
+            - `mozc`: `ε`（`SEGMENT_EDITING`）は `static_assert` で到達不能。`β` / `γ` での `BackSpace` / `Delete` / `Escape` は `α`（読み）へ全戻し。
+            - `msime`: `ε` を隔離サブ状態として利用可能。0 文字待機・脱出（`←` / `→` / `Shift+←/→` / `Enter` / `Space` / `Ctrl+↓` / `Ctrl+N` / `F6`〜`F10`）および `fixedPrefix` の `←` 全読み展開に対応。
+          - **設定 CLI（`mokz config`）と薄い設定 UI**: C++20 標準ライブラリのみ・依存ゼロの `mokz config`（対話ウィザード / `--profile` / `--user-dict` / `--learning` / `--show` / `--reset`）を全プラットフォームに同梱。Windows では別プロセスの PowerShell + WinForms（`configure.bat` / `configure.ps1`、TSF DLL 非同梱、`install.ps1 -NoWizard` 対応）を提供。
+          - **手動ユーザー辞書（`user_dict.tsv`）と非破壊 ON/OFF**: UTF-8 TSV（`読み\t表記\t品詞`、上限 2 MiB / 20,000 件、検証済み Mozc 品詞 ID のみマップ・未検証カテゴリは `1851` フォールバック＋警告）。`user_dict = false` / `learning = false` 時はファイルを削除せずメモリ上の読込・適用（`learning` は書込・パージも）を停止。
+          - **ホットリロード**: 変換キーイベントのホットパスでは `stat()` ゼロ。低頻度イベント時（`mokz_server` 1 秒保守タイマー / `CreateSession`、Fcitx5 `activate()`、IBus 初期化 / `focus_in()` / `enable()`）に `mtime`・サイズ変化を検知して再読込（プロファイル切替は未確定入力がないタイミングで適用）。
 
           ---
 
-          ### Stage 2 バックエンド採用状況・ベンチマーク
+          ### IPC v3・キーバインド変更の注意書き
 
-          - **採用バックエンド**: `RerankerBackend::CnnGbdtV2`（既定有効。`reranker_v2.bin` 不在時は自動で `RerankerBackend::GruV1` へ安全フォールバック）
-          - **モデル構成**: `reranker_v2.bin`（188.5 KiB、126 GBDT ツリー、語彙 2,863）、推論時動的ヒープ確保ゼロ・GCC `-Wstack-usage=8192` 警告ゼロ
-          - **Stage 2 単体推論レイテンシ（16 候補一括スコアリング実測）**: **P50 = 0.22 ms / P95 = 0.34 ms**
-          - **v2 新規アセット合計増分**: `en_dict.bin` (483.6 KiB) + `bio_tagger.bin` (54.4 KiB) + `reranker_v2.bin` (188.5 KiB) = **約 0.71 MiB**（30MB 級省フットプリント制約を維持）
-
-          ---
-
-          ### Fcitx5 / IBus / Windows 挙動パリティ表
-
-          | 機能・挙動 | Windows (TSF) | Linux (Fcitx5) | Linux (IBus) |
-          | --- | --- | --- | --- |
-          | 確定前次文字入力の強制確定・変換後 `BackSpace` 末尾削除確定 (#3/#4) | 再現済み | 再現済み | 再現済み |
-          | `Tab + 1〜9` 同時押し候補選択・単体数字キー入力 (#14) | 再現済み | 再現済み | 再現済み |
-          | `Super` / `Ctrl+C,V` / キーリリース透過・テンキー・記号 (`-`/`.`/`/`/`_`) | 再現済み | 再現済み | 再現済み |
-          | Stage 5 リアルタイム切替・`Space` 即確定（確定→プレエディット→候補窓の厳密順序） | 再現済み | 再現済み | 再現済み |
-          | 変換中フォーカス文節ハイライト・末尾固定キャレット・`F6`〜`F10` | 再現済み | 再現済み | 再現済み |
-          | フォーカス喪失・リセット時の未確定処理＆左文脈バッファクリア | 再現済み | 再現済み | 再現済み |
-          | 「単漢字...」遅延展開＆±9 候補ジャンプ操作 (#15 コア側) | 再現済み | 再現済み | 再現済み |
-          | 4×9 独自グリッド候補窓描画・DPI 手動制御・高コントラスト独自配色・タスクバー独自アイコン | 再現済み | フレームワーク制約（Fcitx5 UI 管轄） | フレームワーク制約（GNOME/IBus 管轄） |
-          | 未確定保持のままの `半角/全角` トグル (#6/#13) | 再現済み | フレームワーク制約（Fcitx5 管轄） | フレームワーク制約（IBus 管轄） |
+          - **Windows Named Pipe IPC v3**: `ImeMode::SegmentEditing = 3` および `KeyCode::Home` / `End` を追加した IPC v3 を使用します。旧バージョン（IPC v1/v2）から更新した際は、起動中アプリへ新 DLL を反映するため**アプリの再起動または再サインイン**を行ってください（混在時は `version_mismatch` で安全切断されます）。
+          - **履歴削除キー**: 旧 `Shift+BackSpace` / `Shift+Delete` から、**`γ` / `η` 限定の `Ctrl+D` / `Ctrl+Delete`** へ変更しています（`learning = false` 時は no-op）。
+          - **Windows TSF の `Ctrl+*` 転送**: `hasComposition == false`（`OFF` / `IDLE`）時は IPC 0 回で透過し、変換中のみ 9 キー（`Ctrl+Z/N/Enter/BS/←/→/↓/D/Delete`、`Ctrl+Shift/Alt/Win` 併用は除外）を転送します。
 
           ---
 
-          ### インストール・動作確認手順
+          ### アセット構成
+
+          - **リポジトリ同梱 v2 アセット合計**: `en_dict.bin`（495,168 B / 483.6 KiB）+ `bio_tagger.bin`（55,744 B / 54.4 KiB）+ `reranker_v2.bin`（193,024 B / 188.5 KiB）= **743,936 B（726.5 KiB）**
+          - **ベース辞書 3 点**: `dict.bin` / `kenlm.binary` / `reranker.bin` はベース配布（`v1.0.1`、SHA-256 検証付き）から取得して同梱しています。
+          - **ベンチマーク**: レイテンシ・常駐メモリ（RSS）は実モデル配置下で `mokz_bench.exe` 等を用いて計測してください（旧テンプレートの未再計測ベンチ値は削除済み）。
+
+          ---
+
+          ### 設定パス・インストール手順
+
+          | OS | `config.ini` | `user_dict.tsv`・学習履歴 |
+          | --- | --- | --- |
+          | Windows | `%LOCALAPPDATA%\Mokz\config.ini` | `%LOCALAPPDATA%\Mokz\` |
+          | Linux | `${XDG_CONFIG_HOME:-$HOME/.config}/mokz/config.ini` | `$HOME/.local/share/fcitx5/mokz/` |
 
           #### Windows 10 / 11 (x64)
-          1. `mokz-v__VERSION__-windows-x64.zip` を展開し、`install.bat` を実行。
-          2. `Win + Space` で **Mokz Japanese IME** を選択し、`de-ta` → `データ` / `githubni` → `GitHubに` / `github` + `Space` → `GitHub ` を確認。
+          1. `mokz-v__VERSION__-windows-x64.zip` を展開し、`install.bat` を実行（自動化時は `install.ps1 -NoWizard`）。
+          2. 更新前のアプリが起動中の場合は、再起動または再サインインを実施。
+          3. `Win + Space` で **Mokz Japanese IME** を選択（設定変更は `C:\Program Files\Mokz\configure.bat` または `mokz.exe config`）。
 
           #### Linux（Fcitx5 / IBus 共通アーカイブ）
           ```bash
           tar -xzf mokz-v__VERSION__-x86_64.tar.gz
           cd mokz-v__VERSION__-x86_64
           sudo ./install.sh
+          mokz config
           ```
           - **Fcitx5**: X11 は `fcitx5 -r -d`（Wayland は再ログイン）後、Fcitx5 設定から **Mokz** を追加。
-          - **IBus (GNOME / Fedora 等)**: `ibus write-cache && ibus restart` 後、GNOME 設定 → キーボード → 入力ソース → 日本語 → **Mokz** を追加。
+          - **IBus**: `ibus write-cache && ibus restart` 後、設定から「日本語 → **Mokz**」を追加。
 
           #### Ubuntu / Debian 系（`.deb`）
           ```bash
           sudo apt install ./mokz___VERSION___amd64.deb
+          mokz config
           ```
           EOF
           sed -i "s/__VERSION__/${VERSION}/g; s/__TAG__/${TAG}/g" release-notes.md

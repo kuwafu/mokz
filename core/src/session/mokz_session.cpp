@@ -1218,9 +1218,13 @@ void MokzSession::enterSegmentEditingFromStage2(SegmentEditEntryMode mode) {
     segEdit_.leftYomi = KanaUtils::substrByUtf8Char(currentPreedit_, 0, safeStart);
     segEdit_.leftDual = sliceDualBuffer(dualBuffer_, 0, safeStart);
 
+    const int rightLen = totalPreChars - safeEnd;
     segEdit_.rightSegments.reserve(static_cast<size_t>(segCount - idx - 1));
     for (int i = idx + 1; i < segCount; ++i) {
-        segEdit_.rightSegments.push_back(currentSegments_[static_cast<size_t>(i)]);
+        ViterbiSegment rseg = currentSegments_[static_cast<size_t>(i)];
+        rseg.startChar = std::clamp(rseg.startChar - safeEnd, 0, rightLen);
+        rseg.endChar   = std::clamp(rseg.endChar - safeEnd, rseg.startChar, rightLen);
+        segEdit_.rightSegments.push_back(std::move(rseg));
     }
     segEdit_.rightYomi = (safeEnd < totalPreChars)
                              ? KanaUtils::substrByUtf8Char(currentPreedit_, safeEnd, totalPreChars - safeEnd)
@@ -1593,6 +1597,11 @@ void MokzSession::computeSegmentEditingCaret(int& outCharPos, int& outCursorByte
     } else if (clampedCursor <= fixedChars) {
         caretInSegChars = clampedCursor;
         caretInSegBytes = KanaUtils::charIndexToByteOffset(segEdit_.fixedPrefix, clampedCursor);
+        if (clampedCursor == fixedChars && !romajiConverter_.pending().empty()) {
+            const std::string& pending = romajiConverter_.pending();
+            caretInSegChars += static_cast<int>(KanaUtils::countUtf8Chars(pending));
+            caretInSegBytes += pending.size();
+        }
     } else {
         const int editPos          = clampedCursor - fixedChars;
         const std::string& pending = romajiConverter_.pending();
