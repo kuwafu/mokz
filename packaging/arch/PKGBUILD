@@ -7,6 +7,7 @@ arch=('x86_64')
 url="https://github.com/kuwafu/mokz"
 license=('MIT' 'BSD-2-Clause' 'BSD-3-Clause' 'Apache-2.0' 'GPL-2.0-or-later' 'LGPL-2.1-or-later')
 depends=('fcitx5' 'gcc-libs' 'glibc')
+optdepends=('ibus: IBus frontend support')
 provides=('fcitx5-mokz')
 conflicts=('fcitx5-mokz')
 source=("https://github.com/kuwafu/mokz/releases/download/v${pkgver}/mokz-v${pkgver}-x86_64.tar.gz")
@@ -29,6 +30,11 @@ package() {
         "${pkgdir}/usr/share/fcitx5/mokz/"
 
     install -Dm755 "${_srcdir}/mokz" "${pkgdir}/usr/bin/mokz"
+
+    install -Dm755 "${_srcdir}/ibus/ibus-engine-mokz" \
+        "${pkgdir}/usr/libexec/ibus-engine-mokz"
+    install -Dm644 "${_srcdir}/ibus/mokz.xml" \
+        "${pkgdir}/usr/share/ibus/component/mokz.xml"
 
     install -Dm644 "${_srcdir}/LICENSE" \
         "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
