@@ -9,12 +9,12 @@ license=('MIT' 'BSD-2-Clause' 'BSD-3-Clause' 'Apache-2.0' 'GPL-2.0-or-later' 'LG
 depends=('fcitx5' 'gcc-libs' 'glibc')
 provides=('fcitx5-mokz')
 conflicts=('fcitx5-mokz')
-source=("https://github.com/kuwafu/mokz/releases/download/v${pkgver}/fcitx5-mokz-v${pkgver}-x86_64.tar.gz")
+source=("https://github.com/kuwafu/mokz/releases/download/v${pkgver}/mokz-v${pkgver}-x86_64.tar.gz")
 sha256sums=('SKIP')
 options=('!strip' '!debug')
 
 package() {
-    local _srcdir="${srcdir}/fcitx5-mokz-v${pkgver}-x86_64"
+    local _srcdir="${srcdir}/mokz-v${pkgver}-x86_64"
 
     install -Dm755 "${_srcdir}/libmokz.so" \
         "${pkgdir}/usr/lib/fcitx5/libmokz.so"
