@@ -559,6 +559,11 @@ private:
                 }
             }
 #endif
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ == 11
+// GCC 11 false positive: out_c <= 32 and dst_c_offset + out_c <= kEmbDim (32) at all call sites.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Waggressive-loop-optimizations"
+#endif
             for (; oc < out_c; ++oc) {
                 const int8_t* wrow = w_q + oc * k_dim;
                 int32_t acc = 0;
@@ -569,6 +574,9 @@ private:
                 if (res_row) v += res_row[oc];
                 out_row[oc] = v > 0.0f ? v : 0.0f;
             }
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ == 11
+#pragma GCC diagnostic pop
+#endif
         }
     }
 
