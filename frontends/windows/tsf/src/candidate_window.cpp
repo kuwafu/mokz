@@ -479,7 +479,8 @@ void CandidateWindow::show(const ipc::CandidateList& candidates,
 
     const std::uint32_t total = static_cast<std::uint32_t>(candidates.items.size());
     gridLayout_               = computeCandidateGridLayout(
-        total, candidates.selectedIndex, candidates.pageSize, kDefaultTsfGridMaxColumns, forceGrid);
+        total, candidates.selectedIndex, candidates.pageSize, kDefaultTsfGridMaxColumns,
+        forceGrid, candidates.gridCols);
 
     pageStart_     = gridLayout_.gridStart;
     selectedLocal_ = gridLayout_.selectedLocal;

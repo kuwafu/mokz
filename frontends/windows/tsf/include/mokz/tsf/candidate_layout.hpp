@@ -107,7 +107,8 @@ inline constexpr CandidateGridLayout computeCandidateGridLayout(
     std::uint32_t selectedIndex,
     std::uint32_t rowsPerColumn = 9u,
     std::uint32_t maxColumns = 4u,
-    bool forceExpanded = false) noexcept {
+    bool forceExpanded = false,
+    std::uint32_t overrideColumns = 0u) noexcept {
 
     CandidateGridLayout out{};
     if (totalItems == 0) {
@@ -122,15 +123,20 @@ inline constexpr CandidateGridLayout computeCandidateGridLayout(
     out.pageNumber    = (sel / safeRows) + 1u;
     out.totalPages    = (totalItems + safeRows - 1u) / safeRows;
 
-    if (!isCandidateGridExpanded(totalItems, sel, safeRows, forceExpanded)) {
+    const bool useExpanded =
+        (overrideColumns > 0u)
+            ? (overrideColumns >= 2u && totalItems > safeRows)
+            : isCandidateGridExpanded(totalItems, sel, safeRows, forceExpanded);
+
+    if (!useExpanded) {
         out.expanded      = false;
-        out.gridStart     = 0u;
-        out.gridEnd       = (std::min)(safeRows, totalItems);
+        out.gridStart     = (sel / safeRows) * safeRows;
+        out.gridEnd       = (std::min)(out.gridStart + safeRows, totalItems);
         out.columns       = 1u;
         out.rows          = out.gridEnd - out.gridStart;
         out.activeCol     = 0u;
-        out.activeRow     = sel;
-        out.selectedLocal = sel;
+        out.activeRow     = sel - out.gridStart;
+        out.selectedLocal = sel - out.gridStart;
         return out;
     }
 
@@ -139,10 +145,13 @@ inline constexpr CandidateGridLayout computeCandidateGridLayout(
     const std::uint32_t start     = gridIndex * gridCap;
     const std::uint32_t end       = (std::min)(start + gridCap, totalItems);
     const std::uint32_t count     = end - start;
-    const std::uint32_t cols      = (std::min)(safeCols, (count + safeRows - 1u) / safeRows);
+    const std::uint32_t calcCols  = (std::min)(safeCols, (count + safeRows - 1u) / safeRows);
+    const std::uint32_t cols      = (overrideColumns > 0u)
+                                        ? (std::min)(safeCols, (std::max)(1u, overrideColumns))
+                                        : calcCols;
     const std::uint32_t localSel  = sel - start;
 
-    out.expanded      = true;
+    out.expanded      = (cols >= 2u);
     out.gridStart     = start;
     out.gridEnd       = end;
     out.columns       = cols;

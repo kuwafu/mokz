@@ -1128,6 +1128,7 @@ void CTextService::toggleImeOpenClose(ITfContext* pic) {
 
 void CTextService::commitOnFocusLoss(ITfContext* prevContext) {
     candidateWindow_.hide();
+    mirror_.canUndoLastCommit = false;
 
     if (!mirror_.hasComposition && !composition_) {
         // Stage 6: 未確定文字列が無い場合でも、別テキストボックス・ウィンドウへのフォーカス移動時に
@@ -1278,6 +1279,9 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
         const KeyDecision decision = classifyKeyEvent(mirror_, raw, ipcKey);
 
         if (decision == KeyDecision::PassThrough) {
+            if (!mirror_.hasComposition && mirror_.canUndoLastCommit && !isPureModifierKey(raw.vk)) {
+                mirror_.canUndoLastCommit = false;
+            }
             *pfEaten = FALSE;
             return S_OK;
         }
@@ -1671,6 +1675,67 @@ HRESULT CTextService::applySnapshotInEditSession(ITfContext* pic,
                                                  const ipc::SessionSnapshot& snap,
                                                  bool updateCandidateUi) {
     if (!active_ || pic == nullptr) return S_OK;
+
+    // ステップ 0: Ctrl+BackSpace 確定取消 (Undo) の安全周囲削除
+    // 書込可能・選択なし・直前テキストが expectedText と完全一致する場合のみ削除して未確定を復元する。
+    if (snap.undoCommit.active) {
+        bool undoOk = false;
+        ComPtr<ITfRange> startAnchor;
+        const std::wstring expectedW = ipc::utf8ToWide(snap.undoCommit.expectedText);
+        if (!composition_ &&
+            snap.undoCommit.utf16Units > 0u &&
+            !expectedW.empty() &&
+            expectedW.size() == static_cast<std::size_t>(snap.undoCommit.utf16Units)) {
+            TF_STATUS status{};
+            const bool writable = SUCCEEDED(pic->GetStatus(&status)) &&
+                                  (status.dwDynamicFlags & TS_SD_READONLY) == 0;
+            if (writable) {
+                TF_SELECTION sel{};
+                ULONG fetched = 0;
+                if (SUCCEEDED(pic->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched)) &&
+                    fetched == 1 && sel.range != nullptr) {
+                    ComPtr<ITfRange> selRange(sel.range, false);
+                    BOOL isEmpty = FALSE;
+                    if (SUCCEEDED(selRange->IsEmpty(ec, &isEmpty)) && isEmpty != FALSE) {
+                        ComPtr<ITfRange> delRange;
+                        if (SUCCEEDED(selRange->Clone(delRange.put())) && delRange) {
+                            LONG shifted = 0;
+                            const LONG wantShift = -static_cast<LONG>(snap.undoCommit.utf16Units);
+                            if (SUCCEEDED(delRange->ShiftStart(ec, wantShift, &shifted, nullptr)) &&
+                                shifted == wantShift) {
+                                std::wstring buf(expectedW.size(), L'\0');
+                                ULONG gotChars = 0;
+                                if (SUCCEEDED(delRange->GetText(
+                                        ec, 0, buf.data(),
+                                        static_cast<ULONG>(buf.size()), &gotChars)) &&
+                                    gotChars == static_cast<ULONG>(expectedW.size()) &&
+                                    buf == expectedW) {
+                                    clearDisplayAttribute(pic, ec, delRange.get());
+                                    if (SUCCEEDED(delRange->SetText(ec, 0, L"", 0))) {
+                                        (void)delRange->Collapse(ec, TF_ANCHOR_START);
+                                        setCaretToEndOfRange(pic, ec, delRange.get());
+                                        startAnchor = std::move(delRange);
+                                        undoOk      = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!undoOk) {
+            mirror_.clearComposition();
+            candidateWindow_.hide();
+            writeKeyboardOpenClose(mirror_.effectiveImeOpen());
+            updateLangBar();
+            if (pipeClient_ && sessionId_ != 0 && pipeClient_->isConnected()) {
+                (void)pipeClient_->commitAction(sessionId_, ipc::CommitActionKind::Cancel);
+            }
+            return S_OK;
+        }
+        (void)startAnchor;
+    }
 
     // ステップ A: 確定文字列がある場合は先に確定して既存 Composition を閉じる
     if (!snap.committedText.empty()) {

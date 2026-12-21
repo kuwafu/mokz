@@ -457,6 +457,10 @@ ipc::Status SessionManager::commitAction(std::uint64_t connectionId,
             if (e.session->profile() != target) {
                 e.session->setProfile(target);
             }
+            const bool targetCommitOnMove = runtime_.config().commitOnSegmentMove;
+            if (e.session->commitOnSegmentMove() != targetCommitOnMove) {
+                e.session->setCommitOnSegmentMove(targetCommitOnMove);
+            }
         }
     });
 }
@@ -478,14 +482,18 @@ std::size_t SessionManager::syncIdleSessionProfiles(mokz::KeymapProfile targetPr
 
     std::size_t updated  = 0;
     bool        deferred = false;
+    const bool  targetCommitOnMove = runtime_.config().commitOnSegmentMove;
     for (const auto& entry : snapshot) {
         if (!entry || !entry->owner) continue;
         std::lock_guard execLock(entry->owner->execMutex);
-        if (!entry->session || entry->session->profile() == targetProfile) {
+        if (!entry->session ||
+            (entry->session->profile() == targetProfile &&
+             entry->session->commitOnSegmentMove() == targetCommitOnMove)) {
             continue;
         }
         if (!entry->session->hasComposition() && entry->pausedPreedit.empty()) {
             entry->session->setProfile(targetProfile);
+            entry->session->setCommitOnSegmentMove(targetCommitOnMove);
             ++updated;
         } else {
             deferred = true;

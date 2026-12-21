@@ -58,10 +58,15 @@ bool encode(BinaryWriter& w, const SessionSnapshot& v) {
     const bool indexOk = c.items.empty() ? (c.selectedIndex == 0)
                                          : (c.selectedIndex < c.items.size());
     const bool kindsOk = c.itemKinds.empty() || (c.itemKinds.size() == c.items.size());
+    const bool gridOk  = c.gridCols <= kMaxCandidateGridCols &&
+                         (!c.items.empty() || c.gridCols == 0);
+    const bool undoOk  = !v.undoCommit.active ||
+                         (v.undoCommit.utf8Chars > 0 && v.undoCommit.utf16Units > 0 &&
+                          !v.undoCommit.expectedText.empty());
     if (v.preedit.size() > kMaxPreeditSegments || c.items.size() > kMaxCandidates ||
         static_cast<std::uint8_t>(v.mode) > kMaxImeModeValue ||
         c.pageSize == 0 || c.pageSize > kMaxCandidatePageSize ||
-        (c.visible && c.items.empty()) || !indexOk || !kindsOk) {
+        (c.visible && c.items.empty()) || !indexOk || !kindsOk || !gridOk || !undoOk) {
         w.fail();
         return false;
     }
@@ -105,6 +110,12 @@ bool encode(BinaryWriter& w, const SessionSnapshot& v) {
         }
         w.u8(rawKind);
     }
+    w.u32(c.gridCols);
+    w.boolean(v.canUndoLastCommit);
+    w.boolean(v.undoCommit.active);
+    w.u32(v.undoCommit.utf8Chars);
+    w.u32(v.undoCommit.utf16Units);
+    w.string(v.undoCommit.expectedText, kMaxTextBytes);
     return w.ok();
 }
 
@@ -274,6 +285,26 @@ bool decode(BinaryReader& r, SessionSnapshot& out) {
             return false;
         }
         c.itemKinds.push_back(static_cast<CandidateKind>(rawKind));
+    }
+
+    if (!r.u32(c.gridCols) ||
+        c.gridCols > kMaxCandidateGridCols ||
+        (c.items.empty() && c.gridCols != 0)) {
+        r.fail();
+        return false;
+    }
+    if (!r.boolean(s.canUndoLastCommit) ||
+        !r.boolean(s.undoCommit.active) ||
+        !r.u32(s.undoCommit.utf8Chars) ||
+        !r.u32(s.undoCommit.utf16Units) ||
+        !r.string(s.undoCommit.expectedText, kMaxTextBytes)) {
+        return false;
+    }
+    if (s.undoCommit.active &&
+        (s.undoCommit.utf8Chars == 0 || s.undoCommit.utf16Units == 0 ||
+         s.undoCommit.expectedText.empty())) {
+        r.fail();
+        return false;
     }
 
     out = std::move(s);
@@ -461,9 +492,15 @@ void clampSnapshotToLimits(SessionSnapshot& snap) {
     if (c.items.empty()) {
         c.visible       = false;
         c.selectedIndex = 0;
+        c.gridCols      = 0;
         c.itemKinds.clear();
-    } else if (c.selectedIndex >= c.items.size()) {
-        c.selectedIndex = static_cast<std::uint32_t>(c.items.size() - 1);
+    } else {
+        if (c.selectedIndex >= c.items.size()) {
+            c.selectedIndex = static_cast<std::uint32_t>(c.items.size() - 1);
+        }
+        if (c.gridCols > kMaxCandidateGridCols) {
+            c.gridCols = kMaxCandidateGridCols;
+        }
     }
     if (c.pageSize == 0) c.pageSize = 1;
     if (c.pageSize > kMaxCandidatePageSize) c.pageSize = kMaxCandidatePageSize;
@@ -476,6 +513,13 @@ void clampSnapshotToLimits(SessionSnapshot& snap) {
         snap.activeSegmentIndex = static_cast<std::uint32_t>(snap.preedit.size() - 1);
     }
     snap.pendingRomaji = truncateUtf8(snap.pendingRomaji, kMaxTextBytes);
+    snap.undoCommit.expectedText = truncateUtf8(snap.undoCommit.expectedText, kMaxTextBytes);
+    if (!snap.undoCommit.active ||
+        snap.undoCommit.utf8Chars == 0 ||
+        snap.undoCommit.utf16Units == 0 ||
+        snap.undoCommit.expectedText.empty()) {
+        snap.undoCommit = UndoCommitRequest{};
+    }
 }
 
 } // namespace mokz::ipc

@@ -96,10 +96,18 @@ bool translateRawKeyToIpc(const LocalMirrorState& mirror,
     if (raw.ctrlDown)  mods |= ipc::kModCtrl;
     if (raw.altDown)   mods |= ipc::kModAlt;
 
-    // Ctrl 併用は hasComposition == true（OFF/IDLE 以外）かつ Ctrl+Shift/Alt/Win を伴わない
-    // テーブル記載キーのみホワイトリスト転送する。Ctrl+C/V/S/A や Ctrl+Shift+* は即通過させる。
+    // Ctrl 併用は Ctrl+Shift/Alt/Win を伴わないホワイトリストキーのみ転送する。
+    // - hasComposition == false (IDLE): lastCommit 有効時の Ctrl+BackSpace (Undo) のみ。
+    // - hasComposition == true: テーブル記載 9 キー。Ctrl+C/V/S/A 等は即通過させる。
     if (raw.ctrlDown) {
-        if (!mirror.hasComposition || raw.shiftDown || raw.altDown || raw.winDown) {
+        if (raw.shiftDown || raw.altDown || raw.winDown) {
+            return false;
+        }
+        if (!mirror.hasComposition) {
+            if (mirror.canUndoLastCommit && raw.vk == kVkBack) {
+                outKey = ipc::KeyEvent{ipc::KeyCode::BackSpace, ipc::kModCtrl, 0};
+                return true;
+            }
             return false;
         }
         if (raw.vk == 'D' || raw.unicodeChar == 'd' || raw.unicodeChar == 'D') {
@@ -302,6 +310,11 @@ KeyDecision classifyKeyEvent(const LocalMirrorState& mirror,
              outKey.code == ipc::KeyCode::Space) &&
             (outKey.modifiers & (ipc::kModCtrl | ipc::kModAlt)) == 0) {
             return KeyDecision::EatLocallyThenKey;
+        }
+        if (mirror.canUndoLastCommit &&
+            outKey.code == ipc::KeyCode::BackSpace &&
+            (outKey.modifiers & (ipc::kModCtrl | ipc::kModShift | ipc::kModAlt)) == ipc::kModCtrl) {
+            return KeyDecision::QueryServerTestKey;
         }
         return KeyDecision::PassThrough;
     }

@@ -67,6 +67,11 @@ ipc::SessionSnapshot toIpcSnapshot(const mokz::SessionOutput& out, bool imeOpen)
     // SessionEntry::imeOpen（半角/全角による手動 ON/OFF）とは分離されているため、手動 OFF と混同しない。
     snap.imeOpen             = imeOpen && !out.tempAsciiMode;
     snap.singleKanjiExpanded = out.singleKanjiExpanded;
+    snap.canUndoLastCommit   = out.canUndoLastCommit;
+    snap.undoCommit.active       = out.undoCommit.active;
+    snap.undoCommit.utf8Chars    = out.undoCommit.utf8Chars;
+    snap.undoCommit.utf16Units   = out.undoCommit.utf16Units;
+    snap.undoCommit.expectedText = out.undoCommit.expectedText;
 
     snap.preedit.reserve(out.preeditSegments.size());
     for (const auto& seg : out.preeditSegments) {
@@ -85,6 +90,10 @@ ipc::SessionSnapshot toIpcSnapshot(const mokz::SessionOutput& out, bool imeOpen)
         out.candidates.pageSize > 0
             ? static_cast<std::uint32_t>(out.candidates.pageSize)
             : static_cast<std::uint32_t>(mokz::kDefaultCandidatePageSize);
+    snap.candidates.gridCols =
+        out.candidates.gridCols > 0
+            ? static_cast<std::uint32_t>(out.candidates.gridCols)
+            : 0u;
     snap.candidates.items = out.candidates.items;
     if (!out.candidates.itemKinds.empty() &&
         out.candidates.itemKinds.size() == out.candidates.items.size()) {

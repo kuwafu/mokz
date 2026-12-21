@@ -89,6 +89,7 @@ struct LocalMirrorState {
     std::uint32_t charPos             = 0;
     std::uint32_t activeSegmentIndex  = 0;
     bool          singleKanjiExpanded = false;
+    bool          canUndoLastCommit   = false;
 
     // タスクバー表示・モード判定用の実効日本語入力状態（一時英語入力中は false =「A」）
     bool effectiveImeOpen() const noexcept {
@@ -102,6 +103,7 @@ struct LocalMirrorState {
         tempAsciiMode       = snap.tempAsciiMode;
         charPos             = snap.charPos;
         activeSegmentIndex  = snap.activeSegmentIndex;
+        canUndoLastCommit   = snap.canUndoLastCommit;
         // A-2: IPC v2 の明示的 singleKanjiExpanded フラグをそのまま反映し、
         // 文字列消失ヒューリスティックによる Shift+Left/Right・F6..F10 後の誤グリッド化を根絶する。
         singleKanjiExpanded = snap.hasComposition &&
@@ -117,6 +119,7 @@ struct LocalMirrorState {
         candidateVisible    = false;
         tempAsciiMode       = false;
         singleKanjiExpanded = false;
+        canUndoLastCommit   = false;
         charPos             = 0;
         activeSegmentIndex  = 0;
     }

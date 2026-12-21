@@ -1,6 +1,6 @@
 #pragma once
 
-// Mokz Named Pipe IPC プロトコル v3 — メッセージ定義と（逆）シリアライズ
+// Mokz Named Pipe IPC プロトコル v4 — メッセージ定義と（逆）シリアライズ
 //
 // mokz_core には依存しない（x86 TSF DLL から利用するため）。サーバー側で
 // mokz::SessionOutput / mokz::KeyEvent との明示的な相互変換を行う。
@@ -25,7 +25,9 @@
 //                       u32 n_items, n * string,
 //                       u32 char_pos, u32 preedit_cursor_byte, u32 active_segment_index,
 //                       u8 temp_ascii_mode, string pending_romaji, u8 ime_open,
-//                       u8 single_kanji_expanded, u32 n_item_kinds (0 or n_items), n_item_kinds * u8 kind
+//                       u8 single_kanji_expanded, u32 n_item_kinds (0 or n_items), n_item_kinds * u8 kind,
+//                       u32 grid_cols, u8 can_undo_last_commit,
+//                       u8 undo_active, u32 undo_utf8_chars, u32 undo_utf16_units, string undo_expected_text
 //
 // 応答は状態ズレ防止のため、常に SessionSnapshot の完全スナップショットを返す。
 
@@ -117,12 +119,22 @@ struct CandidateList {
     std::uint32_t              pageSize      = 9;
     std::vector<std::string>   items;
     std::vector<CandidateKind> itemKinds; // 空（全件 Normal）または items と同長
+    std::uint32_t              gridCols      = 0; // core 算出の表示列数 (0=非表示, 1..kMaxCandidateGridCols)
 
     CandidateKind kindAt(std::size_t idx) const noexcept {
         return idx < itemKinds.size() ? itemKinds[idx] : CandidateKind::Normal;
     }
 
     friend bool operator==(const CandidateList&, const CandidateList&) = default;
+};
+
+struct UndoCommitRequest {
+    bool          active     = false;
+    std::uint32_t utf8Chars  = 0;
+    std::uint32_t utf16Units = 0;
+    std::string   expectedText;
+
+    friend bool operator==(const UndoCommitRequest&, const UndoCommitRequest&) = default;
 };
 
 struct SessionSnapshot {
@@ -139,6 +151,8 @@ struct SessionSnapshot {
     std::string                 pendingRomaji;
     bool                        imeOpen             = true;
     bool                        singleKanjiExpanded = false;
+    bool                        canUndoLastCommit   = false;
+    UndoCommitRequest           undoCommit;
 
     friend bool operator==(const SessionSnapshot&, const SessionSnapshot&) = default;
 };
