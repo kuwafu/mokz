@@ -11,7 +11,7 @@
 #endif
 
 #ifndef MOKZ_VERSION
-#define MOKZ_VERSION "2.2.1"
+#define MOKZ_VERSION "2.2.2"
 #endif
 
 namespace {

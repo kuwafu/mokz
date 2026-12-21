@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${VERSION:-2.2.1}"
+VERSION="${VERSION:-2.2.2}"
 DATA_DIR="${DATA_DIR:-/usr/share/fcitx5/mokz}"
 BIN_NAME="mokz-v${VERSION}-x86_64"
 SRC_NAME="mokz-v${VERSION}-source"

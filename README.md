@@ -4,7 +4,7 @@ C++20 製の完全ローカル日本語 IME です（**非 LLM・`llama.cpp` 不
 文章生成は行わず、**辞書 + 4-gram 言語モデル + 品詞連接行列で候補を生成**し、**軽量識別モデル（Bi-CNN + GBDT）で候補を並び替え**ます。
 単一コア（`mokz_core`）を **Windows 10/11（TSF）** と **Linux（Fcitx5 / IBus）** で共有し、設定正本 `config.ini` 1 枚で **Mozc 互換 / MS-IME 互換** を切り替えられます。
 
-> 現行バージョン: **`2.2.1`**（[CMakeLists.txt](CMakeLists.txt) / [mokz.conf](packaging/conf/addon/mokz.conf)）。`config.ini` / `mokz config` / テーブル駆動 `MokzSession` / `user_dict.tsv` / IPC v3 / ホットリロードを収録しています。
+> 現行バージョン: **`2.2.2`**（[CMakeLists.txt](CMakeLists.txt) / [mokz.conf](packaging/conf/addon/mokz.conf)）。`config.ini` / `mokz config` / テーブル駆動 `MokzSession` / `user_dict.tsv` / IPC v4 / ホットリロードを収録しています。
 
 ---
 
