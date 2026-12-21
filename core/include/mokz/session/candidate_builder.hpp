@@ -432,13 +432,19 @@ public:
             }
         }
 
-        // 1. 最優先: 学習履歴（完全一致）
+        // 1. 最優先: 学習履歴（完全一致）および手動ユーザー辞書（完全一致）
+        const auto udSnap = runtime.userDict().snapshot();
         for (const auto& prefix : searchPrefixes) {
             for (const auto& dw : history.getDecayExact(prefix)) {
                 pushCandidate(dw);
             }
             for (const auto& cw : history.getCommitExact(prefix)) {
                 pushCandidate(cw);
+            }
+            if (udSnap) {
+                for (const auto& uw : udSnap->getExact(prefix)) {
+                    pushCandidate(uw);
+                }
             }
         }
 
@@ -513,13 +519,18 @@ public:
             }
         }
 
-        // 3. 学習履歴（前方一致）
+        // 3. 学習履歴（前方一致）および手動ユーザー辞書（前方一致）
         for (const auto& prefix : searchPrefixes) {
             for (const auto& dw : history.getDecayPrefix(prefix)) {
                 pushCandidate(dw);
             }
             for (const auto& cw : history.getCommitPrefix(prefix)) {
                 pushCandidate(cw);
+            }
+            if (udSnap) {
+                for (const auto& uw : udSnap->getPrefix(prefix, kMaxInputtingSuggestions)) {
+                    pushCandidate(uw);
+                }
             }
         }
 
@@ -615,13 +626,19 @@ public:
         // 1. 現在アクティブな文節の最良候補
         pushCandidate(activeSeg.word);
 
-        // 2. 学習履歴（完全一致）
+        // 2. 学習履歴（完全一致）および手動ユーザー辞書（完全一致）
         const auto& history = runtime.history();
+        const auto udSnap   = runtime.userDict().snapshot();
         for (const auto& dw : history.getDecayExact(activeSeg.yomi)) {
             pushCandidate(dw);
         }
         for (const auto& cw : history.getCommitExact(activeSeg.yomi)) {
             pushCandidate(cw);
+        }
+        if (udSnap) {
+            for (const auto& uw : udSnap->getExact(activeSeg.yomi)) {
+                pushCandidate(uw);
+            }
         }
 
         const std::string& suffixWord = activeSeg.suffixWord;
@@ -632,6 +649,11 @@ public:
             }
             for (const auto& cw : history.getCommitExact(stemYomi)) {
                 pushCandidate(cw + suffixWord);
+            }
+            if (udSnap) {
+                for (const auto& uw : udSnap->getExact(stemYomi)) {
+                    pushCandidate(uw + suffixWord);
+                }
             }
         }
 

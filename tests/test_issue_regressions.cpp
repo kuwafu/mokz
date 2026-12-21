@@ -304,9 +304,10 @@ MOKZ_TEST(Issue3And4_ForcedCommitIndexResetAndConvertedBackSpace) {
     EXPECT_EQ(nextChar.mode, mokz::ImeMode::INPUTTING);
     EXPECT_EQ(joinPreedit(nextChar), std::string("あ"));
 
-    // Issue #28 / #39: リセット後、「日本語」変換状態 (β) で BackSpace ->
+    // Issue #28 / #39 (msime / ε 専用・Phase 3 対象): リセット後、「日本語」変換状態 (β) で BackSpace ->
     // α へ巻き戻さず確定もせず専用状態 ε (SEGMENT_EDITING) で末尾 1 文字を削除（「日本」、charPos=2）し、
     // その後の Space で残り文字列「にほん」を再変換・候補展開すること
+    s.setProfile(mokz::KeymapProfile::MsIme);
     (void)s.reset();
     for (char c : std::string_view("nihongo")) {
         (void)sendVerified(s, asciiEv(c));
@@ -324,9 +325,23 @@ MOKZ_TEST(Issue3And4_ForcedCommitIndexResetAndConvertedBackSpace) {
     const auto reconv = sendVerified(s, specialEv(mokz::KeyCode::Space));
     EXPECT_TRUE(reconv.consumed);
     EXPECT_EQ(reconv.mode, mokz::ImeMode::CONVERT_STAGE2);
-    EXPECT_TRUE(reconv.candidates.visible);
+    EXPECT_FALSE(reconv.candidates.visible);
     EXPECT_TRUE(reconv.committedText.empty());
     EXPECT_EQ(reconv.preeditCursorByte, static_cast<int>(joinPreedit(reconv).size()));
+
+    // mozc プロファイルでは β の BackSpace は CancelToComposition (α) へ全戻しし ε へ入らない
+    s.setProfile(mokz::KeymapProfile::Mozc);
+    (void)s.reset();
+    for (char c : std::string_view("nihongo")) {
+        (void)sendVerified(s, asciiEv(c));
+    }
+    (void)sendVerified(s, specialEv(mokz::KeyCode::Space));
+    const auto mozcBs = sendVerified(s, specialEv(mokz::KeyCode::BackSpace));
+    EXPECT_TRUE(mozcBs.consumed);
+    EXPECT_EQ(mozcBs.mode, mokz::ImeMode::INPUTTING);
+    EXPECT_FALSE(s.conversionPopupVisible());
+    EXPECT_TRUE(mozcBs.committedText.empty());
+    EXPECT_EQ(joinPreedit(mozcBs), std::string("にほんご"));
 }
 
 // Issue #12 & #13: Ctrl+Shift での半角カタカナ非遷移と EMPTYCONTEXT でのトグルキー保護仕様
@@ -682,11 +697,23 @@ MOKZ_TEST(Issue26And27_SessionNoMiddleDotAndSurnameBalanceRegression) {
     for (const auto& item : nannGamma.candidates.items) {
         EXPECT_EQ(item.find("・"), std::string::npos);
     }
-    // γ の Enter は β 復帰（Δ確定にしない）を維持
+    // mozc では γ の Enter は Commit -> IDLE（選択中候補を即確定。msime では β 復帰を維持）
+    const std::string expectedGammaChoice =
+        nannGamma.candidates.items[static_cast<size_t>(nannGamma.candidates.selectedIndex)];
+    const auto nannCommit = sendVerified(s, specialEv(mokz::KeyCode::Enter));
+    EXPECT_EQ(nannCommit.committedText, expectedGammaChoice);
+    EXPECT_FALSE(nannCommit.candidates.visible);
+    EXPECT_FALSE(nannCommit.hasComposition);
+
+    s.setProfile(mokz::KeymapProfile::MsIme);
+    (void)convertWord("nannnandayo");
+    const auto nannGammaMs = sendVerified(s, specialEv(mokz::KeyCode::Space));
+    EXPECT_TRUE(nannGammaMs.candidates.visible);
     const auto nannBackBeta = sendVerified(s, specialEv(mokz::KeyCode::Enter));
     EXPECT_TRUE(nannBackBeta.committedText.empty());
     EXPECT_FALSE(nannBackBeta.candidates.visible);
     EXPECT_EQ(nannBackBeta.mode, mokz::ImeMode::CONVERT_STAGE2);
+    s.setProfile(mokz::KeymapProfile::Mozc);
 
     // 2. Issue #27: 競合読み「さとう」は一般語「砂糖」が 1 位かつ γ 候補に「佐藤」が出現
     const auto satouBeta = convertWord("satou");

@@ -19,6 +19,7 @@ cmake --build build -j
 
 INSTALLED_FCITX5=false
 INSTALLED_IBUS=false
+INSTALLED_CLI=false
 
 if [ -f build/libmokz.so ]; then
   strip --strip-unneeded build/libmokz.so
@@ -55,6 +56,13 @@ if [ -x build/ibus-engine-mokz ] && [ -f build/frontends/ibus/mokz.xml ]; then
   INSTALLED_IBUS=true
 fi
 
+if [ -x build/cli/mokz ]; then
+  strip --strip-unneeded build/cli/mokz
+  install -d -m 755 /usr/bin
+  install -m 755 "build/cli/mokz" "/usr/bin/mokz"
+  INSTALLED_CLI=true
+fi
+
 if [ "$INSTALLED_FCITX5" = false ] && [ "$INSTALLED_IBUS" = false ]; then
   echo "エラー: Fcitx5 / IBus いずれの配置先も検出できませんでした。" >&2
   exit 1
@@ -71,4 +79,7 @@ if [ "$INSTALLED_FCITX5" = true ]; then
 fi
 if [ "$INSTALLED_IBUS" = true ]; then
   echo "  - IBus  : 一般ユーザー権限で 'ibus write-cache && ibus restart'"
+fi
+if [ "$INSTALLED_CLI" = true ]; then
+  echo "  - 設定  : 'mokz config' でプロファイル (mozc / msime)・ユーザー辞書・学習機能を切り替えられます。"
 fi

@@ -5,6 +5,7 @@ set(MOKZ_CORE_SOURCES
     src/nlp/single_kanji_dict.cpp
     src/nlp/symbol_dict.cpp
     src/session/mokz_session.cpp
+    src/storage/user_dict.cpp
 )
 
 if(WIN32)
@@ -20,6 +21,7 @@ target_include_directories(mokz_core PUBLIC
 )
 
 target_link_libraries(mokz_core PUBLIC
+    mokz_config
     hp_ime_static
     marisa_static
 )

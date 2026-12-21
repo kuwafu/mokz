@@ -71,13 +71,29 @@ bool initSharedEngineRuntime() {
     auto& state = runtimeState();
     std::call_once(state.initFlag, [&state]() {
         try {
-            const auto dataDir = resolveSystemDataDir();
-            const auto userDir = resolveUserDataDir();
-            state.enginesOk = state.runtime.init(dataDir, userDir);
+            // init() より先に config.ini を明示読込する（未配置時は既定値のまま自動作成しない）
+            const auto configWarnings = state.runtime.loadAndApplyConfigFile();
+            const auto dataDir        = resolveSystemDataDir();
+            const auto userDir        = resolveUserDataDir();
+            state.enginesOk   = state.runtime.init(dataDir, userDir);
             state.initialized = true;
             if (!state.enginesOk) {
                 g_warning("[ibus-engine-mokz] Failed to load engine assets from '%s' (continuing in fallback mode)",
                           dataDir.c_str());
+            }
+            std::vector<std::string> userDictWarnings;
+            if (state.runtime.userDictEnabled() && !userDir.empty()) {
+                userDictWarnings = state.runtime.loadUserDictFile(userDir / "user_dict.tsv");
+            }
+            const std::string summary = state.runtime.formatConfigSummary();
+            g_message("[ibus-engine-mokz] config loaded: %s warnings=%zu",
+                      summary.c_str(),
+                      configWarnings.size() + userDictWarnings.size());
+            for (const auto& w : configWarnings) {
+                g_warning("[ibus-engine-mokz] %s", w.c_str());
+            }
+            for (const auto& w : userDictWarnings) {
+                g_warning("[ibus-engine-mokz] %s", w.c_str());
             }
         } catch (const std::exception& e) {
             state.enginesOk = false;
@@ -332,10 +348,30 @@ gboolean ibus_mokz_engine_process_key_event(IBusEngine* engine,
     }
 }
 
+void refreshSharedConfigAndProfile(IBusMokzEngine* self) {
+    auto& runtime = mokz::ibus_fe::sharedEngineRuntime();
+    const auto reloadRes = runtime.reloadConfigAndUserDictIfChanged();
+    if (reloadRes.configChanged || reloadRes.userDictChanged) {
+        const std::string summary = runtime.formatConfigSummary();
+        g_message("[ibus-engine-mokz] config reloaded: %s config_changed=%s user_dict_changed=%s warnings=%zu",
+                  summary.c_str(),
+                  reloadRes.configChanged ? "true" : "false",
+                  reloadRes.userDictChanged ? "true" : "false",
+                  reloadRes.warnings.size());
+        for (const auto& w : reloadRes.warnings) {
+            g_warning("[ibus-engine-mokz] %s", w.c_str());
+        }
+    }
+    if (self && self->session && !self->session->hasComposition()) {
+        self->session->setProfile(runtime.activeProfile());
+    }
+}
+
 void ibus_mokz_engine_focus_in(IBusEngine* engine) {
     IBusMokzEngine* self = IBUS_MOKZ_ENGINE(engine);
     if (self && self->session) {
         try {
+            refreshSharedConfigAndProfile(self);
             renderSessionOutput(self, self->session->snapshot(false));
         } catch (const std::exception& e) {
             g_warning("[ibus-engine-mokz] Exception in focus_in: %s", e.what());
@@ -357,6 +393,9 @@ void ibus_mokz_engine_focus_out(IBusEngine* engine) {
             // IBus / クライアント側で実行されるため、二重確定を防ぎつつセッションと左文脈を安全に初期化する。
             (void)self->session->commitOnDeactivate();
             hideUiElements(self);
+            if (!self->session->hasComposition()) {
+                self->session->setProfile(mokz::ibus_fe::sharedEngineRuntime().activeProfile());
+            }
         } catch (const std::exception& e) {
             g_warning("[ibus-engine-mokz] Exception in focus_out: %s", e.what());
         } catch (...) {
@@ -375,6 +414,9 @@ void ibus_mokz_engine_reset(IBusEngine* engine) {
         try {
             const auto out = self->session->reset();
             renderSessionOutput(self, out);
+            if (!self->session->hasComposition()) {
+                self->session->setProfile(mokz::ibus_fe::sharedEngineRuntime().activeProfile());
+            }
         } catch (const std::exception& e) {
             g_warning("[ibus-engine-mokz] Exception in reset: %s", e.what());
         } catch (...) {
@@ -387,6 +429,16 @@ void ibus_mokz_engine_reset(IBusEngine* engine) {
 }
 
 void ibus_mokz_engine_enable(IBusEngine* engine) {
+    IBusMokzEngine* self = IBUS_MOKZ_ENGINE(engine);
+    if (self && self->session) {
+        try {
+            refreshSharedConfigAndProfile(self);
+        } catch (const std::exception& e) {
+            g_warning("[ibus-engine-mokz] Exception in enable: %s", e.what());
+        } catch (...) {
+            g_warning("[ibus-engine-mokz] Unknown exception in enable");
+        }
+    }
     if (IBUS_ENGINE_CLASS(ibus_mokz_engine_parent_class)->enable) {
         IBUS_ENGINE_CLASS(ibus_mokz_engine_parent_class)->enable(engine);
     }
@@ -399,6 +451,9 @@ void ibus_mokz_engine_disable(IBusEngine* engine) {
         try {
             const auto out = self->session->commitOnDeactivate();
             renderSessionOutput(self, out);
+            if (!self->session->hasComposition()) {
+                self->session->setProfile(mokz::ibus_fe::sharedEngineRuntime().activeProfile());
+            }
         } catch (const std::exception& e) {
             g_warning("[ibus-engine-mokz] Exception in disable: %s", e.what());
         } catch (...) {
@@ -500,9 +555,11 @@ static void ibus_mokz_engine_init(IBusMokzEngine* self) {
     self->tab_held          = FALSE;
 
     try {
+        auto& runtime = mokz::ibus_fe::sharedEngineRuntime();
         self->session = new mokz::MokzSession(
-            mokz::ibus_fe::sharedEngineRuntime(),
+            runtime,
             mokz::FrontendCapabilities::singleColumnList());
+        refreshSharedConfigAndProfile(self);
         const int pageSize = std::max(1, self->session->capabilities().pageSize);
         self->table            = ibus_lookup_table_new(static_cast<guint>(pageSize), 0, TRUE, TRUE);
         self->lookup_page_size = static_cast<guint>(pageSize);

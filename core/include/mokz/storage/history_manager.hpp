@@ -3,6 +3,7 @@
 #include "mokz/platform/storage_paths.hpp"
 #include "mokz/storage/decay_history.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -30,6 +31,23 @@ public:
     static constexpr size_t MAX_LOAD_HISTORY_SIZE   = 200;
     static constexpr size_t MAX_BINARY_STRING_BYTES = 1024; // P-6: readBinaryString 1 文字列あたりの最大長
 
+    // learning = false 時は既存学習ファイルを削除せず、読込・書込・参照をすべて遮断する。
+    void setLearningEnabled(bool enabled) {
+        std::unique_lock lock(mutex_);
+        const bool prev = learningEnabled_;
+        learningEnabled_ = enabled;
+        learningEnabledAtomic_.store(enabled, std::memory_order_release);
+        if (!enabled) {
+            clearInMemoryLocked();
+        } else if (!prev && !configuredUserDir_.empty()) {
+            loadFromCurrentPathsLocked();
+        }
+    }
+
+    bool isLearningEnabled() const noexcept {
+        return learningEnabledAtomic_.load(std::memory_order_acquire);
+    }
+
     // 既定のユーザーデータディレクトリからロードする
     void initFromDefaultDir() {
         initFromDirectory(platform::defaultUserDataDir());
@@ -38,11 +56,8 @@ public:
     // 任意のディレクトリを指定してロードする（テスト・サーバー注入用）
     void initFromDirectory(const std::filesystem::path& userDir) {
         std::unique_lock lock(mutex_);
-        commitHistory_.clear();
-        bigramHistory_.clear();
-        bigramKeyOrder_.clear();
-        lastCommittedWord_.clear();
-        decayHistory_ = DecayHistory{};
+        clearInMemoryLocked();
+        configuredUserDir_ = userDir;
 
         if (userDir.empty()) {
             historyPath_.clear();
@@ -55,22 +70,16 @@ public:
         decayHistoryPath_ = userDir / "user_history.dat.decay";
         lockPath_         = userDir / "user_history.lock";
 
-        platform::ScopedFileLock fileLock(lockPath_);
-        if (!fileLock.isLocked()) {
+        if (!learningEnabled_) {
             return;
         }
 
-        std::error_code ec;
-        if (std::filesystem::exists(historyPath_, ec) && !std::filesystem::is_symlink(historyPath_, ec)) {
-            loadHistoryLocked();
-        }
-        if (std::filesystem::exists(decayHistoryPath_, ec) && !std::filesystem::is_symlink(decayHistoryPath_, ec)) {
-            decayHistory_.load(decayHistoryPath_);
-        }
+        loadFromCurrentPathsLocked();
     }
 
     void save() const {
         std::shared_lock lock(mutex_);
+        if (!learningEnabled_) return;
         saveDecayLocked();
     }
 
@@ -78,6 +87,7 @@ public:
         if (!DecayHistory::isLearnableWord(yomi, word)) return;
 
         std::unique_lock lock(mutex_);
+        if (!learningEnabled_) return;
         decayHistory_.recordCommit(yomi, word);
 
         if (!historyPath_.empty()) {
@@ -114,6 +124,7 @@ public:
         if (targetWord.empty()) return;
 
         std::unique_lock lock(mutex_);
+        if (!learningEnabled_) return;
         decayHistory_.removeEntry(targetWord);
         saveDecayLocked();
 
@@ -139,16 +150,19 @@ public:
     // スレッド安全な参照用 API（読み取りロック下でスナップショットを返す）
     std::vector<std::string> getDecayExact(const std::string& yomi) const {
         std::shared_lock lock(mutex_);
+        if (!learningEnabled_) return {};
         return decayHistory_.getWordsForExact(yomi);
     }
 
     std::vector<std::string> getDecayPrefix(const std::string& prefix) const {
         std::shared_lock lock(mutex_);
+        if (!learningEnabled_) return {};
         return decayHistory_.getWordsForPrefix(prefix);
     }
 
     std::vector<std::string> getCommitExact(const std::string& yomi) const {
         std::shared_lock lock(mutex_);
+        if (!learningEnabled_) return {};
         std::vector<std::string> res;
         for (const auto& entry : commitHistory_) {
             if (entry.first == yomi) res.push_back(entry.second);
@@ -158,6 +172,7 @@ public:
 
     std::vector<std::string> getCommitPrefix(const std::string& prefix) const {
         std::shared_lock lock(mutex_);
+        if (!learningEnabled_) return {};
         std::vector<std::string> res;
         for (const auto& entry : commitHistory_) {
             if (entry.first.size() > prefix.size() &&
@@ -171,16 +186,19 @@ public:
 
     std::vector<std::pair<std::string, std::string>> getCommitHistorySnapshot() const {
         std::shared_lock lock(mutex_);
+        if (!learningEnabled_) return {};
         return {commitHistory_.begin(), commitHistory_.end()};
     }
 
     size_t bigramKeyCount() const {
         std::shared_lock lock(mutex_);
+        if (!learningEnabled_) return 0;
         return bigramHistory_.size();
     }
 
     std::string lastCommittedWord() const {
         std::shared_lock lock(mutex_);
+        if (!learningEnabled_) return {};
         return lastCommittedWord_;
     }
 
@@ -350,7 +368,33 @@ private:
         }
     }
 
+    void clearInMemoryLocked() {
+        commitHistory_.clear();
+        bigramHistory_.clear();
+        bigramKeyOrder_.clear();
+        lastCommittedWord_.clear();
+        decayHistory_ = DecayHistory{};
+    }
+
+    void loadFromCurrentPathsLocked() {
+        if (historyPath_.empty()) return;
+        platform::ScopedFileLock fileLock(lockPath_);
+        if (!fileLock.isLocked()) {
+            return;
+        }
+        std::error_code ec;
+        if (std::filesystem::exists(historyPath_, ec) && !std::filesystem::is_symlink(historyPath_, ec)) {
+            loadHistoryLocked();
+        }
+        if (std::filesystem::exists(decayHistoryPath_, ec) && !std::filesystem::is_symlink(decayHistoryPath_, ec)) {
+            decayHistory_.load(decayHistoryPath_);
+        }
+    }
+
     mutable std::shared_mutex mutex_;
+    bool learningEnabled_ = true;
+    std::atomic<bool> learningEnabledAtomic_{true};
+    std::filesystem::path configuredUserDir_;
     std::deque<std::pair<std::string, std::string>> commitHistory_;
     std::map<std::string, std::vector<std::string>> bigramHistory_;
     std::deque<std::string> bigramKeyOrder_;

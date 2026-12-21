@@ -30,7 +30,7 @@ using namespace mokz::ipc;
 MOKZ_TEST(FrameHeaderFixedWidthLittleEndianGoldenBytes) {
     FrameHeader h;
     h.magic       = kMagic;           // 0x5A4B4F4D -> 'M','O','K','Z'
-    h.version     = kProtocolVersion; // 2 -> 02 00
+    h.version     = kProtocolVersion; // 3 -> 03 00
     h.msgType     = static_cast<std::uint16_t>(MsgType::KeyEvent); // 0x0202 -> 02 02
     h.flags       = kFlagResponse;    // 1 -> 01 00 00 00
     h.payloadSize = 0x00010203u;      // 03 02 01 00 (<= 256 KiB)
@@ -41,7 +41,7 @@ MOKZ_TEST(FrameHeaderFixedWidthLittleEndianGoldenBytes) {
 
     const std::array<std::uint8_t, kFrameHeaderSize> expected = {
         0x4Du, 0x4Fu, 0x4Bu, 0x5Au, // magic "MOKZ"
-        0x02u, 0x00u,               // version = 2
+        0x03u, 0x00u,               // version = 3
         0x02u, 0x02u,               // msg_type = 0x0202
         0x01u, 0x00u, 0x00u, 0x00u, // flags = kFlagResponse
         0x03u, 0x02u, 0x01u, 0x00u, // payload_size = 0x00010203
@@ -86,10 +86,15 @@ MOKZ_TEST(FrameHeaderValidationAndBoundaries) {
     badMagic[0] ^= 0xFFu;
     EXPECT_EQ(decodeFrameHeader(badMagic, kFrameHeaderSize, out), HeaderError::BadMagic);
 
-    // Version mismatch: 旧 v1 および未知の将来バージョン双方を安全拒否
+    // Version mismatch: 旧 v1 / v2 および未知の将来バージョンを安全拒否
     FrameHeader legacyVer = valid;
     legacyVer.version     = kProtocolVersionV1;
     encodeFrameHeader(legacyVer, raw);
+    EXPECT_EQ(decodeFrameHeader(raw, kFrameHeaderSize, out), HeaderError::VersionMismatch);
+
+    FrameHeader legacyVer2 = valid;
+    legacyVer2.version     = kProtocolVersionV2;
+    encodeFrameHeader(legacyVer2, raw);
     EXPECT_EQ(decodeFrameHeader(raw, kFrameHeaderSize, out), HeaderError::VersionMismatch);
 
     FrameHeader futureVer = valid;
@@ -265,8 +270,8 @@ MOKZ_TEST(ProtocolV2SingleKanjiExpandedAndCandidateKindsRoundTrip) {
         EXPECT_TRUE(buildMessageFrame(MsgType::SessionStateResp, kFlagResponse, 204, invalidKind).empty());
     }
 
-    // 3. 旧 v1 バイナリ混在時の安全性:
-    //    - ヘッダ version=1 は HeaderError::VersionMismatch で即拒否
+    // 3. 旧 v1 / v2 バイナリ混在時の安全性 + v3 SegmentEditing / Home / End ラウンドトリップ:
+    //    - ヘッダ version=1 / version=2 は HeaderError::VersionMismatch で即拒否
     //    - v1 相当ペイロード（singleKanjiExpanded / itemKinds 欠落）は復号失敗しメモリ破壊しない
     {
         FrameHeader v1Hdr;
@@ -278,6 +283,34 @@ MOKZ_TEST(ProtocolV2SingleKanjiExpandedAndCandidateKindsRoundTrip) {
         encodeFrameHeader(v1Hdr, raw);
         FrameHeader parsed;
         EXPECT_EQ(decodeFrameHeader(raw, kFrameHeaderSize, parsed), HeaderError::VersionMismatch);
+
+        FrameHeader v2Hdr = v1Hdr;
+        v2Hdr.version     = kProtocolVersionV2;
+        encodeFrameHeader(v2Hdr, raw);
+        EXPECT_EQ(decodeFrameHeader(raw, kFrameHeaderSize, parsed), HeaderError::VersionMismatch);
+
+        // v3: ImeMode::SegmentEditing (3) と KeyCode::Home / End ラウンドトリップ
+        SessionStateResponse segEditResp;
+        segEditResp.status                  = Status::Ok;
+        segEditResp.sessionId               = 7;
+        segEditResp.snapshot.consumed       = true;
+        segEditResp.snapshot.mode           = ImeMode::SegmentEditing;
+        segEditResp.snapshot.hasComposition = true;
+        segEditResp.snapshot.preedit.push_back({"東京", PreeditStyle::Highlight});
+        segEditResp.snapshot.charPos           = 2;
+        segEditResp.snapshot.preeditCursorByte = 6;
+        assertRoundTrip(MsgType::SessionStateResp, kFlagResponse, 301, segEditResp);
+
+        assertRoundTrip(MsgType::KeyEvent, kFlagNone, 302,
+                        KeyEventRequest{7, KeyEvent{KeyCode::Home, kModNone, 0}}, 12);
+        assertRoundTrip(MsgType::KeyEvent, kFlagNone, 303,
+                        KeyEventRequest{7, KeyEvent{KeyCode::End, kModNone, 0}}, 12);
+        EXPECT_FALSE(isValidKeyEvent(KeyEvent{static_cast<KeyCode>(static_cast<std::uint16_t>(KeyCode::End) + 1u), kModNone, 0}));
+
+        // 不正 ImeMode (SegmentEditing + 1 = 4) は拒否されること
+        SessionStateResponse badMode = segEditResp;
+        badMode.snapshot.mode        = static_cast<ImeMode>(static_cast<std::uint8_t>(ImeMode::SegmentEditing) + 1u);
+        EXPECT_TRUE(buildMessageFrame(MsgType::SessionStateResp, kFlagResponse, 304, badMode).empty());
 
         // v1 形式の SessionStateResponse ペイロード（imeOpen までで終了）
         BinaryWriter w(256);

@@ -1,6 +1,6 @@
 #pragma once
 
-// Mokz Named Pipe IPC プロトコル v2 — メッセージ定義と（逆）シリアライズ
+// Mokz Named Pipe IPC プロトコル v3 — メッセージ定義と（逆）シリアライズ
 //
 // mokz_core には依存しない（x86 TSF DLL から利用するため）。サーバー側で
 // mokz::SessionOutput / mokz::KeyEvent との明示的な相互変換を行う。
@@ -59,8 +59,10 @@ enum class KeyCode : std::uint16_t {
     F8             = 16,
     F9             = 17,
     F10            = 18,
+    Home           = 19,
+    End            = 20,
 };
-inline constexpr std::uint16_t kMaxKeyCodeValue = static_cast<std::uint16_t>(KeyCode::F10);
+inline constexpr std::uint16_t kMaxKeyCodeValue = static_cast<std::uint16_t>(KeyCode::End);
 
 enum KeyModifierBits : std::uint8_t {
     kModNone      = 0,
@@ -83,10 +85,12 @@ struct KeyEvent {
 bool isValidKeyEvent(const KeyEvent& ev) noexcept;
 
 enum class ImeMode : std::uint8_t {
-    Inputting     = 0,
-    ConvertStage1 = 1,
-    ConvertStage2 = 2,
+    Inputting      = 0,
+    ConvertStage1  = 1,
+    ConvertStage2  = 2,
+    SegmentEditing = 3,
 };
+inline constexpr std::uint8_t kMaxImeModeValue = static_cast<std::uint8_t>(ImeMode::SegmentEditing);
 
 enum class PreeditStyle : std::uint8_t {
     Underline = 0,

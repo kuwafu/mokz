@@ -53,6 +53,28 @@ static constexpr uint8_t kBeamFlagBioOov           = 0x02u;
 static constexpr uint8_t kBeamFlagEnReturnBoundary = 0x04u; // Issue #22: Trie 途切れバックトラック戻り目境界
 static constexpr uint8_t kBeamFlagEnStrong         = 0x08u; // Issue #22: Tier 1 / 破綻 / 大文字の強い英語名詞
 static constexpr uint8_t kBeamFlagEnSubspanSplit   = 0x10u; // Issue #22: より長い英語名詞に包含される途中分割ノード
+static constexpr uint8_t kBeamFlagUserDict         = 0x20u; // Phase 3: 手動 TSV ユーザー辞書 (user_dict.tsv) 注入ノード
+
+struct UserDictNode {
+    std::string_view surface;
+    uint16_t         left_pos_id  = 1851u;
+    uint16_t         right_pos_id = 1851u;
+    int16_t          cost         = 1500;
+};
+
+struct UserDictView {
+    const void* ctx = nullptr;
+    size_t (*match_prefixes)(const void* ctx,
+                             std::string_view yomi_tail,
+                             uint32_t* out_idx,
+                             size_t* out_yomi_bytes,
+                             size_t max_out) noexcept = nullptr;
+    UserDictNode (*get_node)(const void* ctx, uint32_t idx) noexcept = nullptr;
+
+    bool isValid() const noexcept {
+        return ctx != nullptr && match_prefixes != nullptr && get_node != nullptr;
+    }
+};
 
 struct alignas(32) BeamNode {
     uint32_t token_idx;      // WordToken index (UINT32_MAX = BOS or OOV; when English = en_dict key ID)
@@ -936,7 +958,8 @@ public:
         const std::vector<int>* forced_boundaries = nullptr,
         std::vector<std::vector<WordSegment>>* out_segments = nullptr,
         const EnAlignmentView* align = nullptr,
-        bool suppress_english = false
+        bool suppress_english = false,
+        const UserDictView* user_dict = nullptr
     ) const {
         const auto& cfg = kDefaultNodeScoringConfig;
         if (out_segments) out_segments->clear();
@@ -1003,7 +1026,7 @@ public:
             if (pos > 0 && bucket_sz[pos] > 0) {
                 finalizePositionBeam(ws, ws.buckets[pos], bucket_sz[pos], pos,
                                      active_start[pos], active_count[pos],
-                                     active_align);
+                                     active_align, user_dict);
             }
 
             const uint16_t b_start = active_start[pos];
@@ -1655,6 +1678,68 @@ public:
                 }
             }
 
+            // --- [C2. 手動 TSV ユーザー辞書 (user_dict.tsv) ノード注入] ---
+            if (user_dict != nullptr && user_dict->isValid()) {
+                uint32_t ud_idx[16];
+                size_t   ud_bytes[16];
+                const size_t ud_cnt = user_dict->match_prefixes(
+                    user_dict->ctx, std::string_view(prefix_ptr, prefix_len),
+                    ud_idx, ud_bytes, 16u);
+                for (size_t ui = 0u; ui < ud_cnt; ++ui) {
+                    const size_t match_bytes = ud_bytes[ui];
+                    int end_char = pos + 1;
+                    while (end_char <= n_chars && char_offsets[end_char] < char_offsets[pos] + match_bytes) {
+                        ++end_char;
+                    }
+                    if (end_char > n_chars || char_offsets[end_char] != char_offsets[pos] + match_bytes) {
+                        continue;
+                    }
+                    if (forced_boundaries) {
+                        bool cross = false;
+                        for (int fb : *forced_boundaries) {
+                            if (pos < fb && end_char > fb) { cross = true; break; }
+                        }
+                        if (cross) continue;
+                    }
+                    const UserDictNode un = user_dict->get_node(user_dict->ctx, ud_idx[ui]);
+                    if (un.surface.empty()) continue;
+                    matched_any = true;
+
+                    int32_t best_c = kInfCost;
+                    int32_t best_p = -1;
+                    for (uint16_t bi = 0; bi < b_cnt; ++bi) {
+                        const int32_t p_idx = static_cast<int32_t>(b_start + bi);
+                        const BeamNode& prev = ws.arena[p_idx];
+                        const bool prev_is_en  = (prev.flags & kBeamFlagEnglish) != 0u;
+                        const bool prev_is_ret = (prev.flags & kBeamFlagEnReturnBoundary) != 0u;
+                        if (prev_is_en && !prev_is_ret) continue;
+                        const int32_t pos_trans = prev_is_en
+                                                      ? std::min(getPosCost(prev.right_pos_id, un.left_pos_id),
+                                                                 getPosCost(0, un.left_pos_id))
+                                                      : getPosCost(prev.right_pos_id, un.left_pos_id);
+                        const int32_t en_ret_pen =
+                            prev_is_en ? cfg.english_after_non_particle_penalty : 0;
+                        const int32_t c = saturateAddInt32(
+                            prev.cum_cost,
+                            saturateAddInt32(saturateAddInt32(pos_trans, static_cast<int32_t>(un.cost)),
+                                             en_ret_pen));
+                        if (c < best_c) {
+                            best_c = c;
+                            best_p = p_idx;
+                        }
+                    }
+                    if (best_p >= 0) {
+                        const uint8_t next_depth = static_cast<uint8_t>(
+                            ws.arena[best_p].depth < 254 ? ws.arena[best_p].depth + 1 : 254);
+                        push_to_bucket(end_char, BeamNode{
+                            ud_idx[ui], best_p, best_c, {0, 0, 0},
+                            un.right_pos_id, static_cast<uint8_t>(pos), static_cast<uint8_t>(end_char),
+                            next_depth, kBeamFlagUserDict, 0, 0
+                        });
+                    }
+                }
+            }
+
             // OOV フォールバック (未知文字でも探索が途切れない保証)
             if (!matched_any && bucket_sz[pos + 1] == 0) {
                 int32_t p_idx = -1;
@@ -1690,7 +1775,7 @@ public:
         if (bucket_sz[n_chars] > 0) {
             finalizePositionBeam(ws, ws.buckets[n_chars], bucket_sz[n_chars], n_chars,
                                  active_start[n_chars], active_count[n_chars],
-                                 active_align);
+                                 active_align, user_dict);
         }
 
         // 4. EOS 連接評価 ＆ Top-N 文字列パス復元 (重複表記排除つき)
@@ -1734,6 +1819,8 @@ public:
                     const std::string_view en_sv =
                         resolveEnglishSurface(n, align, en_scratch, sizeof(en_scratch));
                     candidate.append(en_sv);
+                } else if ((n.flags & kBeamFlagUserDict) != 0u && user_dict != nullptr && user_dict->isValid()) {
+                    candidate.append(user_dict->get_node(user_dict->ctx, n.token_idx).surface);
                 } else if (n.token_idx == UINT32_MAX) {
                     candidate.append(yomi.substr(
                         char_offsets[n.start_char],
@@ -1817,6 +1904,10 @@ public:
                                                               static_cast<size_t>(bn.end_char))) {
                                 covers_broken = true;
                             }
+                        } else if ((bn.flags & kBeamFlagUserDict) != 0u && user_dict != nullptr && user_dict->isValid()) {
+                            const UserDictNode un = user_dict->get_node(user_dict->ctx, bn.token_idx);
+                            lid   = un.left_pos_id;
+                            wcost = static_cast<float>(un.cost);
                         } else if (bn.token_idx == UINT32_MAX) {
                             lid = bn.right_pos_id;
                             if (bn.right_pos_id == 2044) {
@@ -1975,6 +2066,12 @@ public:
                                                    ? (static_cast<int32_t>(en_entries_[bn.token_idx].base_cost) +
                                                       cfg.english_dict_base_penalty)
                                                    : computeBioOovNodeCost(cfg);
+                        } else if ((bn.flags & kBeamFlagUserDict) != 0u && user_dict != nullptr && user_dict->isValid()) {
+                            const UserDictNode un = user_dict->get_node(user_dict->ctx, bn.token_idx);
+                            seg.surface      = std::string(un.surface);
+                            seg.left_pos_id  = un.left_pos_id;
+                            seg.right_pos_id = un.right_pos_id;
+                            seg.cost         = un.cost;
                         } else if (bn.token_idx == UINT32_MAX) {
                             seg.surface      = seg.yomi;
                             seg.left_pos_id  = bn.right_pos_id;
@@ -2769,7 +2866,8 @@ private:
         int /*pos*/,
         uint16_t& out_start,
         uint16_t& out_cnt,
-        const EnAlignmentView* align = nullptr
+        const EnAlignmentView* align = nullptr,
+        const UserDictView* user_dict = nullptr
     ) const noexcept {
         const uint16_t pre_k = std::min<uint16_t>(sz, static_cast<uint16_t>(kPrePruneWidth));
         if (sz > pre_k) {
@@ -2783,12 +2881,18 @@ private:
             BeamNode& node = buf[i];
             const BeamNode& prev = ws.arena[node.prev_node_idx];
             const bool is_en = (node.flags & kBeamFlagEnglish) != 0u;
+            const bool is_ud = (node.flags & kBeamFlagUserDict) != 0u;
 
             uint32_t w4 = 1;
             if (is_en) {
                 char surf_scratch[32];
                 const std::string_view sv =
                     resolveEnglishSurface(node, align, surf_scratch, sizeof(surf_scratch));
+                if (!sv.empty()) {
+                    w4 = hashWord(sv);
+                }
+            } else if (is_ud && user_dict != nullptr && user_dict->isValid()) {
+                const std::string_view sv = user_dict->get_node(user_dict->ctx, node.token_idx).surface;
                 if (!sv.empty()) {
                     w4 = hashWord(sv);
                 }
@@ -2805,7 +2909,7 @@ private:
                 prev.w_hash[0], prev.w_hash[1], prev.w_hash[2], w4, node.depth);
             node.cum_cost = saturateAddInt32(node.cum_cost, lm.cost_adjustment);
 
-            if (!is_en && node.token_idx != UINT32_MAX && lm.matched_order == 0) {
+            if (!is_en && !is_ud && node.token_idx != UINT32_MAX && lm.matched_order == 0) {
                 const auto& cfg = kDefaultNodeScoringConfig;
                 const int char_len = static_cast<int>(node.end_char) - static_cast<int>(node.start_char);
                 if (char_len >= 1 && char_len <= 4) {

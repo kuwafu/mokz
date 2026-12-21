@@ -1,6 +1,7 @@
 ﻿param(
     [string]$InstallDir = (Join-Path $env:ProgramFiles "Mokz"),
-    [switch]$PauseOnExit
+    [switch]$PauseOnExit,
+    [switch]$NoWizard
 )
 
 $ErrorActionPreference = "Stop"
@@ -111,7 +112,8 @@ try {
         @{ Source = (Join-Path $srcBinDir "mokz_server.exe");  Destination = (Join-Path $InstallDir "mokz_server.exe");  Required = $true },
         @{ Source = (Join-Path $srcBinDir "mokz_tsf_x64.dll"); Destination = (Join-Path $InstallDir "mokz_tsf_x64.dll"); Required = $true },
         @{ Source = (Join-Path $srcBinDir "mokz_tsf_x86.dll"); Destination = (Join-Path $InstallDir "mokz_tsf_x86.dll"); Required = $true },
-        @{ Source = (Join-Path $srcBinDir "mokz_ipc_cli.exe"); Destination = (Join-Path $InstallDir "mokz_ipc_cli.exe"); Required = $true }
+        @{ Source = (Join-Path $srcBinDir "mokz_ipc_cli.exe"); Destination = (Join-Path $InstallDir "mokz_ipc_cli.exe"); Required = $true },
+        @{ Source = (Join-Path $srcBinDir "mokz.exe");         Destination = (Join-Path $InstallDir "mokz.exe");         Required = $true }
     )
     $swapResult = Invoke-MokzAtomicBinarySwap `
         -FilePairs $binaryPairs `
@@ -124,7 +126,7 @@ try {
         }
     }
 
-    foreach ($optFile in @("mokz_deploy_helpers.ps1", "uninstall.ps1", "LICENSE", "THIRD_PARTY_LICENSES.md")) {
+    foreach ($optFile in @("mokz_deploy_helpers.ps1", "configure.ps1", "configure.bat", "uninstall.ps1", "LICENSE", "THIRD_PARTY_LICENSES.md")) {
         $optSrc = Join-Path $srcBinDir $optFile
         if (Test-Path -LiteralPath $optSrc) {
             Copy-Item -LiteralPath $optSrc -Destination (Join-Path $InstallDir $optFile) -Force
@@ -234,6 +236,21 @@ try {
         Write-Host "  ※ 更新前から起動していたアプリ（Explorer / ブラウザ / メモ帳等）が旧 DLL をメモリ上に保持している場合があります。" -ForegroundColor Yellow
         Write-Host "     最新 DLL を反映するには、該当アプリを再起動するか Windows から一度サインアウトして再サインインしてください。" -ForegroundColor Yellow
     }
+
+    $configureScript = Join-Path $InstallDir "configure.ps1"
+    $mokzConfigExe   = Join-Path $InstallDir "mokz.exe"
+    if (-not $NoWizard -and
+        [Environment]::UserInteractive -and
+        -not [Console]::IsInputRedirected -and
+        (Test-Path -LiteralPath $configureScript) -and
+        (Test-Path -LiteralPath $mokzConfigExe)) {
+        try {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $configureScript -MokzExe $mokzConfigExe -WizardMode | Out-Null
+        } catch {
+            Write-Host "  [警告] 初期設定ダイアログをスキップしました: $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
+    Write-Host "  ※ 設定（Mozc / MS-IME 互換・ユーザー辞書・学習機能）は後から `"$(Join-Path $InstallDir 'configure.bat')`" または `"$mokzConfigExe config`" で変更できます。"
 } catch {
     $exitCode = 1
     Write-Host ""

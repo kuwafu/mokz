@@ -149,6 +149,56 @@ sudo ./install.sh
 
 ---
 
+## 設定・プロファイル切替・ユーザー辞書
+
+`mokz` は単一バイナリ・単一コアのまま、正本設定ファイル `config.ini` で **Mozc 互換（既定）** と **MS-IME 互換** を切り替えられます。再インストールや DLL 再登録は不要で、設定・ユーザー辞書の変更はフォーカス切替や保守タイマー等の低頻度タイミングで自動反映されます（未確定入力中のプロファイル変更は確定後に反映）。
+
+### 設定・ユーザー辞書の配置パス
+
+| OS | 設定ファイル (`config.ini`) | ユーザー辞書 (`user_dict.tsv`)・学習履歴 |
+| --- | --- | --- |
+| **Windows** | `%LOCALAPPDATA%\Mokz\config.ini` | `%LOCALAPPDATA%\Mokz\user_dict.tsv`（学習履歴と同フォルダ） |
+| **Linux** | `${XDG_CONFIG_HOME:-$HOME/.config}/mokz/config.ini` | `$HOME/.local/share/fcitx5/mokz/user_dict.tsv`（学習履歴と同フォルダ） |
+
+### 設定 CLI（`mokz config`）と Windows 設定画面
+
+```bash
+# 対話式ウィザード（TTY のみ。非 TTY では終了コード 2）
+mokz config
+
+# 非対話更新（未指定キーや非公開キー commit_on_segment_move は保持）
+mokz config --profile mozc --user-dict on --learning off
+
+# 有効設定と config.ini パスの確認
+mokz config --show
+
+# 既定値で config.ini を再生成
+mokz config --reset
+```
+
+- **Windows**: `C:\Program Files\Mokz\configure.bat`（PowerShell + WinForms 1 画面。内部で `mokz.exe config` を呼び出し、TSF DLL には UI を同梱しません）から同じ 3 項目（キー操作スタイル・ユーザー辞書・学習機能）の変更と `%LOCALAPPDATA%\Mokz\` の表示ができます。初回導入時 `install.ps1` は対話実行時のみウィザードを起動します（非対話／自動化時は `-NoWizard` を指定）。
+- **Linux**: `fcitx5-configtool`（`FCITX_CONFIGURATION`）連携は未実装（Phase 5 候補）のため、`mokz config` を使用してください。
+
+`user_dict = false` / `learning = false` を指定しても既存ファイルは削除されず、メモリ上での読み込み・適用（`learning` は書き込みも）のみ停止します。`true` へ戻すと再読み込みされます。
+
+### 手動ユーザー辞書（`user_dict.tsv`）形式
+
+- 文字コード: **UTF-8（BOM 任意）**、区切り: **タブ（`\t`）**、列構成: `読み\t表記\t品詞`
+- `#` で始まるコメント行と空行は無視されます。品詞列を省略した場合は一般名詞（`1851`）として登録されます。
+- 対応品詞カテゴリ（Mozc `id.def` 検証済み ID 固定マップ）:
+  - `名詞` / `一般名詞` / `名詞,一般` → `1851`
+  - `サ変名詞` / `サ変` / `名詞,サ変接続` → `1841`
+  - `固有名詞` / `名詞,固有名詞,一般` → `1920`
+  - `人名` / `名詞,固有名詞,人名,一般` → `1921`
+  - `名` / `名詞,固有名詞,人名,名` → `1922`
+  - `姓` / `名詞,固有名詞,人名,姓` → `1923`
+  - `地名` / `地域` / `名詞,固有名詞,地域,一般` → `1924`
+  - `接尾人名` / `名詞,接尾,人名` → `1999`
+  - `数` / `数詞` / `名詞,数` → `2044`
+- 未検証の品詞カテゴリ（例: `副詞` / `感動詞` / `組織` 等）や未知のカテゴリ名はクラッシュせず `1851`（一般名詞）へフォールバックし、1 行警告を出します。
+
+---
+
 ## アーキテクチャ
 
 共通コアと各プラットフォームフロントエンドを疎結合に分離したモノレポ構成を採用しています。

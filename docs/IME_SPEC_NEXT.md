@@ -1,116 +1,235 @@
-# Mokz 次期変換エンジン・状態遷移仕様書 (v2.1 ターゲット)
+# Mokz 次期仕様書（IME_SPEC_NEXT）
 
-本ドキュメントは、変換エンジンのスコアリング再調整、英語名詞限定・日本語戻り目検出、および MS-IME 準拠の 5 状態イベント遷移（α ⇄ β ⇄ γ / ε → Δ）の厳密な実装仕様を定義する。
+## 0. 設計原則
 
----
+1. **1バイナリ・1コア・正本設定ファイル1枚**
+   - `msime` / `mozc` の切り替えで別ビルドは作らない。
+   - コアは外部 GUI 依存ゼロのヘッドレス設計とし、設定 UI・インストーラーは `config.ini` を読み書きする薄い皮に限定する。
+2. **テーブル駆動の状態機械（Mozc 流 `(State, Key) -> Command`）**
+   - `MokzSession` 内に `if (profile == MSIME)` のような条件分岐を散らさない。
+   - キーマップテーブルを 2 枚（`mozc` / `msime`）持ち、セッション本体は `Command` を実行するだけにする。
+3. **単一真実源（SSOT）と履歴フラグの排除**
+   - 候補窓の開閉や選択中フォーカスは `SessionState`（`β` / `γ` 等）から一意に決定し、「一度 `γ` に入った」等の残留しやすい別フラグを持たない。
+4. **状態数の最小化と `ε` の完全隔離**
+   - 基本コアは `OFF` / `IDLE` / `α` / `β` / `γ`（＋確定アクション `Δ`）とする。
+   - `ζ`（文節長変更専用状態）は廃止し、`β` / `γ` 状態のまま伸縮を実行する。
+   - `ε`（`SEGMENT_EDITING`）は `msime` プロファイル専用の隔離サブ状態とし、`mozc` プロファイルからは到達不能にする。
 
-## 1. 変換エンジンのノードスコア統一下方修正
-対象: `third_party/hp-ime/include/`, `core/include/mokz/nlp/`, `core/src/nlp/`, `core/include/mokz/session/candidate_builder.hpp`
+## 1. 設定ファイル仕様（`config.ini`）
 
-- **定数の一元化**: 各所に散在するマジックナンバーを廃止し、専用スコア調整構造体・定数テーブルへ集約する。
-- **下方修正対象（統一スケールで減点／コスト加算）**:
-  1. **単体漢字ノード**: 通常変換パスにおける UTF-8 1コードポイントの CJK 統合漢字（明示的な「単漢字...」展開メニュー `buildSingleKanjiCandidates` は対象外）。
-  2. **単語ノード**: 英語辞書・BIO Tagger 由来の英単語ノード、および日本語辞書内で接続コストが軽すぎて長文節を分断する 1〜2 文字の短単語。
-  3. **アラビア数字ノード**: 日本語読み（「いち」「に」「し」等）から生成される半角・全角アラビア数字（助詞「に」、活用語「し」「して」、漢数字熟語が優先されるよう調整。ただし「100円」「2026年」等の助数詞・連続数字結合は候補として維持）。
+### 1.1 配置パス
+- **Windows**: `%LOCALAPPDATA%\Mokz\config.ini`
+- **Linux**: `${XDG_CONFIG_HOME:-$HOME/.config}/mokz/config.ini`
+- 辞書ファイル・学習履歴は既存のデータディレクトリ（Windows: `%LOCALAPPDATA%\Mokz\`、Linux: `$HOME/.local/share/fcitx5/mokz`）に配置し、`config.ini` とは関心を分離する。
+- 手動ユーザー辞書は既存データディレクトリ直下の `user_dict.tsv`（Windows: `%LOCALAPPDATA%\Mokz\user_dict.tsv`、Linux: `$HOME/.local/share/fcitx5/mokz/user_dict.tsv`）を使用する（UTF-8 TSV: `読み\t表記\t品詞`、`#` コメント・空行無視、品詞省略時は一般名詞 `1851`、主要カテゴリ→Mozc 品詞 ID の固定マップ）。
 
----
+### 1.2 スキーマ（最小構成）
 
-## 2. 英語候補の名詞限定化と日本語への戻り目境界検出
-- **名詞限定フィルタ**: 英語辞書（`en_dict`）および BIO Tagger による英語候補採用を**名詞（固有名詞・一般名詞・略語・技術用語）のみ**に限定し、前置詞・冠詞・代名詞・一般動詞などの機能語や日本語短文節と衝突する語を除外する。
-- **日本語への戻り目検出（ハードコード助詞リスト禁止・Trie途切れ＆バックトラック方式）**:
-  - ハードコードした助詞文字列による強制分割は行わない（`node`/`gemini`/`cache` 等の誤分割防止、および `windowsban`・`pythonkaku` 等の助詞なし複合語への対応のため）。
-  - **Trie 前方一致途切れ＋最長英語名詞バックトラック**: 英字列を左から走査し、`en_dict`（名詞限定）への前方一致候補が存在する間は英語として伸長する。前方一致が途切れた時点で、直前に完全一致していた**最長の英語名詞終端**までバックトラックする。
-  - **日本語側への受け渡し条件**: バックトラック後の残余文字列の先頭が有効な日本語ローマ字（かな変換可能かつ日本語辞書に成立）である場合に限り、その位置を日本語への戻り目（文節境界）として `[英語名詞] + [日本語]` に分割する（例: `linuxwo` → `[Linux] + [を]`、`buildsuru` → `[build] + [する]`、`windowsban` → `[Windows] + [版]`）。残余側も英語名詞として成立する場合（例: `buildtool`）は日本語化せず英語として扱う。
-  - **ラティス合流と最長英語優先**: 英語名詞ノードには Mozc の名詞／サ変接続系 POS ID を割り当てて後続の日本語ラティスへ接続エッジを張る。長い 1 つの英単語と「短い英単語＋日本語」が競合した場合（例: `window` vs `win`+`どう`、`cargo` vs `car`+`ご`）は、最長スパンが英語辞書に存在するパスを優先（途中分割へペナルティを付与し、定数は `NodeScoringConfig` へ集約）する。
----
+    # UI 公開項目（3項目固定）
+    profile = mozc                 # mozc | msime
+    user_dict = true               # true | false（手動TSVユーザー辞書）
+    learning = true                # true | false（自動学習・変換履歴）
 
-## 3. ギリシア文字辞書・JSIME モード IDLE 時全角スペース
-- **ギリシア文字辞書**: システム辞書／記号展開テーブルにギリシア文字全 24 文字（大文字・小文字・語末シグマ `ς`）を追加（`あるふぁ`→`α`/`Α` 〜 `おめが`→`ω`/`Ω`、および `ぎりしゃ` で全種展開）。
-- **IDLE 時全角スペース**: JSIME（MS-IME）モードかつ未入力待機状態（IDLE）において、単体 `Space` で全角スペース ` `（U+3000）、`Shift + Space` で半角スペース ` `（U+0020）を出力する。
+    # 上級者向け非公開項目（UI には表示しない）
+    # パターンB（予約・Phase 5 候補 / 現時点では未接続）: → で先頭文節を Δ 部分確定して進む
+    commit_on_segment_move = false # false | true
 
----
+### 1.3 各キーの厳密定義・バリデーション
+- **パース規則**: UTF-8（BOM 任意）、`key = value` 形式、`#` および `;` 以降をコメントとして無視。キー名・値はトリムし小文字化して解釈する。
+- **異常値・欠損時**: クラッシュや起動拒否はせず、該当キーのみ既定値へフォールバックし、診断ログに 1 行警告を出す。既存ファイルは自動上書きしない。
+- **既定値**:
+  - `profile`: `mozc`（配布時ウィザードや初期設定で選択した値を書き込む。未指定・非対話導入時は既定値を使用）
+  - `user_dict`: `true`
+  - `learning`: `true`
+  - `commit_on_segment_move`: `false`
+- **OFF 時の挙動（ファイル非破壊）**:
+  - `user_dict = false`: ユーザー辞書ファイルは削除せず、読み込み・適用をメモリ上でスキップする。
+  - `learning = false`: 既存学習ファイルは削除せず、**読み込み・書き込み（確定時更新）を両方カット**し、素の辞書＋言語モデルのみで動作する。
+- **反映タイミング**: 設定ファイル変更後、再インストールや DLL 再登録なしで反映する（`EngineRuntime::reloadConfigAndUserDictIfChanged()` により、変換ホットパス外で `mtime` / サイズ変化を軽量検知して再読込する。Windows `mokz_server` は保守タイマー／`CreateSession` 時、Linux `fcitx5` は `activate()` 時、Linux `ibus` は初期化／`focus_in()`／`enable()` 時。進行中の未確定入力を壊さないよう、プロファイル切替はアイドル時へ遅延適用する）。
 
-## 4. 状態定義とイベント遷移仕様（α ⇄ β ⇄ γ / ε → Δ）
+## 2. CLI / 初回ウィザード / 設定 UI 仕様
 
-| 記号 | 状態名 | 定義 |
-| :--- | :--- | :--- |
-| **α** | 未変換入力 (`INPUTTING`) | 文字入力直後の未確定・文節区分け前状態 |
-| **β** | 一括変換 (`CONVERT_STAGE2` / 候補非表示) | 文節ごとの一時区分け済み状態（候補ポップアップ非表示） |
-| **γ** | 個別文節変換 (`CONVERT_STAGE2` / 候補表示) | 選択中 1 文節の候補ポップアップ展開状態 |
-| **ε** | 文節編集中 (`SEGMENT_EDITING`) | β/γ で選択中文節を `BackSpace` で 1 文字以上削った後の局所編集・追記再変換状態 |
-| **Δ** | 確定 | 文字列が確定して入力欄へコミットされた状態 |
+### 2.1 共通窓口: `mokz config`（C++20 標準ライブラリのみ・依存ゼロ）
 
-### 4.1 状態 α（未変換入力）
-- **全文ローマ字巻き戻しの完全廃止**: 途中のタイポ（母音が続かない子音残し）や英語名詞が混ざっても、すでにひらがな化されている先行部分まで遡って**未確定全文をローマ字表示に巻き戻すことを禁止**する。未確定子音や英語名詞は局所保持し、日本語への戻り目以降はひらがな変換を維持する。
-- `Left` / `Right`: 1文字単位の縦棒キャレット移動（**α → α**）。
-- `Space`: 中身が英字のみ・英字混在であっても半角スペース確定にせず、**必ず α → β** へ遷移する。
-- `Enter`: 現在の未変換文字列をそのまま確定（**α → Δ**）。
-- `Esc`: 入力破棄（**α → IDLE**）。
+| 呼び出し | 挙動 |
+| :--- | :--- |
+| `mokz config`（引数なし・TTY） | 対話式ウィザード（`1) Mozc互換 2) MS-IME互換` → `user_dict` → `learning` → 保存確認） |
+| `mokz config`（引数なし・非TTY） | 対話待ちせず終了コード `2` で終了（`isatty()` ガード必須） |
+| `--profile <mozc\|msime>` | 非対話で `profile` のみ更新 |
+| `--user-dict <on\|off>` | 非対話で `user_dict` のみ更新 |
+| `--learning <on\|off>` | 非対話で `learning` のみ更新 |
+| `--show` | 現在の有効設定と `config.ini` パスを出力（診断用） |
+| `--reset` | 既定値で `config.ini` を再生成 |
 
-### 4.2 状態 β・γ 共通キャレット描画規則（TSF / Fcitx5 / IBus）
-- 長さ 0 の `SetSelection`（縦棒キャレット / `charPos` / `preeditCursorByte`）は途中の文節境界へ刺さらないよう、状態 β・γ の双方で**常にコンポジション全体の末尾（一番右端）**に配置する。
-- 現在選択中の文節（`focusedSegmentIndex_`）の強調表示（太下線・フォーカス属性）は維持し、文節移動・伸縮・候補切替時も縦棒キャレットはコンポジション全体末尾へ同期すること。
+- 複数フラグ同時指定可（例: `mokz config --profile mozc --user-dict on --learning off`）。
+- 指定されなかった既存キー（`commit_on_segment_move` を含む）は必ず保持して書き戻す。
+- 書き込みは一時ファイル出力 → アトミックリネームで破損を防ぐ。
+- 終了コード: `0` = 成功 / `1` = I/O・内部エラー / `2` = 引数不正・非 TTY。
 
-### 4.3 状態 β（一括変換・候補ポップ非表示）
-- `Left` / `Right`: 選択文節を前後へ移動（**β → β**、選択文節の強調表示を移動し、縦棒はコンポジション全体末尾を維持）。
-- `Shift + Left` / `Shift + Right`: 選択文節の長さを伸縮し、後続文節を自動再分割（**β → β**、縦棒はコンポジション全体末尾へ同期）。
-- `Space` / `Down`: `focusedSegmentIndex_` を維持したまま候補ポップアップを展開し **β → γ**。
-- `Enter`: 全文確定（**β → Δ**）。
-- 新規文字入力（ローマ字・記号等）: 通常の β（BS 削除していない状態）では現在の変換全体を自動確定（**β → Δ**）したうえで、新しい文字から新規 **α** を開始する（ハイブリッド自動確定ルール）。
-- `BackSpace`: 確定（Δ）もひらがな読みへの巻き戻しも文節一括全消しも行わず、削除前の変換状態（文節配列・フォーカス位置・候補状態・元の β/γ 状態）をロールバック用に退避したうえで、**選択中文節（`focusedSegmentIndex_`）の表示文字列そのものから末尾 1 文字を直接削除**して専用状態 **ε (`SEGMENT_EDITING`)** へ遷移する（例: `同仕様` → `同仕` → `同` → 空）。単一文節で全文字を削除してコンポジション全体が空になった場合のみ **IDLE** へ戻る。
-- `Esc`: 変換を解いて未変換状態へ戻る（**β → α**、縦棒キャレットはコンポジション全体末尾）。
+### 2.2 OS 別導入・設定導線
+- **Linux（`.deb` / Arch 等）**:
+  - パッケージのインストールスクリプト（`postinst` 等）は完全非対話で既定値を配置する。
+  - 導入後メッセージと README で `mokz config` を案内する。
+  - GUI 派向け拡張（任意・後段）として `FCITX_CONFIGURATION` で `fcitx5-configtool` / KDE Plasma 設定から同じ 3 項目を編集可能にする。
+- **Windows（TSF）**:
+  - 初回ウィザードは既存 `install.ps1` を活かす `PowerShell + WinForms` 1 画面（将来的に Inno Setup / NSIS の 1 ページ）で 3 項目を選んで `mokz config --profile ...` を呼ぶ。
+  - 後からの設定画面も薄いネイティブ画面（WinForms、`csc.exe /target:winexe` 小 EXE、または Win32 `DialogBox` 別 EXE）で 3 項目＋「設定・辞書フォルダを開く」ボタンのみ提供する。TSF DLL には UI を同梱しない。
 
-### 4.4 状態 γ（個別文節変換・候補ポップ表示）
-- **別区切り候補の上位浮上**: `seg[i].start_char` 起点で終端を前後（-2〜+4文字、最大次文節末尾まで）に伸縮させたパスを探索し、デフォルト 1 位とのスコア差が閾値以内の**自然な別区切り候補をポップアップの 2〜4 位へ上位浮上**させる。選択時は残りの読みを即座に再分割して `seg[i+1]` 以降の文節配列を更新する。
-- `Space` / `Down` / `Up` / `PageDown` / `PageUp` / 数字: 候補選択（**γ → γ**、候補長変化時も縦棒はコンポジション全体末尾へ同期）。
-- `Left` / `Right`: `Enter` を挟まず横矢印キーで直接前後文節へ移行可能とし、フロントエンド能力（`FrontendCapabilities`）で複数列グリッドが有効かつ実際に展開中である場合のみグリッド内列移動を優先する（縦棒はコンポジション全体末尾を維持）。
-  - **フロントエンド能力注入（`FrontendCapabilities`）**:
-    - Windows TSF（`mokz_server` 経由含む）: `supportsGridNavigation = true, pageSize = 9, maxGridCols = 4`（最大 4 列 × 9 行グリッド）。
-    - Linux Fcitx5 / IBus: `supportsGridNavigation = false, pageSize = 9, maxGridCols = 1`（1 列縦リスト固定）。
-  - 1 列リスト表示中（または `supportsGridNavigation == false` の 1 列 UI では 10 件以上・単漢字展開中を含む常時）: 現在選択中の候補を文節へ反映したうえで、ポップアップを閉じて前（`Left`）／次（`Right`）の文節へ直接移行（**γ → β**）。
-  - 複数列グリッド表示中（`supportsGridNavigation == true` かつ単漢字展開または 2 列目以降、1 列 `pageSize = 9` 行・最大 `maxGridCols = 4` 列）: グリッド内の左右列移動（`Right` は右隣列、`Left` は左隣列、**γ → γ**）を行いつつ、**左端列での `Left`** は前文節へ、**右端列での `Right`** は次文節へ選択候補を反映して直接移行（**γ → β**）。ページ単位の移動は `PageUp` / `PageDown` を使用する。
-- `Enter`: 現在選択中の候補を文節へ反映したうえで、**ポップを閉じて β へ戻る（γ → β）**。
-- `Esc`: 候補変更を取り消したうえで、**ポップを閉じて β へ戻る（γ → β）**。
-- `BackSpace`: 候補ポップアップを閉じたうえで状態 β と同様に、削除前の γ 状態（候補ポップアップ状態・候補リスト・選択位置・文節配列を含む）をロールバック用に退避し、**選択中文節の表示文字列から末尾 1 文字を直接削除**して専用状態 **ε (`SEGMENT_EDITING`)** へ遷移する（単一文節でコンポジション全体が空になった場合のみ **IDLE**）。
-- `Shift + Left` / `Shift + Right`: 現在文節を伸縮し、後続文節を再分割して候補ポップを更新（**γ → γ**、単漢字展開フラグは解除し、縦棒はコンポジション全体末尾へ同期）。
+## 3. 状態機械仕様（`MokzSession`）
 
-### 4.5 状態 ε（文節編集中: `SEGMENT_EDITING`）
-β または γ で選択中の文節に対して `BackSpace` を押したときに遷移する独立 FSM 状態。`CONVERT_STAGE2` 内の特例フラグではなく専用状態として管理し、純粋判定（`resolveKeyAction()` / `wouldConsume()`）へ完全統合する。
+### 3.1 状態一覧
 
-- **3 分割データモデル**:
-  1. `leftSegments`: 選択文節より左の固定文節群（編集・再変換時も変更しない）。
-  2. `editingSegment`: 削り残した固定テキストプレフィックス（`fixedPrefix`）＋ 新規追加入力用バッファ（`editPreedit` / `editDual` / 英語プレビュー状態）＋ 文節内キャレット位置（`cursorInSeg`）。
-  3. `rightSegments`: 選択文節より右の文節群（元の読みと `DualInputBuffer` 切片を保持）。
-  - ローマ字変換・英語プレビュー・未確定バッファ上限（I-4）は状態 α（`INPUTTING`）と共通部品を利用する。
-  - キャレット表示: 選択中文節を強調表示（`PreeditStyle::Highlight`）しつつ、縦棒キャレット（`charPos` / `preeditCursorByte`）は `editingSegment` 内の正確な編集位置へ配置する。
-- **ハイブリッド自動確定との分離**:
-  - 通常の β / γ では文字入力で自動確定（Δ → α）を維持する。
-  - 状態 **ε 中のみ**印字可能文字（ローマ字・英字・記号・`Shift + 大文字` 等）で自動確定せず、`editingSegment` のカーソル位置へ追記する（**ε → ε**）。
-- **`BackSpace` / `Delete` の挙動と空文節境界**:
-  - `BackSpace`: 未確定ローマ字がある場合は末尾 1 文字を解除し、それ以外は `editingSegment` のカーソル直前 1 UTF-8 文字（新規追記部 → `fixedPrefix` 末尾の順）を削除する（**ε → ε**）。
-  - 複数文節構成で `editingSegment` が空になっても **ε に留まり**、そのまま新しい読みを打ち直せる。
-  - **空文節での追加 `BackSpace` 境界仕様**: `editingSegment` が空（かつ `cursorInSeg == 0`）の状態でさらに `BackSpace` を押した場合、`leftSegments` へ遡って固定文節を破壊せず、**安全な無操作（no-op、消費済み・ε 維持）**とする。単一文節構成（`leftSegments`・`rightSegments` ともに空）で全体が 0 文字になった場合のみ **IDLE** へ戻る。
-  - `Delete`: `editingSegment` 内のカーソル直後 1 UTF-8 文字を削除する（単一文節で全体が空になれば **IDLE**）。
-- **`Space` / `Tab` による再変換（ε → γ）**:
-  - 未確定ローマ字をフラッシュしたうえで、`leftSegments` と削り残した `fixedPrefix` はそのまま維持する。
-  - 既存 `LeftContext` の末尾へ `leftSegments` の表示文字列と `fixedPrefix` を結合した文脈を構築し、**新規追記分の読み（`editPreedit`）＋ `rightSegments` の読み**（および結合した `DualInputBuffer`）を一括再変換する。
-  - 結合結果（`leftSegments` + `[fixedPrefix]` + 再変換後文節群）に対し、再変換された先頭文節へフォーカスを合わせ、候補ポップアップを開いた **状態 γ** へ遷移する。
-  - 例 1: `[今日は][同仕様][もない]` の `[同仕様]` を BS×3 で空 → `どうしよう` 追記 → `Space` ⇒ `[今日は]` 固定のまま `どうしようもない` を再変換し γ へ。
-  - 例 2: `[東京都]` を BS×1（`東京`）→ `えき` 追記 → `Space` ⇒ `[東京]` 固定のまま `えき` を変換し `[東京][駅]`（`駅` フォーカス）で γ へ。
-  - 例 3（削り後に追記なし＆右文節なしの `Space`/`Tab`）: 削り残した読み部分を再変換して γ へ遷移する。
-- **その他キー**:
-  - `Enter`: 未確定ローマ字をフラッシュ（英語プレビューは実体化）し、現在表示中の文全体（`leftSegments` + `editingSegment` + `rightSegments`）をそのまま確定（**ε → Δ → IDLE**）。
-  - `Esc`: 退避していた削除開始前の変換状態（文節配列・フォーカス・候補リスト・γ 候補窓表示有無・単漢字展開状態を含む）へ完全にロールバックして元の **β または γ** へ復帰する。
-  - `Left` / `Right`: `editingSegment` 内の文字カーソル移動（`fixedPrefix` と新規追記部の境界を含め、厳格 UTF-8 ステッパで安全に移動）。`fixedPrefix` 側へカーソルを戻して挿入した場合は `fixedPrefix` 末尾以降を編集バッファへ安全に繰り入れて整合を保つ。
-  - `F6`〜`F10`: `editingSegment` のテキストをひらがな／全角カタカナ／半角カタカナ／全角英数／半角英数へ変換（**ε → ε**）。
-  - 未処理ナビゲーションキー（`Up` / `Down` / `PageUp` / `PageDown` / `Shift + Left` / `Shift + Right` 等）: ホストアプリへ漏洩しないよう `SegmentEditingNoOp` として安全消費し、`wouldConsume()` と `handleKeyEvent()` の判定一致を保証する。
+| 状態 | 内部名 | 説明 | 到達可能 |
+| :--- | :--- | :--- | :--- |
+| `OFF` | `DIRECT_INPUT` | IME 無効（全キー通過） | 共通 |
+| `IDLE` | `PRECOMPOSITION` | 有効・未確定文字なし | 共通 |
+| `α` | `INPUTTING` | 未変換の読み入力中 | 共通 |
+| `β` | `CONVERTING_HIDDEN` | 変換済み（候補窓 **閉**） | 共通 |
+| `γ` | `CONVERTING_POPUP` | 変換済み（候補窓 **開**） | 共通 |
+| `ε` | `SEGMENT_EDITING` | 文節編集（3分割: `leftSegments` + `fixedPrefix`/`remainingPrefixYomi`/`editPreedit` + `rightSegments`） | `msime` のみ |
+| `η` | `CONVERT_STAGE1` (`PREDICTING`) | 予測候補選択サブ状態（`α` の `Tab` / `↓` / `PgDn`、`Tab+1..9` を含む） | 共通（隔離サブ状態） |
+| `Δ` | （遷移アクション） | 確定出力（`commit`）。状態に留まらない | 共通 |
 
----
+※ `η`（予測変換）は廃止せず独立サブ状態として分離温存するが、`α + Space → β` および変換候補窓（`γ`）の SSOT とは混ぜない。
+※ `ε`（`SEGMENT_EDITING`）のデータモデルは現行の `fixedPrefix + remainingPrefixYomi + editPreedit` 方式を維持し、`RevertSegmentToEdit` は `fixedPrefix` 空・`editPreedit = 読み` で開始して統一表現とする。
+※ IPC プロトコル v3 では `ImeMode::SegmentEditing = 3` を正式追加し、`ConvertStage1` への射影を廃止する（`KeyCode::Home` / `End` も追加）。
 
-## 5. 型付き候補項目と Windows IPC v2 状態同期
-- **型付き候補種別（`CandidateKind`）**: `CandidateKind::Normal` / `CandidateKind::ExpandSingleKanji` / `CandidateKind::ReconvertJapanese` により、通常候補とアクション項目を型レベルで分離する。セッション状態機械は `"単漢字..."` や `"日本語で再変換..."` などの表示ラベル文字列比較に一切依存しない。
-- **IPC v2 明示同期とバージョン保護**:
-  - Windows Named Pipe IPC はプロトコルバージョンを `kProtocolVersion = 2` とし、`SessionSnapshot` に `singleKanjiExpanded`（`u8` bool）および `candidates.itemKinds`（`u32` 件数 + 各 `CandidateKind`）を明示フィールドとして伝送する。
-  - TSF 側 `LocalMirrorState` の文字列消失ヒューリスティックを廃止し、`snap.singleKanjiExpanded` を直接参照することで、`Shift + Left/Right` や `F6..F10` 後に誤って複数列グリッド表示へ遷移する表示・操作乖離を根絶する。
-  - 旧 `mokz_tsf.dll`（v1）と新 `mokz_server.exe`（v2）または逆の組み合わせが混在した場合は、フレームヘッダ検証の `HeaderError::VersionMismatch` でペイロード読取前に安全切断し、直接入力フォールバックによりクラッシュやメモリ破壊を防止する。
-  - 専用状態 ε（`mokz::ImeMode::SEGMENT_EDITING`）は IPC v2 ワイヤ互換性を維持するため、`server_dispatcher` で `ipc::ImeMode::ConvertStage1` へ射影して送信する（TSF 側で強調文節属性 `mode != Inputting` と文節内縦棒キャレット `mode != ConvertStage2 -> preeditCursorByte` の両立をプロトコル非破壊で実現）。
+### 3.2 状態不変条件（バグ再発防止契約）
+1. **変換候補窓表示の SSOT**: `conversion_popup_visible == (state == γ)` を常に満たす。変換候補窓は `γ` 以外では常に閉じ、予測 UI（`α` サジェスト / `η`）とは明確に分離する。
+2. **バッファ空時の遷移**: `α` / `β` / `γ` / `η` でコンポジション全文が空になったら必ず `IDLE` へ遷移（`ε` のみ 3.3 に従う）。
+3. **非残留**: `γ`（または `η`）を抜けて他状態へ移るとき、古い候補リスト・候補インデックス参照・単漢字展開状態・バックアップフラグ（`gammaBackup`）を残さない。
+4. **文節境界**: `β` / `γ` では常に `0 <= focus_index < segments.size()`。
+5. **`ε` 隔離**: `leftSegments` / `rightSegments` は非空の確定候補保持文節群、編集中文節（`fixedPrefix + remainingPrefixYomi + editPreedit` + `cursorInSeg`）のみが文節内編集状態を持つ。
+
+### 3.3 `ε` の 0 文字化契約（案2：待機脱出型）
+- 編集中文節の 0 文字判定は **`fixedPrefix.empty() && editPreedit.empty()`（かつ未確定ローマ字なし）** とする（0 文字時に `remainingPrefixYomi` が残留してゴミ変換されないことを保証）。
+- `BS` / `Delete` で 0 文字にしても **`ε` のまま待機**し、勝手に隣接文節へフォーカスを飛ばさない。
+- 非空 `ε` で `fixedPrefix` 非空・`editPreedit` 空のまま `←` / `Shift+←` / `Ctrl+←` を押した場合は、`fixedPrefix` をクリアして全読みを `editPreedit` へ展開し、末尾から左（`←` / `Shift+←` は `len - 1`、`Ctrl+←` は `0`）へカーソル移動して固まりを防止する。
+- 待機中（0 文字時）の各キー挙動:
+  - **印字文字**: 空の同位置へそのまま入力して打ち直し（`ε` 継続）。
+  - **`←` / `→` / `Shift+←` / `Shift+→`**: 空文節を破棄し、`leftSegments` と `rightSegments` を結合して `β` へ遷移（全体が空なら `IDLE`）。着地先は `→` なら旧右先頭（なければ旧左末尾）、`←` なら旧左末尾（なければ旧右先頭）。`Enter` 必須の閉じ込めを完全に排除する。
+  - **`BS` / `Delete` / `Ctrl+←` / `Ctrl+→`**: 無反応（`consumed = true`、隣接文節を誤って削らない）。
+  - **`Enter` / `Ctrl+Enter`**: 空文節を破棄し、残り全文を `Δ` 確定して `IDLE` へ（全体が空なら無出力で `IDLE`）。
+  - **`Esc` / `Shift+Esc`**: 単発 `Esc` は編集開始前の変換状態（`β` / `γ`）へロールバック、`Shift+Esc` は `CancelToComposition` で `α` へ全戻し（Table B と統一）。
+  - **`Space` / `Shift+Space`**: 空文節を破棄し、残りが存在すれば再変換して `β` へ（全体が空なら `IDLE`）。
+  - **`Ctrl+↓` / `Ctrl+N`**: 空文節を破棄し、残りがあれば先頭文節を `Δ` 部分確定して `β`（最後の 1 文節なら `IDLE`）、全体が空なら `IDLE`。
+  - **`F6`〜`F10`**: 空文節を破棄し、残りがあれば対象へ文字種変換して `β`（全体が空なら `IDLE`）。
+- 非空 `ε` での `Space` / `Shift+Space` / `F6`〜`F10` は `β` へ遷移する。
+- UI 契約: 0 文字待機中でも編集位置のキャレット（または空の編集中セグメント表現）を表示し、完全に消えたように見せない。
+
+### 3.4 パターンB（`commit_on_segment_move = true`）【予約・Phase 5 候補 / 現時点では未接続】
+※ 非確定の `γ + →` で `Enter` を挟まず次文節へ進む課題自体は解消済みであり、互換 2 プロファイル（MS-IME / Mozc）のどちらも `→` で `Δ` 確定しないため、Phase 3 では未実装・予約扱いとする（`config.ini` でのパース・保持のみ維持）。
+1. **左端からの片道消費ルール**: アプリへの `commit` は先頭からの片道ストリームであるため、このモードでは**常に先頭文節（`index 0`）を操作対象**とする。`β` / `γ` で `→` を実行すると `segments[0]` の現在選択候補を即 `Δ` 部分確定（`learning = true` なら学習反映）して先頭を消費し、残りがあれば `index 0` を新フォーカスとして `β` へ遷移する（最後の 1 文節なら `IDLE`）。
+2. **他操作への波及**: `leftSegments` は常に空。確定済み左文節へ戻る `←` / `Home` / `Ctrl+←` は no-op。`Esc` / `Shift+Esc` / `Cancel` が取り消せるのは未確定の残りバッファのみ。
+3. **複数列グリッド候補表示時の衝突回避**: `γ` の `→` は 1 列リスト時は即 `Δ` 部分確定＋次文節。複数列グリッドと衝突させないため、1 列リストを標準とするか列移動を別キー（またはページ送り）へ分離する。
+
+## 4. コマンド一覧
+
+| コマンド名 | 概要 | `Δ` | 次状態 |
+| :--- | :--- | :---: | :--- |
+| `PassThrough` | キーをアプリへそのまま渡す | – | 不変 |
+| `InsertChar` | 読み追記（`β`/`γ`時は全文を先に`Δ`） | 条件付 | `α` / `ε` |
+| `InsertSpace` / `InsertAltSpace` | 空白入力 | – | `IDLE` |
+| `Convert` | 連文節変換（`ε`中は3分割を結合し再変換） | – | `β` |
+| `ConvertNext` / `ConvertPrev` | 次 / 前候補選択（`β`なら窓を開く） | – | `γ` |
+| `ConvertNextPage` / `ConvertPrevPage` | 次 / 前候補ページ | – | `γ` |
+| `ClosePopup` | 候補窓のみ閉じる（候補は保持） | – | `β` |
+| `Commit` | 全文確定出力（学習ONなら記録） | ○ | `IDLE` |
+| `CommitOnlyFirstSegment` | 先頭文節のみ部分確定し残りを`index 0`に | ○ | `β` / `IDLE` |
+| `CancelToComposition` | 変換取消し・未変換読みへ全戻し | – | `α` |
+| `ClearComposition` | 未確定内容を全消去 | – | `IDLE` |
+| `BackspaceChar` / `DeleteChar` | カーソル前後1字削除（0字で`IDLE`） | – | `α` / `IDLE` |
+| `EnterSegmentEditBackspace` / `Delete` | 文節の末尾1字削除 / 全読み化先頭1字削除し`ε`へ（`msime`専用） | – | `ε` |
+| `RevertSegmentToEdit` | 選択文節を読みに戻し`ε`へ（`msime`専用） | – | `ε` |
+| `SegmentEditBackspace` / `Delete` | `ε`内で1字削除（0字時は3.3待機） | – | `ε` |
+| `SegmentEditMoveLeft` / `Right` | `ε`内カーソル移動（0字時は脱出） | – | `ε`/`β`/`IDLE` |
+| `MoveCursorLeft` / `Right` / `Home` / `End` | `α`内カーソル移動 | – | `α` |
+| `SegmentFocusLeft` / `Right` / `First` / `Last` | 文節移動（Bモード時の`Right`は3.4） | 条件付 | `β` / `γ` |
+| `SegmentWidthShrink` / `Expand` | 文節区切りを±1文字伸縮し再変換 | – | `β` / `γ`維持 |
+| `ConvertTo*` | F6〜F10文字種変換 | – | `β` |
+| `Revert` / `Undo` | 直前学習取消 / 確定取消（予約・no-op可） | – | `IDLE` |
+| `IMEOff` / `IMEOn` | IME有効 / 無効切替 | – | `IDLE` / `OFF` |
+
+## 5. キーマップテーブル
+
+### 5.1 Table A: `mozc` プロファイル（5状態・`ε` 不使用）
+
+| キー | `IDLE` | `α` | `β` | `γ` |
+| :--- | :--- | :--- | :--- | :--- |
+| 印字文字 | `InsertChar` → `α` | `InsertChar` → `α` | `Commit`+`InsertChar` → `α` | `Commit`+`InsertChar` → `α` |
+| `Space` | `InsertSpace` | `Convert` → `β` | `ConvertNext` → `γ` | `ConvertNext` → `γ` |
+| `Shift+Space` | `InsertAltSpace` | `Convert` → `β` | `ConvertPrev` → `γ` | `ConvertPrev` → `γ` |
+| `Enter` / `Ctrl+Enter` | 通過 | `Commit` → `IDLE` | `Commit` → `IDLE` | `Commit` → `IDLE` |
+| `Esc` / `Shift+Esc` / `Ctrl+Z` | 通過 | `ClearComposition` → `IDLE` | `CancelToComposition` → `α` | `CancelToComposition` → `α` |
+| `BS` | `Revert`*(予約)* | `BackspaceChar` | `CancelToComposition` → `α` | `CancelToComposition` → `α` |
+| `Ctrl+BS` | `Undo`*(予約)* | `BackspaceChar` | `CancelToComposition` → `α` | `CancelToComposition` → `α` |
+| `Shift+BS` / `Delete` | 通過 | `BackspaceChar` / `DeleteChar` | `CancelToComposition` → `α` | `CancelToComposition` → `α` |
+| `←` / `→` | 通過 | `MoveCursorLeft`/`Right` | `SegmentFocusLeft`/`Right` | `SegmentFocusLeft`/`Right`*(注1)* |
+| `Shift+←` / `→` | 通過 | `MoveCursorLeft`/`Right` | `SegmentWidthShrink`/`Expand` | `SegmentWidthShrink`/`Expand` |
+| `↑` / `↓` | 通過 | 無効 | `ConvertPrev`/`Next` → `γ` | `ConvertPrev`/`Next` → `γ` |
+| `Ctrl+↓` / `Ctrl+N` | 通過 | `MoveCursorEnd` | `CommitOnlyFirstSegment` | `CommitOnlyFirstSegment` |
+| `PgUp/Dn`・`Shift+↑/↓` | 通過 | 無効 | `ConvertPrev/NextPage` → `γ` | `ConvertPrev/NextPage` → `γ` |
+| `Home/End`・`Ctrl+←/→` | 通過 | `MoveCursorHome`/`End` | `SegmentFocusFirst`/`Last` | `SegmentFocusFirst`/`Last` |
+| `F6`〜`F10` | 通過 | `ConvertTo*` → `β` | `ConvertTo*` → `β` | `ConvertTo*` → `β` |
+
+### 5.2 Table B: `msime` プロファイル（`ε` 隔離サブ状態あり）
+
+| キー | `IDLE` | `α` | `β` | `γ` | `ε` |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 印字文字 | `InsertChar` → `α` | `InsertChar` → `α` | `Commit`+`InsertChar` → `α` | `Commit`+`InsertChar` → `α` | `InsertChar` → `ε` |
+| `Space` | `InsertSpace` | `Convert` → `β` | `ConvertNext` → `γ` | `ConvertNext` → `γ` | `Convert` → `β`*(空破棄)* |
+| `Shift+Space` | `InsertAltSpace` | `Convert` → `β` | `ConvertPrev` → `γ` | `ConvertPrev` → `γ` | `Convert` → `β`*(空破棄)* |
+| `Enter` / `Ctrl+Enter` | 通過 | `Commit` → `IDLE` | `Commit` → `IDLE` | `Commit` → `IDLE` | `Commit` → `IDLE`*(空破棄)* |
+| `Esc` | 通過 | `ClearComposition` → `IDLE` | `RevertSegmentToEdit` → `ε` | `ClosePopup` → `β` | `Rollback` → 編集前`β`/`γ` |
+| `Shift+Esc` | 通過 | `ClearComposition` → `IDLE` | `CancelToComposition` → `α` | `CancelToComposition` → `α` | `CancelToComposition` → `α` |
+| `BS` | 通過 | `BackspaceChar` | `EnterSegmentEditBackspace` → `ε` | `ClosePopup` → `β` | `SegmentEditBackspace`*(0字待機)* |
+| `Ctrl+BS` / `Shift+BS` | `Undo`*(Ctrl予約)* | `BackspaceChar` | `RevertSegmentToEdit` → `ε` | `RevertSegmentToEdit` → `ε` | `SegmentEditBackspace`*(0字待機)* |
+| `Delete` | 通過 | `DeleteChar` | `EnterSegmentEditDelete` → `ε` | `ClosePopup` → `β` | `SegmentEditDelete`*(0字待機)* |
+| `←` / `→` | 通過 | `MoveCursorLeft`/`Right` | `SegmentFocusLeft`/`Right` | `SegmentFocusLeft`/`Right`*(注1)* | `SegmentEditMoveLeft`/`Right`*(0字脱出)* |
+| `Shift+←` / `→` | 通過 | `MoveCursorLeft`/`Right` | `SegmentWidthShrink`/`Expand` | `SegmentWidthShrink`/`Expand` | `SegmentEditMoveLeft`/`Right` |
+| `↑` / `↓` | 通過 | 無効 | 無効 | `ConvertPrev`/`Next` → `γ` | 無効 |
+| `Ctrl+↓` / `Ctrl+N` | 通過 | `MoveCursorEnd` | `CommitOnlyFirstSegment` | `CommitOnlyFirstSegment` | `CommitOnlyFirstSegment`*(3.3)* |
+| `PgUp/Dn`・`Shift+↑/↓` | 通過 | 無効 | 無効 | `ConvertPrev/NextPage` → `γ` | 無効 |
+| `Home` / `End` | 通過 | `MoveCursorHome`/`End` | `SegmentFocusFirst`/`Last` | 候補先頭 / 末尾 | 無効 |
+| `Ctrl+←` / `→` | 通過 | `MoveCursorHome`/`End` | `SegmentFocusFirst`/`Last` | 候補先頭 / 末尾 | `MoveCursorHome`/`End`*(文節内)* |
+| `F6`〜`F10` | 通過 | `ConvertTo*` → `β` | `ConvertTo*` → `β` | `ConvertTo*` → `β` | `ConvertTo*` → `β`*(空破棄)* |
+
+*(注1)*: `commit_on_segment_move = true`（予約・Phase 5 候補 / 現時点では未接続）は Phase 3 では接続しない。通常時の `γ + → / ←` は**候補窓を開いたまま隣接文節へ追従する `γ` 維持**（前文節の候補インデックス・バックアップ等の一時状態は必ずリセット）で固定する。4×9 グリッド（`windowsTsfGrid`）時は端列越えで隣接文節（`γ` 維持）へ移動する。実機確認後に「閉じる（`β` 遷移）」へ差し替えやすいよう遷移先は 1 箇所のルールに閉じ込める。
+*(注2)*: `OFF` ⇄ `IDLE`/`α`/`β`/`γ`/`ε`/`η` の切替キー（半角/全角 等）は現行のフロントエンド契約を維持する。未確定時の `IMEOff` は全文 `Δ` 確定後に `OFF` へ遷移する。
+*(注3)*: 履歴パージキー（`isPurgeKeyEvent()`）は `Shift+BS` / `Shift+Delete` から退避し、`γ` / `η` 限定の `Ctrl+D` / `Ctrl+Delete` とする（`learning = false` 時は安全に no-op）。
+*(注4)*: Windows TSF は `hasComposition == false`（`OFF` / `IDLE`）では `Ctrl+*` を必ず IPC 0 回で透過し、`hasComposition == true` 時のみ `Ctrl+Z` / `Ctrl+N` / `Ctrl+Enter` / `Ctrl+BS` / `Ctrl+←` / `Ctrl+→` / `Ctrl+↓` / `Ctrl+D` / `Ctrl+Delete`（`Ctrl+Shift+*` は除外）をホワイトリスト転送する。
+
+## 6. フロントエンド境界契約（TSF / Fcitx5 共通）
+
+`MokzSession` の公開 API は純粋なコマンド結果（副作用命令）のみを返す。
+
+- `commit_text`: アプリへ確定出力する文字列（空でなければ確定＋`learning = true` 時のみ学習記録）。
+- `preedit_segments`: 未確定文節列と各属性（通常 / フォーカス強調 / 編集中波線）。
+- `caret_pos`: 表示キャレット位置（`α` / `ε` は実編集位置、`β` / `γ` はフロントエンド描画方針に従う）。
+- `popup_visible`: `state == γ` をそのまま反映。
+- `candidates` / `selected_candidate_index`: `γ` 時のみ有効値、`γ` 以外は空 / `0`。
+
+TSF / Fcitx5 アダプタは「部分確定時に一部アプリでチラつく」等のプラットフォーム差異のみを吸収し、状態遷移判断を持たない。
+
+## 7. 回帰テスト必須ケース（`tests/test_mokz_session.cpp`）
+
+1. **`mozc` で `ε` 到達不能**: `β` / `γ` の全キー入力で `state != ε`。
+2. **`γ` 通過後の遷移無傷**: `α → Space(β) → Space(γ) → →`（両プロファイル、`commit_on_segment_move = false / true` の全組み合わせ）で残留フラグにより確定や移動が壊れないこと。
+3. **`commit_on_segment_move = true` 片道確定（予約・Phase 5 候補 / 現時点では未接続）**: 先頭・中間文節のそれぞれで候補変更後に `Enter` 無しで `→` を叩き、選択候補が `commit_text` へ吐かれて次文節が `index 0` になること、`←` が no-op であること、`Esc` で確定済み分が消えないこと（Phase 5 着手時に有効化）。
+4. **`msime` `ε` 0 文字化（案2）**:
+   - `editingSegment` を `BS` で空にしても `ε` に留まり、追加 `BS` で右文節が削れないこと。
+   - 空のまま新文字を打てば同位置で再構成・`Space` で再変換できること。
+   - 空のまま `→` / `←` を押せば `Enter` 不要で空文節が破棄され `β`（全空なら `IDLE`）へ脱出できること。
+   - 空のまま `Enter` を押せば空文節を破棄し残りだけ確定すること。
+5. **設定ファイル / `mokz config`**:
+   - `user_dict = false` で手動 TSV 単語が出ないこと（ファイル自体は残存）。
+   - `learning = false` で既存学習の参照も新規学習の書込も発生しないこと。
+   - 異常値・非 TTY でのフォールバックおよび `commit_on_segment_move` キーの保持。
+
+## 8. 推奨実装順
+
+1. **Phase 1**: `config.ini` パーサー＋`mokz config` CLI＋`tests` のテストハーネス整備。
+2. **Phase 2**: `MokzSession` を `(State, Key) -> Command` テーブル駆動へ刷新し、`mozc` プロファイル（5状態）を先行開通させて `γ` 関連の遷移バグを根治。
+3. **Phase 3**: `msime` プロファイル（`kMsImeTable` 差分・`ε` §3.3 の 0 文字待機脱出・`fixedPrefix` `←` 展開）、`γ + →/←` の `γ` 維持追従、`user_dict.tsv` ローダーを実装。
+4. **Phase 4（完了）**: 各フロント起動時の `loadAndApplyConfigFile()` / `loadUserDictFile()` 明示接続（`win_main.cpp` / `mokz_addon.cpp` / `ibus_mokz_engine.cpp`）、IPC v3 非変更のまま低頻度 `mtime`/サイズ検知リロード（`EngineRuntime::reloadConfigAndUserDictIfChanged()`・`SessionManager::syncIdleSessionProfiles()`）、全配布スクリプト／CI への `mokz` / `mokz.exe` 同梱、Windows 薄い WinForms 設定 UI（`packaging/windows/configure.ps1` / `configure.bat`・`install.ps1 -NoWizard`）、`README.md` 導線を実装。
+5. **Phase 5（候補・保留）**: 必要性が実機で確認された場合に限り、`commit_on_segment_move = true`（§3.4）、`fcitx5-configtool`（`FCITX_CONFIGURATION`）連携、未検証品詞 ID 拡充を検討・実装する。

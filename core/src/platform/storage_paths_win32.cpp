@@ -58,6 +58,16 @@ std::filesystem::path defaultUserDataDir() {
     return {};
 }
 
+std::filesystem::path defaultConfigDir() {
+    return defaultUserDataDir();
+}
+
+std::filesystem::path defaultConfigPath() {
+    const auto dir = defaultConfigDir();
+    if (dir.empty()) return {};
+    return dir / L"config.ini";
+}
+
 std::filesystem::path defaultSystemDataDir() {
     std::wstring buf(32768, L'\0');
     const DWORD len = ::GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));

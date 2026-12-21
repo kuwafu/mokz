@@ -28,6 +28,8 @@ package() {
     install -m644 "${_srcdir}/data/"* \
         "${pkgdir}/usr/share/fcitx5/mokz/"
 
+    install -Dm755 "${_srcdir}/mokz" "${pkgdir}/usr/bin/mokz"
+
     install -Dm644 "${_srcdir}/LICENSE" \
         "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
     install -Dm644 "${_srcdir}/THIRD_PARTY_LICENSES.md" \

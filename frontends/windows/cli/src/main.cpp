@@ -42,9 +42,10 @@ const char* archName(ClientArch arch) noexcept {
 
 const char* modeName(ImeMode m) noexcept {
     switch (m) {
-    case ImeMode::Inputting:     return "INPUTTING";
-    case ImeMode::ConvertStage1: return "CONVERT_STAGE1";
-    case ImeMode::ConvertStage2: return "CONVERT_STAGE2";
+    case ImeMode::Inputting:      return "INPUTTING";
+    case ImeMode::ConvertStage1:  return "CONVERT_STAGE1";
+    case ImeMode::ConvertStage2:  return "CONVERT_STAGE2";
+    case ImeMode::SegmentEditing: return "SEGMENT_EDITING";
     }
     return "UNKNOWN";
 }
@@ -115,6 +116,8 @@ bool parseSpecialToken(std::string_view token, KeyEvent& out) noexcept {
     if (token == "down")        { out = specialKey(KeyCode::Down); return true; }
     if (token == "pgup")        { out = specialKey(KeyCode::PageUp); return true; }
     if (token == "pgdn")        { out = specialKey(KeyCode::PageDown); return true; }
+    if (token == "home")        { out = specialKey(KeyCode::Home); return true; }
+    if (token == "end")         { out = specialKey(KeyCode::End); return true; }
     if (token == "f6")          { out = specialKey(KeyCode::F6); return true; }
     if (token == "f7")          { out = specialKey(KeyCode::F7); return true; }
     if (token == "f8")          { out = specialKey(KeyCode::F8); return true; }

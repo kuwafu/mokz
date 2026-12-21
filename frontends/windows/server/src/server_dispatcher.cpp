@@ -25,6 +25,8 @@ static_assert(static_cast<std::uint16_t>(ipc::KeyCode::F7) == static_cast<std::u
 static_assert(static_cast<std::uint16_t>(ipc::KeyCode::F8) == static_cast<std::uint16_t>(mokz::KeyCode::F8));
 static_assert(static_cast<std::uint16_t>(ipc::KeyCode::F9) == static_cast<std::uint16_t>(mokz::KeyCode::F9));
 static_assert(static_cast<std::uint16_t>(ipc::KeyCode::F10) == static_cast<std::uint16_t>(mokz::KeyCode::F10));
+static_assert(static_cast<std::uint16_t>(ipc::KeyCode::Home) == static_cast<std::uint16_t>(mokz::KeyCode::Home));
+static_assert(static_cast<std::uint16_t>(ipc::KeyCode::End) == static_cast<std::uint16_t>(mokz::KeyCode::End));
 
 static_assert(static_cast<std::uint8_t>(ipc::kModShift) == static_cast<std::uint8_t>(mokz::KeyMod_Shift));
 static_assert(static_cast<std::uint8_t>(ipc::kModCtrl) == static_cast<std::uint8_t>(mokz::KeyMod_Ctrl));
@@ -34,6 +36,7 @@ static_assert(static_cast<std::uint8_t>(ipc::kModTab) == static_cast<std::uint8_
 static_assert(static_cast<std::uint8_t>(ipc::ImeMode::Inputting) == static_cast<std::uint8_t>(mokz::ImeMode::INPUTTING));
 static_assert(static_cast<std::uint8_t>(ipc::ImeMode::ConvertStage1) == static_cast<std::uint8_t>(mokz::ImeMode::CONVERT_STAGE1));
 static_assert(static_cast<std::uint8_t>(ipc::ImeMode::ConvertStage2) == static_cast<std::uint8_t>(mokz::ImeMode::CONVERT_STAGE2));
+static_assert(static_cast<std::uint8_t>(ipc::ImeMode::SegmentEditing) == static_cast<std::uint8_t>(mokz::ImeMode::SEGMENT_EDITING));
 
 static_assert(static_cast<std::uint8_t>(ipc::PreeditStyle::Underline) == static_cast<std::uint8_t>(mokz::PreeditStyle::Underline));
 static_assert(static_cast<std::uint8_t>(ipc::PreeditStyle::Highlight) == static_cast<std::uint8_t>(mokz::PreeditStyle::Highlight));
@@ -53,12 +56,7 @@ mokz::KeyEvent toCoreKeyEvent(const ipc::KeyEvent& ev) noexcept {
 ipc::SessionSnapshot toIpcSnapshot(const mokz::SessionOutput& out, bool imeOpen) {
     ipc::SessionSnapshot snap;
     snap.consumed          = out.consumed;
-    // Issue #39: IPC v2 ワイヤフォーマット互換性を維持するため、専用状態 ε (SEGMENT_EDITING) は
-    // TSF 側で文節強調属性 (mode != Inputting) と文節内縦棒キャレット (mode != ConvertStage2 -> preeditCursorByte)
-    // の双方を有効化できる ipc::ImeMode::ConvertStage1 へ射影する。
-    snap.mode              = (out.mode == mokz::ImeMode::SEGMENT_EDITING)
-                                 ? ipc::ImeMode::ConvertStage1
-                                 : static_cast<ipc::ImeMode>(static_cast<std::uint8_t>(out.mode));
+    snap.mode              = static_cast<ipc::ImeMode>(static_cast<std::uint8_t>(out.mode));
     snap.hasComposition    = out.hasComposition;
     snap.committedText     = out.committedText;
     snap.charPos            = out.charPos > 0 ? static_cast<std::uint32_t>(out.charPos) : 0u;
@@ -110,7 +108,46 @@ ServerDispatcher::ServerDispatcher(mokz::EngineRuntime& runtime,
       sessions_(sessions),
       logger_(logger),
       historyPersistent_(historyPersistent),
-      serverPid_(serverPid) {}
+      serverPid_(serverPid),
+      syncedProfile_(runtime.activeProfile()) {}
+
+bool ServerDispatcher::reloadConfigIfChanged() noexcept {
+    try {
+        // WM_TIMER と CreateSession からの並列呼び出しで古い activeProfile が新しい値を
+        // 上書きしないよう、リロード判定〜アイドルセッション同期〜状態更新までを一括直列化する。
+        // ロック順序: configSyncMutex_ -> EngineRuntime::configMutex_ / SessionManager::mutex_ / execMutex
+        // （逆順取得は存在しないためデッドロックフリー）。
+        std::lock_guard lock(configSyncMutex_);
+        const auto res = runtime_.reloadConfigAndUserDictIfChanged();
+        const bool shouldSync = res.configChanged || res.userDictChanged ||
+                                deferredProfileSync_ || syncedProfile_ != res.activeProfile;
+        std::size_t updatedSessions = 0;
+        bool        anyDeferred     = false;
+        if (shouldSync) {
+            updatedSessions      = sessions_.syncIdleSessionProfiles(res.activeProfile, &anyDeferred);
+            syncedProfile_       = res.activeProfile;
+            deferredProfileSync_ = anyDeferred;
+        }
+        if ((res.configChanged || res.userDictChanged) && logger_ != nullptr) {
+            logger_->log(LogLevel::Info, "config_reloaded", {
+                {"profile", std::string(mokz::toString(res.activeProfile))},
+                {"user_dict", std::string(mokz::toBoolString(runtime_.userDictEnabled()))},
+                {"learning", std::string(mokz::toBoolString(runtime_.learningEnabled()))},
+                {"config_changed", res.configChanged ? "true" : "false"},
+                {"user_dict_changed", res.userDictChanged ? "true" : "false"},
+                {"updated_sessions", std::to_string(updatedSessions)},
+                {"deferred_profile_sync", anyDeferred ? "true" : "false"},
+                {"warnings", std::to_string(res.warnings.size())},
+            });
+            for (const auto& w : res.warnings) {
+                logger_->log(LogLevel::Warn, "config_reload_warning", {{"message", w}});
+            }
+        }
+        return res.configChanged || res.userDictChanged;
+    } catch (...) {
+        return false;
+    }
+}
 
 void ServerDispatcher::setActiveConnectionCounter(std::function<std::uint32_t()> fn) {
     activeConnFn_ = std::move(fn);
@@ -318,6 +355,7 @@ std::vector<std::uint8_t> ServerDispatcher::handleMessage(std::uint64_t connecti
             return buildErrorFrame(header.requestId, ipc::Status::MalformedRequest);
         }
         try {
+            (void)reloadConfigIfChanged();
             std::uint64_t       newSessionId = 0;
             mokz::SessionOutput initialOut;
             bool                imeOpen = true;

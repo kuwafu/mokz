@@ -37,6 +37,24 @@ if(MOKZ_BUILD_CORE)
     endif()
     mokz_add_core_test(test_viterbi_mt test_viterbi_mt.cpp)
 
+    # Phase 1: config.ini パーサー / learning・user_dict フック / mokz config CLI テスト
+    mokz_add_core_test(test_config_and_cli test_config_and_cli.cpp)
+    if(MOKZ_BUILD_CONFIG_CLI)
+        target_compile_definitions(test_config_and_cli PRIVATE
+            MOKZ_CLI_EXE_PATH="$<TARGET_FILE:mokz_cli>"
+        )
+        add_dependencies(test_config_and_cli mokz_cli)
+    endif()
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(test_config_and_cli PRIVATE -Wstack-usage=8192)
+    endif()
+
+    # Phase 3: msime テーブル差分 / ε 0 文字待機脱出 / user_dict.tsv ローダー回帰テスト
+    mokz_add_core_test(test_phase3_msime_and_user_dict test_phase3_msime_and_user_dict.cpp)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(test_phase3_msime_and_user_dict PRIVATE -Wstack-usage=8192)
+    endif()
+
     # Issue #34: Linux フロントエンド（IBus / Fcitx5）の境界ガード・IC 分離ロジック単体テスト（全 OS 共通実行）
     add_executable(test_linux_frontend_guards test_linux_frontend_guards.cpp)
     target_include_directories(test_linux_frontend_guards PRIVATE "${CMAKE_SOURCE_DIR}/frontends/ibus")
@@ -74,6 +92,14 @@ if(MOKZ_BUILD_CORE AND MOKZ_BUILD_IPC)
     mokz_configure_test_target(test_issue_regressions)
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
         target_compile_options(test_issue_regressions PRIVATE -Wstack-usage=8192)
+    endif()
+
+    # Phase 4: 起動時 config.ini / user_dict.tsv 明示ロード & mtime ホットリロード回帰テスト
+    add_executable(test_phase4_hot_reload test_phase4_hot_reload.cpp)
+    target_link_libraries(test_phase4_hot_reload PRIVATE mokz_server_core mokz_core)
+    mokz_configure_test_target(test_phase4_hot_reload)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(test_phase4_hot_reload PRIVATE -Wstack-usage=8192)
     endif()
 endif()
 

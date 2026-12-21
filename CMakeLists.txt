@@ -48,6 +48,7 @@ if(WIN32)
 endif()
 
 option(MOKZ_BUILD_CORE       "Build platform-agnostic mokz_core library"         ${_MOKZ_DEFAULT_CORE})
+option(MOKZ_BUILD_CONFIG_CLI "Build dependency-free mokz config CLI tool"        ON)
 option(MOKZ_BUILD_FCITX5     "Build Linux Fcitx5 addon frontend"                 ${_MOKZ_DEFAULT_FCITX5})
 set(MOKZ_BUILD_IBUS "${_MOKZ_DEFAULT_IBUS}" CACHE STRING "Build Linux IBus engine frontend (AUTO, ON, OFF)")
 set_property(CACHE MOKZ_BUILD_IBUS PROPERTY STRINGS AUTO ON OFF)
@@ -67,6 +68,27 @@ if(NOT MSVC)
     if(CMAKE_BUILD_TYPE STREQUAL "Release" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
         add_compile_options(-O3 -march=x86-64-v2)
     endif()
+endif()
+
+# 依存ゼロの正本設定ファイルライブラリ (config.ini パーサー / バリデーション / アトミック保存)
+add_library(mokz_config STATIC
+    core/src/config/mokz_config.cpp
+)
+target_include_directories(mokz_config PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/include"
+)
+if(WIN32)
+    target_link_libraries(mokz_config PUBLIC shell32 ole32)
+endif()
+if(MSVC)
+    target_compile_options(mokz_config PRIVATE /utf-8 /W4 /permissive- /EHsc /Zc:__cplusplus)
+    target_compile_definitions(mokz_config PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
+else()
+    target_compile_options(mokz_config PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+if(MOKZ_BUILD_CONFIG_CLI)
+    add_subdirectory(cli)
 endif()
 
 if(MOKZ_BUILD_CORE)

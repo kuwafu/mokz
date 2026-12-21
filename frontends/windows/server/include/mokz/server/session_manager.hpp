@@ -91,6 +91,11 @@ public:
     // アイドル TTL を超過したセッションを回収し、回収件数を返す
     std::size_t reapIdleSessions(Clock::time_point now = Clock::now());
 
+    // アイドル状態（未確定入力・pausedPreedit なし）のセッションへ目標プロファイルを反映する。
+    // 変換中のセッションは壊さずにスキップし、スキップ件数がある場合は *outAnyDeferred = true を返す。
+    std::size_t syncIdleSessionProfiles(mokz::KeymapProfile targetProfile,
+                                        bool* outAnyDeferred = nullptr);
+
     // 全セッション・全接続ワークスペースを破棄（サーバー停止時）
     void clearAll();
 

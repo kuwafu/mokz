@@ -14,6 +14,7 @@ IM_CONF_DIR="/usr/share/fcitx5/inputmethod"
 
 INSTALLED_FCITX5=false
 INSTALLED_IBUS=false
+INSTALLED_CLI=false
 
 # 1. Fcitx5 アドオン配置（Fcitx5 環境が存在する場合）
 ADDON_DIR=""
@@ -54,7 +55,15 @@ if [ "$INSTALLED_FCITX5" = false ] && [ "$INSTALLED_IBUS" = false ]; then
   exit 1
 fi
 
-# 3. 共通辞書・モデルデータ配置（Fcitx5 / IBus 共通参照先 /usr/share/fcitx5/mokz）
+# 3. 設定 CLI 配置（アーカイブに mokz が含まれる場合）
+if [ -f "${SCRIPT_DIR}/mokz" ]; then
+  echo "設定 CLI を /usr/bin/mokz へインストールします"
+  install -d -m 755 /usr/bin
+  install -m 755 "${SCRIPT_DIR}/mokz" /usr/bin/mokz
+  INSTALLED_CLI=true
+fi
+
+# 4. 共通辞書・モデルデータ配置（Fcitx5 / IBus 共通参照先 /usr/share/fcitx5/mokz）
 install -d -m 755 "$DATA_DIR"
 cp -f --remove-destination "${SCRIPT_DIR}/data/"* "${DATA_DIR}/"
 chmod -R a+rX "$DATA_DIR"
@@ -65,4 +74,7 @@ if [ "$INSTALLED_FCITX5" = true ]; then
 fi
 if [ "$INSTALLED_IBUS" = true ]; then
   echo "  - IBus  : 一般ユーザー権限で 'ibus write-cache && ibus restart' を実行し、GNOME/IBus設定から『日本語 → Mokz』を追加してください。"
+fi
+if [ "$INSTALLED_CLI" = true ]; then
+  echo "  - 設定  : 'mokz config' でプロファイル (mozc / msime)・ユーザー辞書・学習機能を切り替えられます。"
 fi

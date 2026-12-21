@@ -63,6 +63,24 @@ std::filesystem::path defaultUserDataDir() {
     return std::filesystem::path(home) / ".local" / "share" / "fcitx5" / "mokz";
 }
 
+std::filesystem::path defaultConfigDir() {
+    if (const char* xdgConfig = std::getenv("XDG_CONFIG_HOME"); xdgConfig && *xdgConfig) {
+        const std::filesystem::path base(xdgConfig);
+        if (base.is_absolute()) {
+            return base / "mokz";
+        }
+    }
+    const char* home = std::getenv("HOME");
+    if (!home || !*home) return {};
+    return std::filesystem::path(home) / ".config" / "mokz";
+}
+
+std::filesystem::path defaultConfigPath() {
+    const auto dir = defaultConfigDir();
+    if (dir.empty()) return {};
+    return dir / "config.ini";
+}
+
 std::filesystem::path defaultSystemDataDir() {
     return std::filesystem::path("/usr/share/fcitx5/mokz");
 }

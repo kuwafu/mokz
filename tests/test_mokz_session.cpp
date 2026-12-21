@@ -224,23 +224,24 @@ MOKZ_TEST(RegressionSakiKaAruNaJaNaAndPunctuationSplit) {
     // 全文候補と単一文節候補の混在が廃止されていること（アクティブ文節候補に「先か？」が混ざらない）
     EXPECT_TRUE(std::find(out.candidates.items.begin(), out.candidates.items.end(), "先か？") ==
                 out.candidates.items.end());
-    // Issue #29: γ (1列リスト) で Right -> Enter を挟まず選択候補を反映してポップを閉じ、
-    // 隣の文節 1 ("？") へ直接移行 (γ -> β、縦棒はコンポジション全体末尾を維持)
+    // Phase 3 確定仕様: γ (1列リスト) で Right -> 候補窓を開いたまま (γ 維持) 隣の文節 1 ("？") へ追従
+    // （前文節の候補選択は反映・一時状態リセット、縦棒はコンポジション全体末尾を維持）
     const std::string chosenSeg0Word = out.preeditSegments[0].text;
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
-    EXPECT_FALSE(out.candidates.visible);
+    EXPECT_TRUE(out.candidates.visible);
+    EXPECT_EQ(session.state(), mokz::SessionState::GAMMA);
     EXPECT_TRUE(out.committedText.empty());
     EXPECT_EQ(out.activeSegmentIndex, 1);
     EXPECT_EQ(out.preeditSegments[0].text, chosenSeg0Word);
     EXPECT_EQ(out.preeditSegments[1].style, mokz::PreeditStyle::Highlight);
     EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
-    // β で Left -> 文節 0 へ戻り、縦棒はコンポジション全体末尾を維持
+    // γ で Left -> 文節 0 へ戻る（γ 維持、縦棒はコンポジション全体末尾を維持）
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));
-    EXPECT_FALSE(out.candidates.visible);
+    EXPECT_TRUE(out.candidates.visible);
     EXPECT_EQ(out.activeSegmentIndex, 0);
     EXPECT_EQ(out.preeditSegments[0].text, chosenSeg0Word);
     EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
-    // β で Enter -> 全文確定 (β -> Δ)
+    // mozc では γ の Enter は全文確定 (γ -> Δ)
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Enter));
     EXPECT_FALSE(out.hasComposition);
     EXPECT_EQ(out.committedText, chosenSeg0Word + "？");
@@ -363,10 +364,10 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     EXPECT_EQ(out.charPos, 7);
     EXPECT_EQ(out.preeditCursorByte, 21);
 
-    // Issue #29: γ (1列リスト) 中の Right は Enter を挟まず選択候補を反映してポップを閉じ、
-    // 隣の文節 1 へ直接移行 (γ -> β、縦棒はコンポジション全体末尾を維持)
+    // Phase 3 確定仕様: γ (1列リスト) 中の Right は候補窓を開いたまま (γ 維持) 隣の文節 1 へ追従
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
-    EXPECT_FALSE(out.candidates.visible);
+    EXPECT_TRUE(out.candidates.visible);
+    EXPECT_EQ(session.state(), mokz::SessionState::GAMMA);
     EXPECT_TRUE(out.committedText.empty());
     EXPECT_EQ(out.activeSegmentIndex, 1);
     EXPECT_EQ(out.preeditSegments[0].text, std::string("今日は"));
@@ -374,9 +375,9 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     EXPECT_EQ(out.preeditCursorByte, 21);
     EXPECT_EQ(out.preeditSegments[1].style, mokz::PreeditStyle::Highlight);
 
-    // β で Left -> 文節 0 へ戻る（縦棒は全体末尾を維持）
+    // γ で Left -> 文節 0 へ戻る（γ 維持、縦棒は全体末尾を維持）
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));
-    EXPECT_FALSE(out.candidates.visible);
+    EXPECT_TRUE(out.candidates.visible);
     EXPECT_EQ(out.activeSegmentIndex, 0);
     EXPECT_EQ(out.charPos, 7);
 
@@ -414,7 +415,8 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     EXPECT_EQ(out.charPos, 2);
     EXPECT_TRUE(out.candidates.visible);
 
-    // 5. Issue #28 / #39: β で BackSpace -> α へ戻らず確定もせず専用状態 ε (SEGMENT_EDITING) で末尾 1 文字を削除（「で」、charPos=1）
+    // 5. Issue #28 / #39 (msime / ε 専用・Phase 3 対象): β で BackSpace -> α へ戻らず確定もせず専用状態 ε (SEGMENT_EDITING) で末尾 1 文字を削除（「で」、charPos=1）
+    session.setProfile(mokz::KeymapProfile::MsIme);
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
     EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
     EXPECT_EQ(out.candidates.selectedIndex, 0);
@@ -429,6 +431,7 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     EXPECT_EQ(joinPreedit(out), std::string("で"));
     EXPECT_EQ(out.charPos, 1);
     EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
+    session.setProfile(mokz::KeymapProfile::Mozc);
     (void)session.reset();
 
     // 6. Tab / ↓ は予測候補選択（CONVERT_STAGE1）のみ行い、1回目の Space のみが自動文節変換を開始すること
@@ -522,7 +525,8 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     EXPECT_EQ(joinPreedit(out), std::string("ってどこだっけ？A"));
     (void)session.reset();
 
-    //    (b) Issue #28 / #39: 状態 β での BackSpace は α へ戻さず専用状態 ε (SEGMENT_EDITING) で選択中文節末尾 1 文字を削除する（"アッシリ"）
+    //    (b) Issue #28 / #39 (msime / ε 専用・Phase 3 対象): 状態 β での BackSpace は α へ戻さず専用状態 ε (SEGMENT_EDITING) で選択中文節末尾 1 文字を削除する（"アッシリ"）
+    session.setProfile(mokz::KeymapProfile::MsIme);
     for (char c : std::string("asshiria")) {
         EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
     }
@@ -575,18 +579,23 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     EXPECT_EQ(out.preeditCursorByte, static_cast<int>(std::string("今日").size()));
     (void)session.reset();
 
-    // 1文字だけの変換状態（CONVERT_STAGE2 / CONVERT_STAGE1）での BackSpace -> 空文字確定でコンポジション終了
+    // §3.3 (案 2, msime): 1文字だけの β での BackSpace -> 0 文字待機 ε に留まり、→ / Enter 等で IDLE へ脱出
     EXPECT_TRUE(session.handleKeyEvent(asciiKey('a')).consumed);
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
     EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
     EXPECT_EQ(joinPreedit(out), std::string("あ"));
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
     EXPECT_TRUE(out.consumed);
-    EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+    EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
     EXPECT_TRUE(out.committedText.empty());
-    EXPECT_FALSE(out.hasComposition);
+    EXPECT_TRUE(out.hasComposition);
     EXPECT_TRUE(joinPreedit(out).empty());
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
+    EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+    EXPECT_FALSE(out.hasComposition);
+    EXPECT_TRUE(out.committedText.empty());
 
+    // η (CONVERT_STAGE1) の BackSpace は従来通り空文字確定でコンポジション終了
     runtime.history().recordCommit("か", "蚊");
     EXPECT_TRUE(session.handleKeyEvent(asciiKey('k')).consumed);
     EXPECT_TRUE(session.handleKeyEvent(asciiKey('a')).consumed);
@@ -600,6 +609,7 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     EXPECT_FALSE(out.hasComposition);
     EXPECT_TRUE(joinPreedit(out).empty());
 
+    session.setProfile(mokz::KeymapProfile::Mozc);
     (void)session.reset();
     std::filesystem::remove_all(synthDir, ec);
 }
@@ -1131,6 +1141,281 @@ MOKZ_TEST(Issue8ShiftUppercasePreservesCompositionAndSwitchesToTempAscii) {
         out = session.handleKeyEvent(specialKey(mokz::KeyCode::Enter));
         EXPECT_EQ(out.committedText, beforeText + "Windows");
         EXPECT_FALSE(out.tempAsciiMode);
+    }
+
+    std::filesystem::remove_all(synthDir, ec);
+}
+
+MOKZ_TEST(Phase2MozcTableDrivenAndPurgeRegressions) {
+    const auto synthDir = std::filesystem::temp_directory_path() / "mokz_test_phase2_mozc";
+    std::error_code ec;
+    std::filesystem::remove_all(synthDir, ec);
+    EXPECT_TRUE(buildRichSyntheticModels(synthDir));
+
+    mokz::EngineRuntime rt;
+    EXPECT_TRUE(rt.init(synthDir, synthDir / "user"));
+    mokz::MokzSession session(rt);
+    EXPECT_EQ(session.profile(), mokz::KeymapProfile::Mozc);
+
+    auto sendChecked = [&](const mokz::KeyEvent& ev) {
+        const bool pred = session.wouldConsume(ev);
+        auto out = session.handleKeyEvent(ev);
+        EXPECT_EQ(out.consumed, pred);
+        return out;
+    };
+    auto typeRaw = [&](std::string_view s) {
+        for (char c : s) {
+            (void)sendChecked(asciiKey(c));
+        }
+    };
+
+    // 1. mozc では β / γ に対するあらゆるキーで ε (SEGMENT_EDITING) に到達不能
+    const std::vector<mokz::KeyEvent> allKeys = {
+        specialKey(mokz::KeyCode::Space),
+        specialKey(mokz::KeyCode::Space, mokz::KeyMod_Shift),
+        specialKey(mokz::KeyCode::Enter),
+        specialKey(mokz::KeyCode::Enter, mokz::KeyMod_Ctrl),
+        specialKey(mokz::KeyCode::Escape),
+        specialKey(mokz::KeyCode::Escape, mokz::KeyMod_Shift),
+        asciiKey('z', mokz::KeyMod_Ctrl),
+        specialKey(mokz::KeyCode::BackSpace),
+        specialKey(mokz::KeyCode::BackSpace, mokz::KeyMod_Shift),
+        specialKey(mokz::KeyCode::BackSpace, mokz::KeyMod_Ctrl),
+        specialKey(mokz::KeyCode::Delete),
+        specialKey(mokz::KeyCode::Delete, mokz::KeyMod_Ctrl),
+        asciiKey('d', mokz::KeyMod_Ctrl),
+        asciiKey('n', mokz::KeyMod_Ctrl),
+        specialKey(mokz::KeyCode::Down, mokz::KeyMod_Ctrl),
+        specialKey(mokz::KeyCode::Left),
+        specialKey(mokz::KeyCode::Right),
+        specialKey(mokz::KeyCode::Left, mokz::KeyMod_Shift),
+        specialKey(mokz::KeyCode::Right, mokz::KeyMod_Shift),
+        specialKey(mokz::KeyCode::Left, mokz::KeyMod_Ctrl),
+        specialKey(mokz::KeyCode::Right, mokz::KeyMod_Ctrl),
+        specialKey(mokz::KeyCode::Up),
+        specialKey(mokz::KeyCode::Down),
+        specialKey(mokz::KeyCode::Up, mokz::KeyMod_Shift),
+        specialKey(mokz::KeyCode::Down, mokz::KeyMod_Shift),
+        specialKey(mokz::KeyCode::PageUp),
+        specialKey(mokz::KeyCode::PageDown),
+        specialKey(mokz::KeyCode::Home),
+        specialKey(mokz::KeyCode::End),
+        specialKey(mokz::KeyCode::F6),
+        specialKey(mokz::KeyCode::F7),
+    };
+    for (bool startInGamma : {false, true}) {
+        for (const auto& ev : allKeys) {
+            session.reset();
+            typeRaw("kyouhaiitenki");
+            (void)sendChecked(specialKey(mokz::KeyCode::Space)); // β
+            if (startInGamma) {
+                (void)sendChecked(specialKey(mokz::KeyCode::Space)); // γ
+                EXPECT_TRUE(session.conversionPopupVisible());
+            } else {
+                EXPECT_FALSE(session.conversionPopupVisible());
+            }
+            const auto out = sendChecked(ev);
+            EXPECT_TRUE(out.mode != mokz::ImeMode::SEGMENT_EDITING);
+            EXPECT_TRUE(session.state() != mokz::SessionState::EPSILON);
+            EXPECT_EQ(session.conversionPopupVisible(), session.state() == mokz::SessionState::GAMMA);
+        }
+    }
+
+    // 2. γ 通過後の残留フラグ排除: α -> Space(β) -> Space(γ) -> → / Esc / BS / F7
+    {
+        session.reset();
+        typeRaw("kyouhaiitenki");
+        auto beta = sendChecked(specialKey(mokz::KeyCode::Space));
+        EXPECT_EQ(session.state(), mokz::SessionState::BETA);
+        EXPECT_FALSE(session.conversionPopupVisible());
+        EXPECT_FALSE(beta.candidates.visible);
+        EXPECT_TRUE(beta.candidates.items.empty());
+
+        auto gamma = sendChecked(specialKey(mokz::KeyCode::Space));
+        EXPECT_EQ(session.state(), mokz::SessionState::GAMMA);
+        EXPECT_TRUE(session.conversionPopupVisible());
+        EXPECT_TRUE(gamma.candidates.visible);
+
+        // Phase 3 確定仕様: γ + → は候補窓を開いたまま次文節へ追従 (γ 維持) し、
+        // 前文節の候補インデックス・単漢字展開・旧バックアップを持ち越さず新文節へ再構築する
+        auto moved = sendChecked(specialKey(mokz::KeyCode::Right));
+        EXPECT_EQ(session.state(), mokz::SessionState::GAMMA);
+        EXPECT_TRUE(session.conversionPopupVisible());
+        EXPECT_TRUE(moved.candidates.visible);
+        EXPECT_FALSE(moved.candidates.items.empty());
+        EXPECT_FALSE(moved.singleKanjiExpanded);
+        EXPECT_EQ(moved.activeSegmentIndex, 1);
+        EXPECT_EQ(moved.candidates.items[static_cast<size_t>(moved.candidates.selectedIndex)],
+                  moved.preeditSegments[1].text);
+        EXPECT_TRUE(moved.committedText.empty());
+
+        // γ -> F7 は β へ戻り候補窓・singleKanjiExpanded をクリア
+        (void)sendChecked(specialKey(mokz::KeyCode::Space));
+        EXPECT_TRUE(session.conversionPopupVisible());
+        auto afterF7 = sendChecked(specialKey(mokz::KeyCode::F7));
+        EXPECT_EQ(session.state(), mokz::SessionState::BETA);
+        EXPECT_FALSE(afterF7.candidates.visible);
+        EXPECT_TRUE(afterF7.candidates.items.empty());
+        EXPECT_FALSE(afterF7.singleKanjiExpanded);
+    }
+
+    // 3. Shift+Space で ConvertPrev -> γ、Enter / Ctrl+Enter in γ で Commit -> IDLE
+    //    （末尾がアクション項目「単漢字...」の場合は展開、通常候補上では即確定）
+    {
+        session.reset();
+        typeRaw("kyouha");
+        (void)sendChecked(specialKey(mokz::KeyCode::Space)); // β
+        auto prev = sendChecked(specialKey(mokz::KeyCode::Space, mokz::KeyMod_Shift));
+        EXPECT_EQ(session.state(), mokz::SessionState::GAMMA);
+        EXPECT_TRUE(prev.candidates.visible);
+        EXPECT_EQ(prev.candidates.selectedIndex, static_cast<int>(prev.candidates.items.size()) - 1);
+
+        if (prev.candidates.itemKinds.back() != mokz::CandidateKind::Normal) {
+            auto expanded = sendChecked(specialKey(mokz::KeyCode::Enter));
+            EXPECT_EQ(session.state(), mokz::SessionState::GAMMA);
+            EXPECT_TRUE(expanded.committedText.empty());
+            EXPECT_TRUE(expanded.candidates.visible);
+            // 展開後の通常候補上で Enter -> Commit -> IDLE
+            auto committed = sendChecked(specialKey(mokz::KeyCode::Enter));
+            EXPECT_FALSE(committed.hasComposition);
+            EXPECT_EQ(session.state(), mokz::SessionState::IDLE);
+            EXPECT_FALSE(committed.committedText.empty());
+        } else {
+            auto committed = sendChecked(specialKey(mokz::KeyCode::Enter));
+            EXPECT_FALSE(committed.hasComposition);
+            EXPECT_EQ(session.state(), mokz::SessionState::IDLE);
+            EXPECT_FALSE(committed.committedText.empty());
+        }
+
+        typeRaw("kyouha");
+        (void)sendChecked(specialKey(mokz::KeyCode::Space));
+        (void)sendChecked(specialKey(mokz::KeyCode::Space));
+        auto ctrlCommitted = sendChecked(specialKey(mokz::KeyCode::Enter, mokz::KeyMod_Ctrl));
+        EXPECT_FALSE(ctrlCommitted.hasComposition);
+        EXPECT_EQ(session.state(), mokz::SessionState::IDLE);
+        EXPECT_FALSE(ctrlCommitted.committedText.empty());
+    }
+
+    // 4. Home/End/Ctrl+←/→・Shift+↑/↓・Ctrl+Z・Ctrl+↓/Ctrl+N (CommitOnlyFirstSegment)
+    {
+        session.reset();
+        typeRaw("kyouha");
+        auto h = sendChecked(specialKey(mokz::KeyCode::Home));
+        EXPECT_EQ(h.charPos, 0);
+        auto e = sendChecked(specialKey(mokz::KeyCode::End));
+        EXPECT_EQ(e.charPos, 4);
+        auto cl = sendChecked(specialKey(mokz::KeyCode::Left, mokz::KeyMod_Ctrl));
+        EXPECT_EQ(cl.charPos, 0);
+        auto cr = sendChecked(specialKey(mokz::KeyCode::Right, mokz::KeyMod_Ctrl));
+        EXPECT_EQ(cr.charPos, 4);
+        auto cz = sendChecked(asciiKey('z', mokz::KeyMod_Ctrl));
+        EXPECT_FALSE(cz.hasComposition);
+        EXPECT_EQ(session.state(), mokz::SessionState::IDLE);
+
+        typeRaw("kyouhaiitenki");
+        (void)sendChecked(specialKey(mokz::KeyCode::Space)); // β (3文節)
+        auto last = sendChecked(specialKey(mokz::KeyCode::End));
+        EXPECT_EQ(last.activeSegmentIndex, static_cast<int>(last.preeditSegments.size()) - 1);
+        auto first = sendChecked(specialKey(mokz::KeyCode::Home));
+        EXPECT_EQ(first.activeSegmentIndex, 0);
+        auto clast = sendChecked(specialKey(mokz::KeyCode::Right, mokz::KeyMod_Ctrl));
+        EXPECT_EQ(clast.activeSegmentIndex, static_cast<int>(clast.preeditSegments.size()) - 1);
+        auto cfirst = sendChecked(specialKey(mokz::KeyCode::Left, mokz::KeyMod_Ctrl));
+        EXPECT_EQ(cfirst.activeSegmentIndex, 0);
+
+        auto sd = sendChecked(specialKey(mokz::KeyCode::Down, mokz::KeyMod_Shift));
+        EXPECT_EQ(session.state(), mokz::SessionState::GAMMA);
+        EXPECT_TRUE(sd.candidates.visible);
+        auto su = sendChecked(specialKey(mokz::KeyCode::Up, mokz::KeyMod_Shift));
+        EXPECT_EQ(session.state(), mokz::SessionState::GAMMA);
+        EXPECT_EQ(su.candidates.selectedIndex, 0);
+
+        // Ctrl+Z in γ -> α (全戻し)
+        auto backAlpha = sendChecked(asciiKey('z', mokz::KeyMod_Ctrl));
+        EXPECT_EQ(session.state(), mokz::SessionState::ALPHA);
+        EXPECT_EQ(joinPreedit(backAlpha), std::string("きょうはいいてんき"));
+
+        // Ctrl+↓ / Ctrl+N で先頭文節のみ部分確定し残りは index 0 に詰められる
+        auto beta = sendChecked(specialKey(mokz::KeyCode::Space));
+        EXPECT_TRUE(beta.preeditSegments.size() >= 3);
+        const std::string seg0 = beta.preeditSegments[0].text;
+        const std::string seg1 = beta.preeditSegments[1].text;
+        auto partial1 = sendChecked(specialKey(mokz::KeyCode::Down, mokz::KeyMod_Ctrl));
+        EXPECT_EQ(partial1.committedText, seg0);
+        EXPECT_EQ(session.state(), mokz::SessionState::BETA);
+        EXPECT_EQ(partial1.activeSegmentIndex, 0);
+        EXPECT_EQ(partial1.preeditSegments[0].text, seg1);
+
+        auto partial2 = sendChecked(asciiKey('n', mokz::KeyMod_Ctrl));
+        EXPECT_EQ(partial2.committedText, seg1);
+        EXPECT_EQ(session.state(), mokz::SessionState::BETA);
+        EXPECT_EQ(partial2.activeSegmentIndex, 0);
+    }
+
+    // 5. Ctrl+D / Ctrl+Delete パージ (γ / η 限定) と learning = false 時の安全 no-op
+    {
+        session.reset();
+        rt.history().recordCommit("かんじ", "独自学習語");
+        typeRaw("kanji");
+        // α では非パージ
+        EXPECT_FALSE(session.wouldConsume(asciiKey('d', mokz::KeyMod_Ctrl)));
+        EXPECT_FALSE(session.wouldConsume(specialKey(mokz::KeyCode::Delete, mokz::KeyMod_Ctrl)));
+        // η (予測) で Ctrl+Delete パージ
+        auto eta = sendChecked(specialKey(mokz::KeyCode::Tab));
+        EXPECT_EQ(session.state(), mokz::SessionState::ETA);
+        EXPECT_EQ(eta.candidates.items[0], std::string("独自学習語"));
+        auto purgedEta = sendChecked(specialKey(mokz::KeyCode::Delete, mokz::KeyMod_Ctrl));
+        EXPECT_TRUE(purgedEta.consumed);
+        EXPECT_TRUE(rt.history().getCommitExact("かんじ").empty());
+
+        // learning = false では Ctrl+D / Ctrl+Delete が学習・候補一覧を壊さない安全 no-op
+        rt.setLearningEnabled(false);
+        session.reset();
+        typeRaw("kanji");
+        (void)sendChecked(specialKey(mokz::KeyCode::Space));
+        auto gamma = sendChecked(specialKey(mokz::KeyCode::Space));
+        const size_t beforeCount = gamma.candidates.items.size();
+        const int beforeSel = gamma.candidates.selectedIndex;
+        auto noop = sendChecked(asciiKey('d', mokz::KeyMod_Ctrl));
+        EXPECT_TRUE(noop.consumed);
+        EXPECT_EQ(noop.candidates.items.size(), beforeCount);
+        EXPECT_EQ(noop.candidates.selectedIndex, beforeSel);
+        rt.setLearningEnabled(true);
+    }
+
+    // 6. wouldConsume() が IDLE/α/β/γ/η/ε で新規キー含め handleKeyEvent().consumed と完全一致
+    {
+        const std::vector<std::vector<mokz::KeyEvent>> setups = {
+            {},
+            {asciiKey('k'), asciiKey('y'), asciiKey('o'), asciiKey('u'), asciiKey('h'), asciiKey('a')},
+            {asciiKey('k'), asciiKey('y'), asciiKey('o'), asciiKey('u'), asciiKey('h'), asciiKey('a'),
+             specialKey(mokz::KeyCode::Tab)},
+            {asciiKey('k'), asciiKey('y'), asciiKey('o'), asciiKey('u'), asciiKey('h'), asciiKey('a'),
+             specialKey(mokz::KeyCode::Space)},
+            {asciiKey('k'), asciiKey('y'), asciiKey('o'), asciiKey('u'), asciiKey('h'), asciiKey('a'),
+             specialKey(mokz::KeyCode::Space), specialKey(mokz::KeyCode::Space)},
+        };
+        for (const auto& setup : setups) {
+            for (const auto& probe : allKeys) {
+                mokz::MokzSession s(rt);
+                for (const auto& e : setup) (void)s.handleKeyEvent(e);
+                const bool pred = s.wouldConsume(probe);
+                const auto act = s.handleKeyEvent(probe);
+                EXPECT_EQ(pred, act.consumed);
+            }
+        }
+        // ε (MsIme) でも一致
+        for (const auto& probe : allKeys) {
+            mokz::MokzSession s(rt);
+            s.setProfile(mokz::KeymapProfile::MsIme);
+            for (char c : std::string("kyouha")) (void)s.handleKeyEvent(asciiKey(c));
+            (void)s.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+            (void)s.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
+            EXPECT_EQ(s.state(), mokz::SessionState::EPSILON);
+            const bool pred = s.wouldConsume(probe);
+            const auto act = s.handleKeyEvent(probe);
+            EXPECT_EQ(pred, act.consumed);
+        }
     }
 
     std::filesystem::remove_all(synthDir, ec);

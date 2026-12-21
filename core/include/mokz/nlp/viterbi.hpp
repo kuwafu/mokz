@@ -293,9 +293,12 @@ public:
             alignView = {dualView->rawAscii().data(), dualView->rawAscii().size(), alignMetaBuf, n};
             alignPtr  = &alignView;
         }
+        const auto udSnap = runtime.userDict().snapshot();
+        const hp_ime::UserDictView udView = udSnap ? udSnap->makeStage1View() : hp_ime::UserDictView{};
+        const hp_ime::UserDictView* udPtr = (udSnap && !udSnap->empty()) ? &udView : nullptr;
         try {
             runtime.stage1().decodeTopN(ws.stage1(), yomi, requestN, cands, &costs, nullptr, nullptr,
-                                        alignPtr, suppressEnglish);
+                                        alignPtr, suppressEnglish, udPtr);
         } catch (...) {
             return;
         }
@@ -422,11 +425,14 @@ private:
             alignPtr  = &alignView;
         }
 
+        const auto udSnap = runtime.userDict().snapshot();
+        const hp_ime::UserDictView udView = udSnap ? udSnap->makeStage1View() : hp_ime::UserDictView{};
+        const hp_ime::UserDictView* udPtr = (udSnap && !udSnap->empty()) ? &udView : nullptr;
         std::vector<std::string> cands;
         std::vector<int32_t> costs;
         std::vector<std::vector<hp_ime::WordSegment>> segLists;
         runtime.stage1().decodeTopN(ws.stage1(), preedit, 16, cands, &costs, &fbVec, &segLists,
-                                    alignPtr, suppressEnglish);
+                                    alignPtr, suppressEnglish, udPtr);
         if (cands.empty()) return makeFallback();
 
         attachHistoryFeatures(runtime, ws.stage1(), preedit, cands);

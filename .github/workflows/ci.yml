@@ -114,6 +114,7 @@ jobs:
           test -f build/libmokz.so
           test -x build/ibus-engine-mokz
           test -f build/frontends/ibus/mokz.xml
+          test -x build/cli/mokz
 
           echo "=== ldd (built libmokz.so) ==="
           ldd build/libmokz.so
@@ -157,6 +158,7 @@ jobs:
           STAGE_DIR="${WORK_DIR}/mokz-v${PKG_VERSION}-x86_64"
           mkdir -p "${STAGE_DIR}/conf" "${STAGE_DIR}/data" "${STAGE_DIR}/ibus"
           cp build/libmokz.so "${STAGE_DIR}/"
+          cp build/cli/mokz "${STAGE_DIR}/"
           cp build/ibus-engine-mokz "${STAGE_DIR}/ibus/"
           cp build/frontends/ibus/mokz.xml "${STAGE_DIR}/ibus/"
           cp -r packaging/conf/* "${STAGE_DIR}/conf/"
@@ -176,6 +178,7 @@ jobs:
           test -f /usr/share/fcitx5/inputmethod/mokz.conf
           test -x /usr/libexec/ibus-engine-mokz
           test -f /usr/share/ibus/component/mokz.xml
+          test -x /usr/bin/mokz
           for f in dict.bin kenlm.binary reranker.bin en_dict.bin bio_tagger.bin reranker_v2.bin; do
             test -f "/usr/share/fcitx5/mokz/${f}"
           done
@@ -211,6 +214,7 @@ jobs:
           echo "$DEB_LIST" | grep -F "./usr/lib/x86_64-linux-gnu/fcitx5/libmokz.so" >/dev/null
           echo "$DEB_LIST" | grep -F "./usr/libexec/ibus-engine-mokz" >/dev/null
           echo "$DEB_LIST" | grep -F "./usr/share/ibus/component/mokz.xml" >/dev/null
+          echo "$DEB_LIST" | grep -F "./usr/bin/mokz" >/dev/null
           echo "$DEB_LIST" | grep -F "./usr/share/fcitx5/mokz/en_dict.bin" >/dev/null
           echo "$DEB_LIST" | grep -F "./usr/share/fcitx5/mokz/bio_tagger.bin" >/dev/null
           echo "$DEB_LIST" | grep -F "./usr/share/fcitx5/mokz/reranker_v2.bin" >/dev/null
@@ -232,6 +236,7 @@ jobs:
           cmake --build build-win64 --config Release --parallel
           if (!(Test-Path build-win64\frontends\windows\server\Release\mokz_server.exe)) { throw "mokz_server.exe missing" }
           if (!(Test-Path build-win64\frontends\windows\cli\Release\mokz_ipc_cli.exe)) { throw "x64 mokz_ipc_cli.exe missing" }
+          if (!(Test-Path build-win64\cli\Release\mokz.exe)) { throw "x64 mokz.exe missing" }
           if (!(Test-Path build-win64\frontends\windows\tsf\Release\mokz_tsf_x64.dll)) { throw "mokz_tsf_x64.dll missing" }
 
       - name: Run CTest (MSVC x64 Release)

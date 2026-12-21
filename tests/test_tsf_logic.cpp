@@ -1205,4 +1205,70 @@ MOKZ_TEST(ExplicitSingleKanjiExpandedPreventsFalseGridAfterShiftArrowOrFnKeys) {
     EXPECT_FALSE(mirror.singleKanjiExpanded);
 }
 
+MOKZ_TEST(Phase2HomeEndAndStrictCtrlWhitelist) {
+    KeyEvent outKey;
+
+    const std::vector<std::pair<RawKeyInput, KeyEvent>> whitelistedCtrl = {
+        {RawKeyInput{'Z', false, true, false, false, 0x1A}, KeyEvent{KeyCode::PrintableAscii, kModCtrl, 'z'}},
+        {RawKeyInput{'N', false, true, false, false, 0x0E}, KeyEvent{KeyCode::PrintableAscii, kModCtrl, 'n'}},
+        {RawKeyInput{kVkReturn, false, true, false, false, 0}, KeyEvent{KeyCode::Enter, kModCtrl, 0}},
+        {RawKeyInput{kVkBack, false, true, false, false, 0}, KeyEvent{KeyCode::BackSpace, kModCtrl, 0}},
+        {RawKeyInput{kVkLeft, false, true, false, false, 0}, KeyEvent{KeyCode::Left, kModCtrl, 0}},
+        {RawKeyInput{kVkRight, false, true, false, false, 0}, KeyEvent{KeyCode::Right, kModCtrl, 0}},
+        {RawKeyInput{kVkDown, false, true, false, false, 0}, KeyEvent{KeyCode::Down, kModCtrl, 0}},
+        {RawKeyInput{'D', false, true, false, false, 0x04}, KeyEvent{KeyCode::PrintableAscii, kModCtrl, 'd'}},
+        {RawKeyInput{kVkDelete, false, true, false, false, 0}, KeyEvent{KeyCode::Delete, kModCtrl, 0}},
+    };
+
+    // 1. OFF / IDLE (hasComposition == false) では Home/End および全 Ctrl+* が IPC 0 回で PassThrough
+    for (bool imeOpen : {false, true}) {
+        LocalMirrorState st{imeOpen, false, ImeMode::Inputting, false};
+        EXPECT_EQ(classifyKeyEvent(st, RawKeyInput{kVkHome, false, false, false, false, 0}, outKey),
+                  KeyDecision::PassThrough);
+        EXPECT_EQ(classifyKeyEvent(st, RawKeyInput{kVkEnd, false, false, false, false, 0}, outKey),
+                  KeyDecision::PassThrough);
+        for (const auto& [raw, _] : whitelistedCtrl) {
+            EXPECT_EQ(classifyKeyEvent(st, raw, outKey), KeyDecision::PassThrough);
+        }
+    }
+
+    // 2. hasComposition == true では Home/End とホワイトリスト 9 キーのみ QueryServerTestKey
+    LocalMirrorState comp{true, true, ImeMode::ConvertStage2, true};
+    EXPECT_EQ(classifyKeyEvent(comp, RawKeyInput{kVkHome, false, false, false, false, 0}, outKey),
+              KeyDecision::QueryServerTestKey);
+    EXPECT_EQ(outKey, (KeyEvent{KeyCode::Home, kModNone, 0}));
+    EXPECT_EQ(classifyKeyEvent(comp, RawKeyInput{kVkEnd, false, false, false, false, 0}, outKey),
+              KeyDecision::QueryServerTestKey);
+    EXPECT_EQ(outKey, (KeyEvent{KeyCode::End, kModNone, 0}));
+
+    for (const auto& [raw, expected] : whitelistedCtrl) {
+        EXPECT_EQ(classifyKeyEvent(comp, raw, outKey), KeyDecision::QueryServerTestKey);
+        EXPECT_EQ(outKey, expected);
+
+        // Ctrl+Shift / Ctrl+Alt / Ctrl+Win 併用は必ず PassThrough
+        RawKeyInput withShift = raw;
+        withShift.shiftDown   = true;
+        EXPECT_EQ(classifyKeyEvent(comp, withShift, outKey), KeyDecision::PassThrough);
+        RawKeyInput withAlt = raw;
+        withAlt.altDown     = true;
+        EXPECT_EQ(classifyKeyEvent(comp, withAlt, outKey), KeyDecision::PassThrough);
+        RawKeyInput withWin = raw;
+        withWin.winDown     = true;
+        EXPECT_EQ(classifyKeyEvent(comp, withWin, outKey), KeyDecision::PassThrough);
+    }
+
+    // 3. ホワイトリスト外の Ctrl+* は hasComposition == true でも PassThrough
+    for (const RawKeyInput& raw : {
+             RawKeyInput{'C', false, true, false, false, 0x03},
+             RawKeyInput{'V', false, true, false, false, 0x16},
+             RawKeyInput{'S', false, true, false, false, 0x13},
+             RawKeyInput{'A', false, true, false, false, 0x01},
+             RawKeyInput{kVkSpace, false, true, false, false, ' '},
+             RawKeyInput{kVkUp, false, true, false, false, 0},
+             RawKeyInput{kVkF6, false, true, false, false, 0},
+         }) {
+        EXPECT_EQ(classifyKeyEvent(comp, raw, outKey), KeyDecision::PassThrough);
+    }
+}
+
 MOKZ_TEST_MAIN()

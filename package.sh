@@ -52,6 +52,20 @@ if [ -x build/ibus-engine-mokz ] && [ -f build/frontends/ibus/mokz.xml ]; then
   ./build/ibus-engine-mokz --xml | grep -F "<layout>default</layout>" >/dev/null
 fi
 
+HAS_CLI=false
+if [ -x build/cli/mokz ]; then
+  HAS_CLI=true
+  ldd build/cli/mokz
+  if ldd build/cli/mokz | grep -F "not found" >/dev/null; then
+    echo "エラー: mokz に未解決の共有ライブラリ依存があります" >&2
+    exit 1
+  fi
+  if strings build/cli/mokz | grep -E "/home/|/workspace/" >/dev/null; then
+    echo "エラー: mokz 内にローカル開発パスが残存しています" >&2
+    exit 1
+  fi
+fi
+
 copy_model_assets() {
   local dest_dir="$1"
   mkdir -p "${dest_dir}"
@@ -97,12 +111,18 @@ if [ "${HAS_IBUS}" = true ]; then
   cp build/frontends/ibus/mokz.xml "${BIN_DIR}/ibus/mokz.xml"
 fi
 
+if [ "${HAS_CLI}" = true ]; then
+  cp build/cli/mokz "${BIN_DIR}/mokz"
+  strip --strip-unneeded "${BIN_DIR}/mokz"
+fi
+
 copy_model_assets "${BIN_DIR}/data"
 tar -czf "dist/${BIN_NAME}.tar.gz" -C dist "${BIN_NAME}"
 
 echo "=== 4. ソースコード配布アーカイブ構成 (${SRC_NAME}.tar.gz) ==="
 mkdir -p "${SRC_DIR}/packaging/conf" "${SRC_DIR}/data"
 cp CMakeLists.txt CMakePresets.json "${SRC_DIR}/"
+cp -r cli "${SRC_DIR}/"
 cp -r core "${SRC_DIR}/"
 cp -r frontends "${SRC_DIR}/"
 cp -r tests "${SRC_DIR}/"

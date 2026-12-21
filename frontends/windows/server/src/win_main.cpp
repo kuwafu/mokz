@@ -111,6 +111,17 @@ std::filesystem::path envVarPath(const wchar_t* name) {
     return std::filesystem::path(std::move(buf));
 }
 
+std::filesystem::path resolveServerConfigPath(const ServerCliOptions& opt,
+                                              const std::filesystem::path& userDataDir) {
+    if (auto envCfg = envVarPath(L"MOKZ_CONFIG_PATH"); !envCfg.empty()) {
+        return envCfg;
+    }
+    if (!opt.userDataDir.empty()) {
+        return userDataDir / L"config.ini";
+    }
+    return mokz::resolveDefaultConfigPath();
+}
+
 bool directoryHasModels(const std::filesystem::path& dir) noexcept {
     if (dir.empty()) return false;
     std::error_code ec;
@@ -233,6 +244,7 @@ LRESULT CALLBACK serverWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
     case WM_TIMER: {
         if (ctx != nullptr && wParam == kMaintenanceTimerId) {
             if (ctx->dispatcher != nullptr) {
+                (void)ctx->dispatcher->reloadConfigIfChanged();
                 ctx->dispatcher->flushHistoryIfDue(ctx->historyDebounce);
             }
             ++ctx->tickCounter;
@@ -400,11 +412,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     }
     ::ResetEvent(readyEvent.get());
 
-    // 辞書・モデル探索と EngineRuntime 初期化
+    // 辞書・モデル探索と設定ロード + EngineRuntime 初期化
+    const std::filesystem::path configPath = resolveServerConfigPath(opt, userDataDir);
     std::vector<std::filesystem::path> searchedDirs;
     const std::filesystem::path dataDir = discoverDataDirectory(opt, userDataDir, searchedDirs);
 
     mokz::EngineRuntime runtime;
+    // init() より先に config.ini を明示読込し、learning=false / user_dict=false 時の不要な読込を避ける
+    const auto configWarnings = runtime.loadAndApplyConfigFile(configPath);
+
     bool enginesLoaded = false;
     if (!dataDir.empty()) {
         enginesLoaded = runtime.init(dataDir, userDataDir);
@@ -426,6 +442,27 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             {"searched", searchedJoined},
             {"user_data_dir", mokz::ipc::wideToUtf8(userDataDir.wstring())},
         });
+    }
+
+    const std::filesystem::path userDictPath = userDataDir / L"user_dict.tsv";
+    std::vector<std::string> userDictWarnings;
+    if (runtime.userDictEnabled()) {
+        userDictWarnings = runtime.loadUserDictFile(userDictPath);
+    }
+
+    const auto effectiveCfg = runtime.config();
+    logger.log(mokz::server::LogLevel::Info, "config_loaded", {
+        {"profile", std::string(mokz::toString(effectiveCfg.profile))},
+        {"user_dict", std::string(mokz::toBoolString(effectiveCfg.userDict))},
+        {"learning", std::string(mokz::toBoolString(effectiveCfg.learning))},
+        {"config_path", mokz::ipc::wideToUtf8(configPath.wstring())},
+        {"warnings", std::to_string(configWarnings.size() + userDictWarnings.size())},
+    });
+    for (const auto& w : configWarnings) {
+        logger.log(mokz::server::LogLevel::Warn, "config_warning", {{"message", w}});
+    }
+    for (const auto& w : userDictWarnings) {
+        logger.log(mokz::server::LogLevel::Warn, "user_dict_warning", {{"message", w}});
     }
 
     mokz::server::SessionManagerConfig smCfg;

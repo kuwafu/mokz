@@ -452,7 +452,48 @@ ipc::Status SessionManager::commitAction(std::uint64_t connectionId,
             break;
         }
         if (outImeOpen) *outImeOpen = e.imeOpen;
+        if (!e.session->hasComposition() && e.pausedPreedit.empty()) {
+            const mokz::KeymapProfile target = runtime_.activeProfile();
+            if (e.session->profile() != target) {
+                e.session->setProfile(target);
+            }
+        }
     });
+}
+
+std::size_t SessionManager::syncIdleSessionProfiles(mokz::KeymapProfile targetProfile,
+                                                    bool* outAnyDeferred) {
+    if (outAnyDeferred) *outAnyDeferred = false;
+
+    std::vector<std::shared_ptr<SessionEntry>> snapshot;
+    {
+        std::lock_guard lock(mutex_);
+        snapshot.reserve(sessions_.size());
+        for (const auto& [_, entry] : sessions_) {
+            if (entry) {
+                snapshot.push_back(entry);
+            }
+        }
+    }
+
+    std::size_t updated  = 0;
+    bool        deferred = false;
+    for (const auto& entry : snapshot) {
+        if (!entry || !entry->owner) continue;
+        std::lock_guard execLock(entry->owner->execMutex);
+        if (!entry->session || entry->session->profile() == targetProfile) {
+            continue;
+        }
+        if (!entry->session->hasComposition() && entry->pausedPreedit.empty()) {
+            entry->session->setProfile(targetProfile);
+            ++updated;
+        } else {
+            deferred = true;
+        }
+    }
+
+    if (outAnyDeferred) *outAnyDeferred = deferred;
+    return updated;
 }
 
 std::size_t SessionManager::reapIdleSessions(Clock::time_point now) {

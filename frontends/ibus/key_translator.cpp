@@ -118,6 +118,14 @@ mokz::KeyEvent translateIBusKey(std::uint32_t keyval,
     case kKeyKPPageDown:
         ev.code = mokz::KeyCode::PageDown;
         return ev;
+    case kKeyHome:
+    case kKeyKPHome:
+        ev.code = mokz::KeyCode::Home;
+        return ev;
+    case kKeyEnd:
+    case kKeyKPEnd:
+        ev.code = mokz::KeyCode::End;
+        return ev;
     case kKeyF6:
         ev.code = mokz::KeyCode::F6;
         return ev;
@@ -153,11 +161,7 @@ mokz::KeyEvent translateIBusKey(std::uint32_t keyval,
         ev.code  = mokz::KeyCode::PrintableAscii;
         ev.ascii = '+';
         return ev;
-    // mokz::KeyCode に存在しない Home/End および IME 切替トグルキーは非消費としてアプリ・IBus へ透過
-    case kKeyHome:
-    case kKeyKPHome:
-    case kKeyEnd:
-    case kKeyKPEnd:
+    // IME 切替トグルキーは非消費としてアプリ・IBus へ透過
     case kKeyZenkakuHankaku:
     case kKeyKanji:
     case kKeyMuhenkan:

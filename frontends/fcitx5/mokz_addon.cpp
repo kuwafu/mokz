@@ -141,6 +141,14 @@ mokz::KeyEvent translateFcitxKey(const fcitx::Key& rawKey, bool tabHeld) noexcep
     case FcitxKey_KP_Page_Down:
         ev.code = mokz::KeyCode::PageDown;
         return ev;
+    case FcitxKey_Home:
+    case FcitxKey_KP_Home:
+        ev.code = mokz::KeyCode::Home;
+        return ev;
+    case FcitxKey_End:
+    case FcitxKey_KP_End:
+        ev.code = mokz::KeyCode::End;
+        return ev;
     case FcitxKey_F6:
         ev.code = mokz::KeyCode::F6;
         return ev;
@@ -235,9 +243,23 @@ public:
           }),
           aliveRef_(std::make_shared<AddonLifetimeRef>(AddonLifetimeRef{this})) {
         try {
-            if (!runtime_->init(resolveFcitxSystemDataDir(),
-                                mokz::platform::defaultUserDataDir())) {
+            // init() より先に config.ini を明示読込する（未配置時は既定値のまま自動作成しない）
+            const auto configWarnings = runtime_->loadAndApplyConfigFile();
+            const auto userDataDir    = mokz::platform::defaultUserDataDir();
+            if (!runtime_->init(resolveFcitxSystemDataDir(), userDataDir)) {
                 FCITX_ERROR() << "[MokzAddon] Failed to initialize hp-ime Stage1/Reranker engines";
+            }
+            std::vector<std::string> userDictWarnings;
+            if (runtime_->userDictEnabled() && !userDataDir.empty()) {
+                userDictWarnings = runtime_->loadUserDictFile(userDataDir / "user_dict.tsv");
+            }
+            FCITX_INFO() << "[MokzAddon] config loaded: " << runtime_->formatConfigSummary()
+                         << " warnings=" << (configWarnings.size() + userDictWarnings.size());
+            for (const auto& w : configWarnings) {
+                FCITX_WARN() << "[MokzAddon] " << w;
+            }
+            for (const auto& w : userDictWarnings) {
+                FCITX_WARN() << "[MokzAddon] " << w;
             }
         } catch (const std::exception& e) {
             FCITX_ERROR() << "[MokzAddon] Exception during EngineRuntime init: " << e.what();
@@ -282,8 +304,23 @@ public:
     }
 
     void activate(const fcitx::InputMethodEntry&, fcitx::InputContextEvent& event) override try {
+        if (runtime_) {
+            const auto reloadRes = runtime_->reloadConfigAndUserDictIfChanged();
+            if (reloadRes.configChanged || reloadRes.userDictChanged) {
+                FCITX_INFO() << "[MokzAddon] config reloaded: " << runtime_->formatConfigSummary()
+                             << " config_changed=" << (reloadRes.configChanged ? "true" : "false")
+                             << " user_dict_changed=" << (reloadRes.userDictChanged ? "true" : "false")
+                             << " warnings=" << reloadRes.warnings.size();
+                for (const auto& w : reloadRes.warnings) {
+                    FCITX_WARN() << "[MokzAddon] " << w;
+                }
+            }
+        }
         if (auto* state = stateFor(event.inputContext())) {
             state->tabHeld = false;
+            if (runtime_ && !state->session().hasComposition()) {
+                state->session().setProfile(runtime_->activeProfile());
+            }
         }
     } catch (const std::exception& e) {
         FCITX_ERROR() << "[MokzAddon] Exception caught in activate firewall: " << e.what();
@@ -298,6 +335,9 @@ public:
         state->tabHeld = false;
         const auto out = state->session().commitOnDeactivate();
         renderOutput(ic, out);
+        if (runtime_ && !state->session().hasComposition()) {
+            state->session().setProfile(runtime_->activeProfile());
+        }
     } catch (const std::exception& e) {
         FCITX_ERROR() << "[MokzAddon] Exception caught in deactivate firewall: " << e.what();
     } catch (...) {
@@ -311,6 +351,9 @@ public:
         state->tabHeld = false;
         const auto out = state->session().reset();
         renderOutput(ic, out);
+        if (runtime_ && !state->session().hasComposition()) {
+            state->session().setProfile(runtime_->activeProfile());
+        }
     } catch (const std::exception& e) {
         FCITX_ERROR() << "[MokzAddon] Exception caught in reset firewall: " << e.what();
     } catch (...) {

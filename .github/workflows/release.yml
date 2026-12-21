@@ -102,6 +102,7 @@ jobs:
           # バイナリアーカイブ内容検証（Fcitx5 + IBus + 全 6 アセット）
           BIN_LIST="$(tar -tzf "$BIN_TAR")"
           echo "$BIN_LIST" | grep -F "mokz-v${VERSION}-x86_64/libmokz.so" >/dev/null
+          echo "$BIN_LIST" | grep -F "mokz-v${VERSION}-x86_64/mokz" >/dev/null
           echo "$BIN_LIST" | grep -F "mokz-v${VERSION}-x86_64/ibus/ibus-engine-mokz" >/dev/null
           echo "$BIN_LIST" | grep -F "mokz-v${VERSION}-x86_64/ibus/mokz.xml" >/dev/null
           for f in dict.bin kenlm.binary reranker.bin en_dict.bin bio_tagger.bin reranker_v2.bin; do
@@ -111,6 +112,7 @@ jobs:
           # ソースアーカイブ内容検証
           SRC_LIST="$(tar -tzf "$SRC_TAR")"
           echo "$SRC_LIST" | grep -F "mokz-v${VERSION}-source/CMakeLists.txt" >/dev/null
+          echo "$SRC_LIST" | grep -F "mokz-v${VERSION}-source/cli/CMakeLists.txt" >/dev/null
           echo "$SRC_LIST" | grep -F "mokz-v${VERSION}-source/frontends/fcitx5/CMakeLists.txt" >/dev/null
           echo "$SRC_LIST" | grep -F "mokz-v${VERSION}-source/frontends/ibus/CMakeLists.txt" >/dev/null
           echo "$SRC_LIST" | grep -F "mokz-v${VERSION}-source/frontends/windows/ipc/CMakeLists.txt" >/dev/null
@@ -129,6 +131,7 @@ jobs:
           echo "$DEB_LIST" | grep -F "./usr/lib/x86_64-linux-gnu/fcitx5/libmokz.so" >/dev/null
           echo "$DEB_LIST" | grep -F "./usr/libexec/ibus-engine-mokz" >/dev/null
           echo "$DEB_LIST" | grep -F "./usr/share/ibus/component/mokz.xml" >/dev/null
+          echo "$DEB_LIST" | grep -F "./usr/bin/mokz" >/dev/null
           for f in dict.bin kenlm.binary reranker.bin en_dict.bin bio_tagger.bin reranker_v2.bin; do
             echo "$DEB_LIST" | grep -F "./usr/share/fcitx5/mokz/${f}" >/dev/null
           done

@@ -29,7 +29,8 @@
         Windows から再サインインしてください。
 
   ※ インストール先は C:\Program Files\Mokz です。
-  ※ ユーザー学習データおよびログは %LOCALAPPDATA%\Mokz に保存されます。
+  ※ 設定ファイル (config.ini)・ユーザー辞書 (user_dict.tsv)・学習データ・ログは %LOCALAPPDATA%\Mokz に保存されます。
+  ※ 初期設定・再設定は C:\Program Files\Mokz\configure.bat または mokz.exe config から行えます（再インストール不要で反映）。
 
 ■ 基本操作
   半角/全角 / Alt + `   : 日本語（あ）⇔ 英数（A）切替（未確定文字を保持したまま切替可能）

@@ -43,6 +43,9 @@ public:
     }
     const FrontendCapabilities& capabilities() const noexcept { return capabilities_; }
 
+    void setProfile(KeymapProfile profile) noexcept;
+    KeymapProfile profile() const noexcept { return profile_; }
+
     SessionOutput handleKeyEvent(const KeyEvent& ev);
     SessionOutput selectCandidate(int index);
     SessionOutput reconvertFocusedAsJapanese();
@@ -57,19 +60,32 @@ public:
     bool wouldConsume(const KeyEvent& ev) const noexcept;
 
     // 学習履歴パージ対象キー判定（MokzSession / Windows Server 共通単一ソース）
+    // Shift+BS / Shift+Delete はキーマップテーブルへ明け渡し、Ctrl+D / Ctrl+Delete（γ / η 限定）へ退避。
     static bool isPurgeKeyEvent(const KeyEvent& ev) noexcept {
-        return (!ev.hasCtrl() && !ev.hasAlt() && ev.hasShift() &&
-                (ev.code == KeyCode::Delete || ev.code == KeyCode::BackSpace)) ||
-               (!ev.hasAlt() && ev.hasCtrl() && ev.code == KeyCode::PrintableAscii &&
-                (ev.ascii == 'd' || ev.ascii == 'D'));
+        return !ev.hasAlt() && !ev.hasShift() && ev.hasCtrl() &&
+               ((ev.code == KeyCode::PrintableAscii && (ev.ascii == 'd' || ev.ascii == 'D')) ||
+                ev.code == KeyCode::Delete);
     }
 
     bool hasComposition() const noexcept;
-    ImeMode mode() const noexcept { return currentMode_; }
+    SessionState state() const noexcept { return state_; }
+    bool conversionPopupVisible() const noexcept { return state_ == SessionState::GAMMA; }
+    ImeMode mode() const noexcept {
+        switch (state_) {
+        case SessionState::OFF:
+        case SessionState::IDLE:
+        case SessionState::ALPHA:   return ImeMode::INPUTTING;
+        case SessionState::ETA:     return ImeMode::CONVERT_STAGE1;
+        case SessionState::BETA:
+        case SessionState::GAMMA:   return ImeMode::CONVERT_STAGE2;
+        case SessionState::EPSILON: return ImeMode::SEGMENT_EDITING;
+        }
+        return ImeMode::INPUTTING;
+    }
     int charPos() const noexcept { return charPos_; }
     int cursorCharPos() const noexcept;
     bool isCharCaretMode() const noexcept {
-        return currentMode_ == ImeMode::CONVERT_STAGE2 && showCandidatePopup_;
+        return state_ == SessionState::GAMMA;
     }
     int activeSegmentIndex() const noexcept { return focusedSegmentIndex_; }
     bool tempAsciiMode() const noexcept { return tempAsciiMode_; }
@@ -92,73 +108,127 @@ public:
     SessionOutput snapshot(bool consumed = false, std::string committedText = {}) const;
 
 private:
-    enum class KeyActionKind : uint8_t {
+    enum class KeyId : uint8_t {
+        Unknown = 0,
+        Printable,
+        ShiftUpper,
+        Space,
+        ShiftSpace,
+        Enter,
+        CtrlEnter,
+        Tab,
+        ShiftTab,
+        TabDigit,
+        Escape,
+        ShiftEscape,
+        CtrlZ,
+        BackSpace,
+        ShiftBackSpace,
+        CtrlBackSpace,
+        Delete,
+        CtrlDelete,
+        CtrlD,
+        Left,
+        Right,
+        ShiftLeft,
+        ShiftRight,
+        CtrlLeft,
+        CtrlRight,
+        Up,
+        Down,
+        ShiftUp,
+        ShiftDown,
+        CtrlDown,
+        CtrlN,
+        PageUp,
+        PageDown,
+        Home,
+        End,
+        FnKey,
+        Count,
+    };
+
+    enum class SessionCommand : uint8_t {
         PassThrough = 0,
         IdleEnterClearContext,
-        FnConvert,
+        NoOp,
+        Revert,
+        Undo,
 
-        // INPUTTING / IDLE
-        InputtingPurge,
-        InputtingBackSpace,
-        InputtingDelete,
-        InputtingMoveCaret,
-        InputtingTempAsciiSpace,
-        InputtingTempAsciiEnter,
-        InputtingTempAsciiEscape,
-        InputtingTempAsciiShiftUpper,
-        InputtingTempAsciiPrintable,
-        InputtingTempAsciiNoOp,
-        InputtingDigitSelect,
-        InputtingEnterStage1Tab,
-        InputtingEnterStage1DownOrPageDown,
-        IdleSpace,
-        InputtingStartConversion,
-        InputtingEnter,
-        InputtingEscape,
-        InputtingShiftUpper,
-        InputtingPrintable,
+        InsertChar,
+        InsertShiftUpper,
+        CommitAndInsertChar,
+        InsertSpace,
+        InsertAltSpace,
+        Convert,
+        ConvertNext,
+        ConvertPrev,
+        ConvertNextPage,
+        ConvertPrevPage,
+        ClosePopup,
+        Commit,
+        CommitOrAction,
+        MsImeEnterInGamma,
+        CommitOnlyFirstSegment,
+        CancelToComposition,
+        ClearComposition,
+        BackspaceChar,
+        DeleteChar,
+        MoveCursorLeft,
+        MoveCursorRight,
+        MoveCursorHome,
+        MoveCursorEnd,
+        SegmentFocusLeft,
+        SegmentFocusRight,
+        SegmentFocusFirst,
+        SegmentFocusLast,
+        CandidateFirst,
+        CandidateLast,
+        SegmentWidthShrink,
+        SegmentWidthExpand,
+        ConvertToFn,
+        PurgeCandidate,
+        DigitSelect,
+        DigitSelectIfSuggest,
 
-        // CONVERT_STAGE1
-        Stage1Purge,
-        Stage1DigitSelect,
-        Stage1PageMove,
-        Stage1BackSpace,
-        Stage1StartConversion,
-        Stage1NextCandidate,
-        Stage1PrevCandidate,
-        Stage1GridMove,
-        Stage1Commit,
-        Stage1Escape,
-        Stage1ShiftUpper,
-        Stage1PrintableCommitAndStart,
-        Stage1NoOp,
+        // η (CONVERT_STAGE1) 隔離予測サブ状態
+        EnterPredictTab,
+        EnterPredictDownOrNoOp,
+        EnterPredictPageDownOrNoOp,
+        PredictNext,
+        PredictPrev,
+        PredictPageMove,
+        PredictGridMove,
+        PredictBackSpaceCommit,
+        PredictEnterCommit,
+        PredictEscape,
 
-        // CONVERT_STAGE2
-        Stage2Purge,
-        Stage2DigitSelect,
-        Stage2PageMove,
-        Stage2BackSpace,
-        Stage2Delete,
-        Stage2ResizeSegment,
-        Stage2HorizontalMove,
-        Stage2NextCandidate,
-        Stage2PrevCandidate,
-        Stage2Enter,
-        Stage2Escape,
-        Stage2ShiftUpper,
-        Stage2PrintableCommitAndStart,
-
-        // SEGMENT_EDITING (状態 ε)
-        SegmentEditingBackSpace,
-        SegmentEditingDelete,
-        SegmentEditingMoveCaret,
-        SegmentEditingReconvert,
-        SegmentEditingEnter,
-        SegmentEditingEscape,
-        SegmentEditingShiftUpper,
-        SegmentEditingPrintable,
-        SegmentEditingNoOp,
+        // ε (SEGMENT_EDITING, msime 専用隔離サブ状態)
+        EnterSegmentEditBackspace,
+        EnterSegmentEditDelete,
+        RevertSegmentToEdit,
+        SegmentEditBackspace,
+        SegmentEditDelete,
+        SegmentEditMoveLeft,
+        SegmentEditMoveRight,
+        SegmentEditCursorHome,
+        SegmentEditCursorEnd,
+        SegmentEditCommitFirst,
+        SegmentEditReconvert,
+        SegmentEditEnter,
+        SegmentEditRollback,
+        SegmentEditShiftUpper,
+        SegmentEditPrintable,
     };
+
+    enum class SegmentEditEntryMode : uint8_t {
+        Backspace = 0,
+        Delete    = 1,
+        Revert    = 2,
+    };
+
+    // γ 状態で → / ← による文節移動時に候補窓を開いたまま追従するか（実機確認後に閉じる挙動へ切り替える場合はここを変更）
+    static constexpr bool kKeepGammaPopupOnSegmentMove = true;
 
     // Issue #39: 状態 ε (SEGMENT_EDITING) の 3 分割編集モデルとロールバック退避状態
     struct SegmentEditState {
@@ -223,17 +293,22 @@ private:
     };
 
     struct ResolvedKeyAction {
-        KeyActionKind kind               = KeyActionKind::PassThrough;
-        FnKey         fnKey              = FnKey::None;
-        char          shiftUppercaseChar = 0;
-        int           digitSelectIndex   = -1;
+        SessionCommand command            = SessionCommand::PassThrough;
+        KeyId          keyId              = KeyId::Unknown;
+        FnKey          fnKey              = FnKey::None;
+        char           shiftUppercaseChar = 0;
+        int            digitSelectIndex   = -1;
 
         bool consumed() const noexcept {
-            return kind != KeyActionKind::PassThrough &&
-                   kind != KeyActionKind::IdleEnterClearContext;
+            return command != SessionCommand::PassThrough &&
+                   command != SessionCommand::IdleEnterClearContext &&
+                   command != SessionCommand::Revert &&
+                   command != SessionCommand::Undo;
         }
     };
 
+    static KeyId classifyKeyId(const KeyEvent& ev, char& outUpper, int& outDigit, FnKey& outFn) noexcept;
+    static SessionCommand lookupCommand(KeymapProfile profile, SessionState state, KeyId keyId) noexcept;
     ResolvedKeyAction resolveKeyAction(const KeyEvent& ev) const noexcept;
     SessionOutput handleFnKey(FnKey fnKey);
     SessionOutput handleTempAsciiKey(const KeyEvent& ev, const ResolvedKeyAction& action);
@@ -243,11 +318,18 @@ private:
     SessionOutput handleSegmentEditingKey(const KeyEvent& ev, const ResolvedKeyAction& action);
     void resizeFocusedSegmentInStage2(bool expand);
     void cancelSingleKanjiOrGammaInStage2();
+    void clearGammaTransientState() noexcept;
+    void moveSegmentFocusTo(int targetIndex);
+    void moveSegmentFocusFromStage2(int segmentDelta);
+    std::string commitOnlyFirstSegment();
 
     // 状態 ε (SEGMENT_EDITING) 専用ヘルパ群
-    void enterSegmentEditingFromStage2();
+    void enterSegmentEditingFromStage2(SegmentEditEntryMode mode = SegmentEditEntryMode::Backspace);
+    bool isSegmentEditEmpty() const noexcept;
+    bool expandFixedPrefixToEditPreedit(bool toStart);
+    void discardEmptySegmentAndRebuildToBeta(int landingMode);
     void rollbackSegmentEditing();
-    void reconvertSegmentEditingToGamma();
+    void reconvertSegmentEditingToBeta();
     std::string commitSegmentEditing();
     void flushPendingInSegmentEditing();
     void ensureEditInsertionBoundary();
@@ -308,11 +390,12 @@ private:
     std::unique_ptr<EngineWorkspace> ownedWorkspace_; // workspace_ より先に宣言（初期化順序依存）
     EngineWorkspace&                 workspace_;
     FrontendCapabilities             capabilities_;
+    KeymapProfile                    profile_ = KeymapProfile::Mozc;
     RomajiConverter   romajiConverter_;
     DualInputBuffer   dualBuffer_;
     LeftContextBuffer leftContext_;
 
-    bool showCandidatePopup_  = false;
+    SessionState state_               = SessionState::IDLE;
     bool tempAsciiMode_       = false;
     bool stage1FromPending_   = false;
     bool singleKanjiExpanded_ = false;
@@ -328,7 +411,6 @@ private:
     int                         gammaBackupFocusedIndex_ = 0;
     std::vector<ViterbiSegment> gammaBackupSegments_;
     SegmentEditState            segEdit_;
-    ImeMode                     currentMode_ = ImeMode::INPUTTING;
     std::vector<CandidateEntry> currentCandidates_;
 };
 

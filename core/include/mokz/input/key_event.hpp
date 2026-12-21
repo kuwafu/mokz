@@ -23,7 +23,9 @@ enum class KeyCode : uint16_t {
     F7,
     F8,
     F9,
-    F10
+    F10,
+    Home,
+    End
 };
 
 enum KeyModifier : uint8_t {

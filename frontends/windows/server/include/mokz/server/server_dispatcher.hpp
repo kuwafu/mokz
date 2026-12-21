@@ -57,6 +57,10 @@ public:
     void markShuttingDown() noexcept { shuttingDown_.store(true, std::memory_order_release); }
     bool isShuttingDown() const noexcept { return shuttingDown_.load(std::memory_order_acquire); }
 
+    // 低頻度タイミング（保守タイマー・CreateSession 等）で config.ini / user_dict.tsv の更新を検知して再読込し、
+    // アイドル状態のセッションへプロファイル変更を反映する。キー処理ホットパスからは呼ばないこと。
+    bool reloadConfigIfChanged() noexcept;
+
     // 履歴デバウンス保存・即時フラッシュ
     void markHistoryDirty() noexcept;
     bool flushHistoryIfDue(std::chrono::milliseconds debounceInterval,
@@ -80,6 +84,10 @@ private:
     std::function<std::uint32_t()> activeConnFn_;
 
     std::atomic<bool> shuttingDown_{false};
+
+    std::mutex          configSyncMutex_;
+    mokz::KeymapProfile syncedProfile_       = mokz::KeymapProfile::Mozc;
+    bool                deferredProfileSync_ = false;
 
     mutable std::mutex                                        clientsMutex_;
     std::unordered_map<std::uint64_t, ipc::VerifiedClientInfo> verifiedClients_;

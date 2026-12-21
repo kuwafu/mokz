@@ -138,6 +138,11 @@ if [ "$FROM_BUILD" = true ]; then
     install -m 644 "${BUILD_DIR}/frontends/ibus/mokz.xml" "${PKG_ROOT}/usr/share/ibus/component/mokz.xml"
   fi
 
+  if [ -x "${BUILD_DIR}/cli/mokz" ]; then
+    install -d -m 755 "${PKG_ROOT}/usr/bin"
+    install -m 755 "${BUILD_DIR}/cli/mokz" "${PKG_ROOT}/usr/bin/mokz"
+  fi
+
   [ -f "${REPO_ROOT}/LICENSE" ] && install -m 644 "${REPO_ROOT}/LICENSE" \
     "${PKG_ROOT}/usr/share/doc/${PKG_NAME}/copyright"
   [ -f "${REPO_ROOT}/THIRD_PARTY_LICENSES.md" ] && install -m 644 "${REPO_ROOT}/THIRD_PARTY_LICENSES.md" \
@@ -202,6 +207,11 @@ else
     install -m 644 "${SRC_DIR}/ibus/mokz.xml" "${PKG_ROOT}/usr/share/ibus/component/mokz.xml"
   fi
 
+  if [ -f "${SRC_DIR}/mokz" ]; then
+    install -d -m 755 "${PKG_ROOT}/usr/bin"
+    install -m 755 "${SRC_DIR}/mokz" "${PKG_ROOT}/usr/bin/mokz"
+  fi
+
   [ -f "${SRC_DIR}/LICENSE" ] && install -m 644 "${SRC_DIR}/LICENSE" \
     "${PKG_ROOT}/usr/share/doc/${PKG_NAME}/copyright"
   [ -f "${SRC_DIR}/THIRD_PARTY_LICENSES.md" ] && install -m 644 "${SRC_DIR}/THIRD_PARTY_LICENSES.md" \
@@ -229,6 +239,20 @@ Description: Japanese IME engine for Fcitx5 and IBus
  linked MARISA-trie dictionary, and an INT8 Bi-CNN + LambdaMART reranker.
 EOF
 chmod 644 "${PKG_ROOT}/DEBIAN/control"
+
+cat > "${PKG_ROOT}/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+case "$1" in
+  configure)
+    if command -v mokz >/dev/null 2>&1; then
+      echo "Mokz: run 'mokz config' to customize profile (mozc/msime), user_dict, and learning."
+    fi
+    ;;
+esac
+exit 0
+EOF
+chmod 755 "${PKG_ROOT}/DEBIAN/postinst"
 
 if command -v md5sum >/dev/null 2>&1; then
   (cd "${PKG_ROOT}" && find usr -type f -print0 | sort -z | xargs -0 md5sum > DEBIAN/md5sums)

@@ -23,12 +23,13 @@ $x64Dir = Resolve-RepoPath $X64BuildDir
 $x86Dir = Resolve-RepoPath $X86BuildDir
 $outDir = Resolve-RepoPath $OutputDir
 
-$serverExe = Join-Path $x64Dir "frontends\windows\server\Release\mokz_server.exe"
-$tsfX64Dll = Join-Path $x64Dir "frontends\windows\tsf\Release\mokz_tsf_x64.dll"
-$tsfX86Dll = Join-Path $x86Dir "frontends\windows\tsf\Release\mokz_tsf_x86.dll"
-$cliExe    = Join-Path $x64Dir "frontends\windows\cli\Release\mokz_ipc_cli.exe"
+$serverExe  = Join-Path $x64Dir "frontends\windows\server\Release\mokz_server.exe"
+$tsfX64Dll  = Join-Path $x64Dir "frontends\windows\tsf\Release\mokz_tsf_x64.dll"
+$tsfX86Dll  = Join-Path $x86Dir "frontends\windows\tsf\Release\mokz_tsf_x86.dll"
+$cliExe     = Join-Path $x64Dir "frontends\windows\cli\Release\mokz_ipc_cli.exe"
+$mokzCfgExe = Join-Path $x64Dir "cli\Release\mokz.exe"
 
-foreach ($bin in @($serverExe, $tsfX64Dll, $tsfX86Dll, $cliExe)) {
+foreach ($bin in @($serverExe, $tsfX64Dll, $tsfX86Dll, $cliExe, $mokzCfgExe)) {
     if (-not (Test-Path -LiteralPath $bin)) {
         throw "必須バイナリが見つかりません: $bin"
     }
@@ -86,11 +87,14 @@ try {
     )
 
     # bin/ サブフォルダにバイナリ・本体スクリプト・ライセンス・辞書データを格納
-    Copy-Item -LiteralPath $serverExe -Destination (Join-Path $stageBinDir "mokz_server.exe") -Force
-    Copy-Item -LiteralPath $tsfX64Dll -Destination (Join-Path $stageBinDir "mokz_tsf_x64.dll") -Force
-    Copy-Item -LiteralPath $tsfX86Dll -Destination (Join-Path $stageBinDir "mokz_tsf_x86.dll") -Force
-    Copy-Item -LiteralPath $cliExe    -Destination (Join-Path $stageBinDir "mokz_ipc_cli.exe") -Force
+    Copy-Item -LiteralPath $serverExe  -Destination (Join-Path $stageBinDir "mokz_server.exe")  -Force
+    Copy-Item -LiteralPath $tsfX64Dll  -Destination (Join-Path $stageBinDir "mokz_tsf_x64.dll") -Force
+    Copy-Item -LiteralPath $tsfX86Dll  -Destination (Join-Path $stageBinDir "mokz_tsf_x86.dll") -Force
+    Copy-Item -LiteralPath $cliExe     -Destination (Join-Path $stageBinDir "mokz_ipc_cli.exe") -Force
+    Copy-Item -LiteralPath $mokzCfgExe -Destination (Join-Path $stageBinDir "mokz.exe")         -Force
     Copy-Item -LiteralPath (Join-Path $scriptDir "mokz_deploy_helpers.ps1") -Destination (Join-Path $stageBinDir "mokz_deploy_helpers.ps1") -Force
+    Copy-Item -LiteralPath (Join-Path $scriptDir "configure.ps1")           -Destination (Join-Path $stageBinDir "configure.ps1")           -Force
+    Copy-Item -LiteralPath (Join-Path $scriptDir "configure.bat")           -Destination (Join-Path $stageBinDir "configure.bat")           -Force
     Copy-Item -LiteralPath (Join-Path $scriptDir "install.ps1")             -Destination (Join-Path $stageBinDir "install.ps1")             -Force
     Copy-Item -LiteralPath (Join-Path $scriptDir "uninstall.ps1")           -Destination (Join-Path $stageBinDir "uninstall.ps1")           -Force
 

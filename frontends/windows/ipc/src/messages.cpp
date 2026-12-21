@@ -59,7 +59,7 @@ bool encode(BinaryWriter& w, const SessionSnapshot& v) {
                                          : (c.selectedIndex < c.items.size());
     const bool kindsOk = c.itemKinds.empty() || (c.itemKinds.size() == c.items.size());
     if (v.preedit.size() > kMaxPreeditSegments || c.items.size() > kMaxCandidates ||
-        static_cast<std::uint8_t>(v.mode) > static_cast<std::uint8_t>(ImeMode::ConvertStage2) ||
+        static_cast<std::uint8_t>(v.mode) > kMaxImeModeValue ||
         c.pageSize == 0 || c.pageSize > kMaxCandidatePageSize ||
         (c.visible && c.items.empty()) || !indexOk || !kindsOk) {
         w.fail();
@@ -208,7 +208,7 @@ bool decode(BinaryReader& r, SessionSnapshot& out) {
 
     std::uint8_t mode = 0;
     if (!r.boolean(s.consumed) || !r.u8(mode) || !r.boolean(s.hasComposition)) return false;
-    if (mode > static_cast<std::uint8_t>(ImeMode::ConvertStage2)) {
+    if (mode > kMaxImeModeValue) {
         r.fail();
         return false;
     }
@@ -467,7 +467,7 @@ void clampSnapshotToLimits(SessionSnapshot& snap) {
     }
     if (c.pageSize == 0) c.pageSize = 1;
     if (c.pageSize > kMaxCandidatePageSize) c.pageSize = kMaxCandidatePageSize;
-    if (static_cast<std::uint8_t>(snap.mode) > static_cast<std::uint8_t>(ImeMode::ConvertStage2)) {
+    if (static_cast<std::uint8_t>(snap.mode) > kMaxImeModeValue) {
         snap.mode = ImeMode::Inputting;
     }
     if (snap.preedit.empty()) {

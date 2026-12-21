@@ -55,6 +55,17 @@ enum class ImeMode : uint8_t {
     SEGMENT_EDITING = 3
 };
 
+// 単一真実源 (SSOT) となるセッション内部状態 (docs/IME_SPEC_NEXT.md §3.1)
+enum class SessionState : uint8_t {
+    OFF     = 0, // DIRECT_INPUT
+    IDLE    = 1, // PRECOMPOSITION
+    ALPHA   = 2, // INPUTTING
+    BETA    = 3, // CONVERTING_HIDDEN (変換候補窓 閉)
+    GAMMA   = 4, // CONVERTING_POPUP  (変換候補窓 開)
+    EPSILON = 5, // SEGMENT_EDITING   (msime 専用隔離サブ状態)
+    ETA     = 6, // PREDICTING        (CONVERT_STAGE1 独立サブ状態)
+};
+
 enum class PreeditStyle : uint8_t {
     Underline = 0, // 入力中または非フォーカス文節の下線
     Highlight = 1  // フォーカス文節・選択中候補の強調表示

@@ -16,6 +16,12 @@ std::filesystem::path pathFromUtf8(std::string_view utf8Path);
 // Windows: %LOCALAPPDATA%\Mokz
 std::filesystem::path defaultUserDataDir();
 
+// 正本設定ファイル (config.ini) の配置ディレクトリおよびパス
+// Linux: ${XDG_CONFIG_HOME:-$HOME/.config}/mokz
+// Windows: %LOCALAPPDATA%\Mokz
+std::filesystem::path defaultConfigDir();
+std::filesystem::path defaultConfigPath();
+
 // 既定のシステム辞書ディレクトリ
 // Linux: /usr/share/fcitx5/mokz
 // Windows: 実行ファイル隣接の data ディレクトリ

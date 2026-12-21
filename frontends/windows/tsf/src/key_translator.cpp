@@ -96,16 +96,46 @@ bool translateRawKeyToIpc(const LocalMirrorState& mirror,
     if (raw.ctrlDown)  mods |= ipc::kModCtrl;
     if (raw.altDown)   mods |= ipc::kModAlt;
 
-    // Ctrl 併用は変換候補の履歴削除 (Ctrl+D) のみ許可し、Ctrl+C/V/S/A 等は即通過させる
+    // Ctrl 併用は hasComposition == true（OFF/IDLE 以外）かつ Ctrl+Shift/Alt/Win を伴わない
+    // テーブル記載キーのみホワイトリスト転送する。Ctrl+C/V/S/A や Ctrl+Shift+* は即通過させる。
     if (raw.ctrlDown) {
-        if (!raw.shiftDown && mirror.hasComposition && mirror.candidateVisible &&
-            (raw.vk == 'D' || raw.unicodeChar == 'd' || raw.unicodeChar == 'D')) {
-            outKey.code      = ipc::KeyCode::PrintableAscii;
-            outKey.modifiers = ipc::kModCtrl;
-            outKey.ascii     = 'd';
+        if (!mirror.hasComposition || raw.shiftDown || raw.altDown || raw.winDown) {
+            return false;
+        }
+        if (raw.vk == 'D' || raw.unicodeChar == 'd' || raw.unicodeChar == 'D') {
+            outKey = ipc::KeyEvent{ipc::KeyCode::PrintableAscii, ipc::kModCtrl, 'd'};
             return true;
         }
-        return false;
+        if (raw.vk == 'Z' || raw.unicodeChar == 'z' || raw.unicodeChar == 'Z') {
+            outKey = ipc::KeyEvent{ipc::KeyCode::PrintableAscii, ipc::kModCtrl, 'z'};
+            return true;
+        }
+        if (raw.vk == 'N' || raw.unicodeChar == 'n' || raw.unicodeChar == 'N') {
+            outKey = ipc::KeyEvent{ipc::KeyCode::PrintableAscii, ipc::kModCtrl, 'n'};
+            return true;
+        }
+        switch (raw.vk) {
+        case kVkReturn:
+            outKey = ipc::KeyEvent{ipc::KeyCode::Enter, ipc::kModCtrl, 0};
+            return true;
+        case kVkBack:
+            outKey = ipc::KeyEvent{ipc::KeyCode::BackSpace, ipc::kModCtrl, 0};
+            return true;
+        case kVkDelete:
+            outKey = ipc::KeyEvent{ipc::KeyCode::Delete, ipc::kModCtrl, 0};
+            return true;
+        case kVkLeft:
+            outKey = ipc::KeyEvent{ipc::KeyCode::Left, ipc::kModCtrl, 0};
+            return true;
+        case kVkRight:
+            outKey = ipc::KeyEvent{ipc::KeyCode::Right, ipc::kModCtrl, 0};
+            return true;
+        case kVkDown:
+            outKey = ipc::KeyEvent{ipc::KeyCode::Down, ipc::kModCtrl, 0};
+            return true;
+        default:
+            return false;
+        }
     }
 
     switch (raw.vk) {
@@ -144,6 +174,12 @@ bool translateRawKeyToIpc(const LocalMirrorState& mirror,
         return true;
     case kVkNext:
         outKey = ipc::KeyEvent{ipc::KeyCode::PageDown, mods, 0};
+        return true;
+    case kVkHome:
+        outKey = ipc::KeyEvent{ipc::KeyCode::Home, mods, 0};
+        return true;
+    case kVkEnd:
+        outKey = ipc::KeyEvent{ipc::KeyCode::End, mods, 0};
         return true;
     case kVkF6:
         outKey = ipc::KeyEvent{ipc::KeyCode::F6, mods, 0};
