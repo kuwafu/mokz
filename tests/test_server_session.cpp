@@ -1151,7 +1151,8 @@ MOKZ_TEST(Batch8ServerIpcSegmentEditingProjectionAndCaretRoundTrip) {
         EXPECT_FALSE(resp.snapshot.candidates.visible);
         EXPECT_FALSE(resp.snapshot.singleKanjiExpanded);
         EXPECT_EQ(resp.snapshot.preedit[0].text, std::string("東京"));
-        EXPECT_EQ(resp.snapshot.preedit[0].style, PreeditStyle::Highlight);
+        EXPECT_EQ(resp.snapshot.preedit[0].style, PreeditStyle::Underline);
+        EXPECT_EQ(resp.snapshot.activeSegmentIndex, 0u);
         EXPECT_EQ(resp.snapshot.charPos, 2u);
         EXPECT_EQ(mokz::tsf::computePreeditCaretUtf16Offset(resp.snapshot), 2u);
 

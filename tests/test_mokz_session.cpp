@@ -559,8 +559,8 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     EXPECT_TRUE(joinPreedit(out).empty());
     EXPECT_FALSE(out.candidates.visible);
 
-    // Issue #39: 複数文節 CONVERT_STAGE2（「今日は良い天気」、文節 0「今日は」選択中）での BackSpace ->
-    // α へ巻き戻さず専用状態 ε (SEGMENT_EDITING) へ移行し、選択中文節 0 の末尾 1 文字を削除（「今日良い天気」/ charPos == 2）
+    // Issue #39 / Win11 MS-IME 準拠: 複数文節 CONVERT_STAGE2（「今日は良い天気」、文節 0「今日は」選択中）での BackSpace ->
+    // フォーカス文節ではなく常に末尾文節 (seg 2: "天気") の末尾 1 文字を削除して ε (SEGMENT_EDITING) へ移行（「今日は良い天」/ charPos == 6）
     for (char c : std::string("kyouhaiitenki")) {
         EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
     }
@@ -573,10 +573,13 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     EXPECT_FALSE(out.candidates.visible);
     EXPECT_TRUE(out.committedText.empty());
     EXPECT_TRUE(out.hasComposition);
-    EXPECT_EQ(out.activeSegmentIndex, 0);
-    EXPECT_EQ(joinPreedit(out), std::string("今日良い天気"));
-    EXPECT_EQ(out.charPos, 2);
-    EXPECT_EQ(out.preeditCursorByte, static_cast<int>(std::string("今日").size()));
+    EXPECT_EQ(out.activeSegmentIndex, 2);
+    EXPECT_EQ(joinPreedit(out), std::string("今日は良い天"));
+    EXPECT_EQ(out.charPos, 6);
+    EXPECT_EQ(out.preeditCursorByte, static_cast<int>(std::string("今日は良い天").size()));
+    for (const auto& seg : out.preeditSegments) {
+        EXPECT_EQ(seg.style, mokz::PreeditStyle::Underline);
+    }
     (void)session.reset();
 
     // §3.3 (案 2, msime): 1文字だけの β での BackSpace -> 0 文字待機 ε に留まり、→ / Enter 等で IDLE へ脱出

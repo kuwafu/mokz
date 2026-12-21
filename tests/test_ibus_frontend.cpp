@@ -1028,7 +1028,8 @@ MOKZ_TEST(Issue34_IBusCandidateClickBoundsAndSegmentEditingCaret) {
         mokz::SessionOutput out;
         out.mode              = mokz::ImeMode::SEGMENT_EDITING;
         out.hasComposition    = true;
-        out.preeditSegments   = {{"今日", mokz::PreeditStyle::Highlight}, {"天気", mokz::PreeditStyle::Underline}};
+        out.preeditSegments   = {{"今日", mokz::PreeditStyle::Underline}, {"天気", mokz::PreeditStyle::Underline}};
+        out.activeSegmentIndex = 0;
         out.preeditCursorByte = static_cast<int>(std::string("今日").size());
         const auto layout     = buildPreeditLayout(out);
         EXPECT_TRUE(layout.showCaret);

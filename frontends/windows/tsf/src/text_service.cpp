@@ -1577,6 +1577,7 @@ void CTextService::applySegmentDisplayAttributes(ITfContext* pic,
                                                  TfEditCookie ec,
                                                  ITfRange* compRange,
                                                  ipc::ImeMode mode,
+                                                 std::uint32_t activeSegmentIndex,
                                                  const std::vector<ipc::PreeditSegment>& segments,
                                                  ComPtr<ITfRange>& outAnchorRange) const noexcept {
     outAnchorRange.reset();
@@ -1589,16 +1590,26 @@ void CTextService::applySegmentDisplayAttributes(ITfContext* pic,
 
     (void)prop->Clear(ec, compRange);
 
+    std::size_t segIdx = 0;
     LONG offset = 0;
     for (const auto& seg : segments) {
+        const std::size_t curIdx = segIdx++;
         const LONG len = measureUtf8AsUtf16Length(seg.text);
         if (len <= 0) continue;
 
         TfGuidAtom atom = atomInput_;
-        if (mode != ipc::ImeMode::Inputting) {
-            atom = (seg.style == ipc::PreeditStyle::Highlight)
-                       ? atomTargetConverted_
-                       : atomConverted_;
+        bool isAnchor   = false;
+        if (mode == ipc::ImeMode::SegmentEditing) {
+            // Win11 MS-IME 準拠: ε では左右の非編集文節を細実線 (Converted)、
+            // 編集中セグメント (activeSegmentIndex) を点線入力下線 (Input) で描画する。
+            const bool isEditingSeg = (curIdx == static_cast<std::size_t>(activeSegmentIndex));
+            atom     = isEditingSeg ? atomInput_ : atomConverted_;
+            isAnchor = isEditingSeg;
+        } else if (mode != ipc::ImeMode::Inputting) {
+            atom     = (seg.style == ipc::PreeditStyle::Highlight)
+                           ? atomTargetConverted_
+                           : atomConverted_;
+            isAnchor = (seg.style == ipc::PreeditStyle::Highlight);
         }
 
         ComPtr<ITfRange> segRange;
@@ -1615,7 +1626,7 @@ void CTextService::applySegmentDisplayAttributes(ITfContext* pic,
                     (void)prop->SetValue(ec, segRange.get(), &var);
                     ::VariantClear(&var);
                 }
-                if (seg.style == ipc::PreeditStyle::Highlight && !outAnchorRange) {
+                if (isAnchor && !outAnchorRange) {
                     outAnchorRange = segRange;
                 }
             }
@@ -1730,7 +1741,8 @@ HRESULT CTextService::applySnapshotInEditSession(ITfContext* pic,
                 (void)compRange->SetText(
                     ec, 0, fullPreeditW.c_str(), static_cast<LONG>(fullPreeditW.size()));
                 applySegmentDisplayAttributes(
-                    pic, ec, compRange.get(), snap.mode, snap.preedit, candidateAnchorRange);
+                    pic, ec, compRange.get(), snap.mode, snap.activeSegmentIndex,
+                    snap.preedit, candidateAnchorRange);
                 if (!candidateAnchorRange) {
                     candidateAnchorRange = compRange;
                 }

@@ -104,6 +104,8 @@
 ### 3.3 `ε` の 0 文字化契約（案2：待機脱出型）
 - 編集中文節の 0 文字判定は **`fixedPrefix.empty() && editPreedit.empty()`（かつ未確定ローマ字なし）** とする（0 文字時に `remainingPrefixYomi` が残留してゴミ変換されないことを保証）。
 - `BS` / `Delete` で 0 文字にしても **`ε` のまま待機**し、勝手に隣接文節へフォーカスを飛ばさない。
+- **Win11 MS-IME 準拠の `β + BS` 対象規則**: 文節フォーカス（変換・伸縮用）と末尾キャレット（`BS` 削除用）を別ポインタとして扱い、`msime` の `β + BS`（`EnterSegmentEditBackspace`）は `focusedSegmentIndex_` の位置に関わらず**常に末尾文節 `segments.size() - 1`** を編集対象にする（`leftSegments = 0 .. size - 2`、`rightSegments` 空）。`Esc` で `ε` をロールバックすると、突入前の元の `focusedSegmentIndex_` と `β` 状態へ復元する。
+- `RevertSegmentToEdit`（`β`/`γ` の `Esc` / `Ctrl+BS` / `Shift+BS`）および `EnterSegmentEditDelete`（`β` の `Delete`）は引き続きフォーカス文節を対象とする。
 - 非空 `ε` で `fixedPrefix` 非空・`editPreedit` 空のまま `←` / `Shift+←` / `Ctrl+←` を押した場合は、`fixedPrefix` をクリアして全読みを `editPreedit` へ展開し、末尾から左（`←` / `Shift+←` は `len - 1`、`Ctrl+←` は `0`）へカーソル移動して固まりを防止する。
 - 待機中（0 文字時）の各キー挙動:
   - **印字文字**: 空の同位置へそのまま入力して打ち直し（`ε` 継続）。
@@ -139,7 +141,8 @@
 | `CancelToComposition` | 変換取消し・未変換読みへ全戻し | – | `α` |
 | `ClearComposition` | 未確定内容を全消去 | – | `IDLE` |
 | `BackspaceChar` / `DeleteChar` | カーソル前後1字削除（0字で`IDLE`） | – | `α` / `IDLE` |
-| `EnterSegmentEditBackspace` / `Delete` | 文節の末尾1字削除 / 全読み化先頭1字削除し`ε`へ（`msime`専用） | – | `ε` |
+| `EnterSegmentEditBackspace` | 常に末尾文節の末尾1字削除し`ε`へ（`msime`専用、`Esc`で元フォーカスへ復帰） | – | `ε` |
+| `EnterSegmentEditDelete` | フォーカス文節を全読み化し先頭1字削除し`ε`へ（`msime`専用） | – | `ε` |
 | `RevertSegmentToEdit` | 選択文節を読みに戻し`ε`へ（`msime`専用） | – | `ε` |
 | `SegmentEditBackspace` / `Delete` | `ε`内で1字削除（0字時は3.3待機） | – | `ε` |
 | `SegmentEditMoveLeft` / `Right` | `ε`内カーソル移動（0字時は脱出） | – | `ε`/`β`/`IDLE` |
@@ -204,8 +207,8 @@
 `MokzSession` の公開 API は純粋なコマンド結果（副作用命令）のみを返す。
 
 - `commit_text`: アプリへ確定出力する文字列（空でなければ確定＋`learning = true` 時のみ学習記録）。
-- `preedit_segments`: 未確定文節列と各属性（通常 / フォーカス強調 / 編集中波線）。
-- `caret_pos`: 表示キャレット位置（`α` / `ε` は実編集位置、`β` / `γ` はフロントエンド描画方針に従う）。
+- `preedit_segments`: 未確定文節列と各属性（`β` / `γ` ではフォーカス文節を `Highlight`・他文節を `Underline`。`ε` では全セグメントを `Underline` とし、IPC v3 非変更のまま `mode == SEGMENT_EDITING && segIdx == activeSegmentIndex` を編集対象として識別する。Windows TSF は編集対象を点線入力下線 `TF_LS_DOT` / `atomInput_`、左右の非編集文節を細実線 `TF_LS_SOLID` / `atomConverted_` で描画し、Fcitx5 / IBus は非強調の下線で描画する）。
+- `caret_pos`: 表示キャレット位置（`α` / `ε` は実編集位置（`ε` の `pending` ローマ字含む）。`β` / `γ` は全フロントエンド統一でコンポジション全体の右端）。
 - `popup_visible`: `state == γ` をそのまま反映。
 - `candidates` / `selected_candidate_index`: `γ` 時のみ有効値、`γ` 以外は空 / `0`。
 

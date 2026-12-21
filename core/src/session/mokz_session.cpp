@@ -799,7 +799,9 @@ SessionOutput MokzSession::snapshot(bool consumed, std::string committedText) co
         }
     } else if (state_ == SessionState::EPSILON) {
         // 状態 ε (SEGMENT_EDITING):
-        // [leftSegments (Underline)] [editingSegment (Highlight)] [rightSegments (Underline)]
+        // [leftSegments (Underline)] [editingSegment (Underline)] [rightSegments (Underline)]
+        // MS-IME 準拠で編集中文節は太線フォーカス (Highlight) ではなく非強調 (Underline) とし、
+        // TSF 側では mode == SegmentEditing && segIdx == activeSegmentIndex を点線入力属性 (atomInput_) で描画する。
         // 縦棒キャレットは編集中文節内の正確な文字位置 (charPos / preeditCursorByte) へ同期する。
         for (const auto& seg : segEdit_.leftSegments) {
             out.preeditSegments.push_back({seg.word, PreeditStyle::Underline});
@@ -807,7 +809,7 @@ SessionOutput MokzSession::snapshot(bool consumed, std::string committedText) co
         out.activeSegmentIndex = static_cast<int>(segEdit_.leftSegments.size());
         const IntentEvaluation editIntent = evaluateSegmentEditIntent();
         const std::string editSegText = segEdit_.fixedPrefix + editIntent.displayText;
-        out.preeditSegments.push_back({editSegText, PreeditStyle::Highlight});
+        out.preeditSegments.push_back({editSegText, PreeditStyle::Underline});
         for (const auto& seg : segEdit_.rightSegments) {
             out.preeditSegments.push_back({seg.word, PreeditStyle::Underline});
         }
@@ -1157,9 +1159,10 @@ void MokzSession::discardEmptySegmentAndRebuildToBeta(int landingMode) {
 void MokzSession::enterSegmentEditingFromStage2(SegmentEditEntryMode mode) {
     // Issue #39 / IME_SPEC_NEXT §3.3 (msime 専用):
     // 削除開始前の全状態をロールバック用に退避し、3 分割モデルで ε (SEGMENT_EDITING) へ移行する。
-    // - Backspace: 表示文字列の末尾 1 文字を削除（0 文字化時は remainingPrefixYomi をクリアして ε 待機）
-    // - Delete (案 A): fixedPrefix を破棄し全読みを editPreedit へ展開、先頭 1 文字を削除し cursorInSeg = 0
-    // - Revert: fixedPrefix を破棄し全読みを editPreedit へ展開し末尾へ配置
+    // - Backspace: Win11 MS-IME 準拠で focusedSegmentIndex_ に関わらず常に末尾文節 (segCount - 1) を対象に
+    //   末尾 1 文字を削除（0 文字化時は remainingPrefixYomi をクリアして ε 待機）。Esc 時は元の focusedSegmentIndex_ へ復元。
+    // - Delete (案 A): フォーカス文節の fixedPrefix を破棄し全読みを editPreedit へ展開、先頭 1 文字を削除し cursorInSeg = 0
+    // - Revert: フォーカス文節の fixedPrefix を破棄し全読みを editPreedit へ展開し末尾へ配置
     if (currentSegments_.empty()) {
         clearGammaTransientState();
         state_ = SessionState::BETA;
@@ -1177,14 +1180,15 @@ void MokzSession::enterSegmentEditingFromStage2(SegmentEditEntryMode mode) {
     }
 
     const int segCount = static_cast<int>(currentSegments_.size());
-    const int idx      = std::clamp(focusedSegmentIndex_, 0, segCount - 1);
+    const int origIdx  = std::clamp(focusedSegmentIndex_, 0, segCount - 1);
+    const int idx      = (mode == SegmentEditEntryMode::Backspace) ? (segCount - 1) : origIdx;
 
-    // 1. 削除開始前の元状態（β / γ）を完全退避
+    // 1. 削除開始前の元状態（β / γ および元のフォーカス文節 origIdx）を完全退避
     segEdit_.clear();
     segEdit_.hasRollback                     = true;
     segEdit_.rollbackPopup                   = (state_ == SessionState::GAMMA);
     segEdit_.rollbackSingleKanji             = singleKanjiExpanded_;
-    segEdit_.rollbackFocused                 = idx;
+    segEdit_.rollbackFocused                 = origIdx;
     segEdit_.rollbackSelected                = selectedIndex_;
     segEdit_.rollbackPreedit                 = currentPreedit_;
     segEdit_.rollbackRawInput                = rawInput_;
@@ -1196,9 +1200,10 @@ void MokzSession::enterSegmentEditingFromStage2(SegmentEditEntryMode mode) {
     segEdit_.rollbackGammaBackupFocusedIndex = gammaBackupFocusedIndex_;
     segEdit_.rollbackGammaBackupSegments     = gammaBackupSegments_;
 
-    // 現在画面に表示されている選択文節の確定表記を取得
+    // 現在画面に表示されている対象文節の確定表記を取得
     std::string displayedWord = currentSegments_[static_cast<size_t>(idx)].word;
-    if (!currentCandidates_.empty() &&
+    if (idx == origIdx &&
+        !currentCandidates_.empty() &&
         selectedIndex_ >= 0 &&
         selectedIndex_ < static_cast<int>(currentCandidates_.size()) &&
         !currentCandidates_[static_cast<size_t>(selectedIndex_)].isAction()) {

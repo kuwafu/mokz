@@ -134,6 +134,7 @@ private:
                                        TfEditCookie ec,
                                        ITfRange* compRange,
                                        ipc::ImeMode mode,
+                                       std::uint32_t activeSegmentIndex,
                                        const std::vector<ipc::PreeditSegment>& segments,
                                        ComPtr<ITfRange>& outAnchorRange) const noexcept;
     bool queryTargetScreenRect(ITfContext* pic,
