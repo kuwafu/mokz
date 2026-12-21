@@ -1271,4 +1271,69 @@ MOKZ_TEST(Phase2HomeEndAndStrictCtrlWhitelist) {
     }
 }
 
+MOKZ_TEST(V4UndoCtrlBackSpaceAndOverrideGridCols) {
+    KeyEvent outKey;
+
+    // 1. IDLE + canUndoLastCommit == true -> Ctrl+BackSpace のみ QueryServerTestKey（Shift/Alt/Win 併用は PassThrough）
+    LocalMirrorState idleUndo{true, false, ImeMode::Inputting, false};
+    SessionSnapshot commitSnap;
+    commitSnap.hasComposition    = false;
+    commitSnap.imeOpen           = true;
+    commitSnap.committedText     = "確定";
+    commitSnap.canUndoLastCommit = true;
+    idleUndo.updateFromSnapshot(commitSnap);
+    EXPECT_TRUE(idleUndo.canUndoLastCommit);
+
+    EXPECT_EQ(classifyKeyEvent(idleUndo, RawKeyInput{kVkBack, false, true, false, false, 0}, outKey),
+              KeyDecision::QueryServerTestKey);
+    EXPECT_EQ(outKey, (KeyEvent{KeyCode::BackSpace, kModCtrl, 0}));
+
+    // Shift / Alt / Win 併用は透過
+    EXPECT_EQ(classifyKeyEvent(idleUndo, RawKeyInput{kVkBack, true, true, false, false, 0}, outKey),
+              KeyDecision::PassThrough);
+    EXPECT_EQ(classifyKeyEvent(idleUndo, RawKeyInput{kVkBack, false, true, true, false, 0}, outKey),
+              KeyDecision::PassThrough);
+    EXPECT_EQ(classifyKeyEvent(idleUndo, RawKeyInput{kVkBack, false, true, false, true, 0}, outKey),
+              KeyDecision::PassThrough);
+
+    // 通常の BackSpace や Ctrl+C は IDLE では透過
+    EXPECT_EQ(classifyKeyEvent(idleUndo, RawKeyInput{kVkBack, false, false, false, false, 0}, outKey),
+              KeyDecision::PassThrough);
+    EXPECT_EQ(classifyKeyEvent(idleUndo, RawKeyInput{'C', false, true, false, false, 0x03}, outKey),
+              KeyDecision::PassThrough);
+
+    // clearComposition() / canUndoLastCommit=false 後は透過に戻る
+    idleUndo.clearComposition();
+    EXPECT_FALSE(idleUndo.canUndoLastCommit);
+    EXPECT_EQ(classifyKeyEvent(idleUndo, RawKeyInput{kVkBack, false, true, false, false, 0}, outKey),
+              KeyDecision::PassThrough);
+
+    // IME OFF かつ未変換中は IPC 0 回の高速パスとして PassThrough
+    idleUndo.imeOpen           = false;
+    idleUndo.canUndoLastCommit = true;
+    EXPECT_EQ(classifyKeyEvent(idleUndo, RawKeyInput{kVkBack, false, true, false, false, 0}, outKey),
+              KeyDecision::PassThrough);
+
+    // 2. computeCandidateGridLayout は core 単一算出の overrideColumns (> 0) をそのまま採用する
+    {
+        // 件数 25・selectedIndex=11 は通常 3 列だが、overrideColumns=1 なら 1 列ページング
+        const auto singleCol = computeCandidateGridLayout(25, 11, 9, 4, false, /*overrideColumns=*/1u);
+        EXPECT_FALSE(singleCol.expanded);
+        EXPECT_EQ(singleCol.columns, 1u);
+        EXPECT_EQ(singleCol.gridStart, 9u);
+        EXPECT_EQ(singleCol.gridEnd, 18u);
+        EXPECT_EQ(singleCol.activeCol, 0u);
+        EXPECT_EQ(singleCol.activeRow, 2u);
+
+        // 件数 25・selectedIndex=2 でも overrideColumns=3 なら 3 列展開
+        const auto forced3 = computeCandidateGridLayout(25, 2, 9, 4, false, /*overrideColumns=*/3u);
+        EXPECT_TRUE(forced3.expanded);
+        EXPECT_EQ(forced3.columns, 3u);
+        EXPECT_EQ(forced3.gridStart, 0u);
+        EXPECT_EQ(forced3.gridEnd, 25u);
+        EXPECT_EQ(forced3.activeCol, 0u);
+        EXPECT_EQ(forced3.activeRow, 2u);
+    }
+}
+
 MOKZ_TEST_MAIN()

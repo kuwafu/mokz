@@ -30,7 +30,7 @@ using namespace mokz::ipc;
 MOKZ_TEST(FrameHeaderFixedWidthLittleEndianGoldenBytes) {
     FrameHeader h;
     h.magic       = kMagic;           // 0x5A4B4F4D -> 'M','O','K','Z'
-    h.version     = kProtocolVersion; // 3 -> 03 00
+    h.version     = kProtocolVersion; // 4 -> 04 00
     h.msgType     = static_cast<std::uint16_t>(MsgType::KeyEvent); // 0x0202 -> 02 02
     h.flags       = kFlagResponse;    // 1 -> 01 00 00 00
     h.payloadSize = 0x00010203u;      // 03 02 01 00 (<= 256 KiB)
@@ -41,7 +41,7 @@ MOKZ_TEST(FrameHeaderFixedWidthLittleEndianGoldenBytes) {
 
     const std::array<std::uint8_t, kFrameHeaderSize> expected = {
         0x4Du, 0x4Fu, 0x4Bu, 0x5Au, // magic "MOKZ"
-        0x03u, 0x00u,               // version = 3
+        0x04u, 0x00u,               // version = 4
         0x02u, 0x02u,               // msg_type = 0x0202
         0x01u, 0x00u, 0x00u, 0x00u, // flags = kFlagResponse
         0x03u, 0x02u, 0x01u, 0x00u, // payload_size = 0x00010203
@@ -95,6 +95,11 @@ MOKZ_TEST(FrameHeaderValidationAndBoundaries) {
     FrameHeader legacyVer2 = valid;
     legacyVer2.version     = kProtocolVersionV2;
     encodeFrameHeader(legacyVer2, raw);
+    EXPECT_EQ(decodeFrameHeader(raw, kFrameHeaderSize, out), HeaderError::VersionMismatch);
+
+    FrameHeader legacyVer3 = valid;
+    legacyVer3.version     = kProtocolVersionV3;
+    encodeFrameHeader(legacyVer3, raw);
     EXPECT_EQ(decodeFrameHeader(raw, kFrameHeaderSize, out), HeaderError::VersionMismatch);
 
     FrameHeader futureVer = valid;
@@ -306,6 +311,53 @@ MOKZ_TEST(ProtocolV2SingleKanjiExpandedAndCandidateKindsRoundTrip) {
         assertRoundTrip(MsgType::KeyEvent, kFlagNone, 303,
                         KeyEventRequest{7, KeyEvent{KeyCode::End, kModNone, 0}}, 12);
         EXPECT_FALSE(isValidKeyEvent(KeyEvent{static_cast<KeyCode>(static_cast<std::uint16_t>(KeyCode::End) + 1u), kModNone, 0}));
+
+        // v4: gridCols / canUndoLastCommit / undoCommit ラウンドトリップ + 不正拒否
+        SessionStateResponse undoResp;
+        undoResp.status                       = Status::Ok;
+        undoResp.sessionId                    = 11;
+        undoResp.snapshot.consumed            = true;
+        undoResp.snapshot.mode                = ImeMode::Inputting;
+        undoResp.snapshot.hasComposition      = true;
+        undoResp.snapshot.preedit.push_back({"とうきょう", PreeditStyle::Underline});
+        undoResp.snapshot.charPos             = 5;
+        undoResp.snapshot.preeditCursorByte   = 15;
+        undoResp.snapshot.canUndoLastCommit   = false;
+        undoResp.snapshot.undoCommit.active   = true;
+        undoResp.snapshot.undoCommit.utf8Chars = 2;
+        undoResp.snapshot.undoCommit.utf16Units = 2;
+        undoResp.snapshot.undoCommit.expectedText = "東京";
+        assertRoundTrip(MsgType::SessionStateResp, kFlagResponse, 305, undoResp);
+
+        SessionStateResponse gridResp;
+        gridResp.status                        = Status::Ok;
+        gridResp.sessionId                     = 12;
+        gridResp.snapshot.consumed             = true;
+        gridResp.snapshot.mode                 = ImeMode::ConvertStage2;
+        gridResp.snapshot.hasComposition       = true;
+        gridResp.snapshot.candidates.visible   = true;
+        gridResp.snapshot.candidates.pageSize  = 9;
+        gridResp.snapshot.candidates.items     = {"a", "b"};
+        gridResp.snapshot.candidates.gridCols  = 2;
+        assertRoundTrip(MsgType::SessionStateResp, kFlagResponse, 306, gridResp);
+
+        // 不正 undoCommit (active=true だが expectedText 空) は拒否されること
+        SessionStateResponse badUndo = undoResp;
+        badUndo.snapshot.undoCommit.expectedText.clear();
+        EXPECT_TRUE(buildMessageFrame(MsgType::SessionStateResp, kFlagResponse, 307, badUndo).empty());
+
+        // 不正 gridCols (items 空で gridCols != 0) は拒否されること
+        SessionStateResponse badGrid;
+        badGrid.status                       = Status::Ok;
+        badGrid.sessionId                    = 12;
+        badGrid.snapshot.candidates.gridCols = 1;
+        EXPECT_TRUE(buildMessageFrame(MsgType::SessionStateResp, kFlagResponse, 308, badGrid).empty());
+
+        // v3 ヘッダは VersionMismatch で拒否
+        FrameHeader v3Hdr = v1Hdr;
+        v3Hdr.version     = kProtocolVersionV3;
+        encodeFrameHeader(v3Hdr, raw);
+        EXPECT_EQ(decodeFrameHeader(raw, kFrameHeaderSize, parsed), HeaderError::VersionMismatch);
 
         // 不正 ImeMode (SegmentEditing + 1 = 4) は拒否されること
         SessionStateResponse badMode = segEditResp;

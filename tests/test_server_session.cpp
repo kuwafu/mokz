@@ -463,7 +463,7 @@ MOKZ_TEST(CompositionPreservingImeModeToggleInServer) {
         EXPECT_EQ(joinPreedit(resp.snapshot), "あ");
 
         // Issue #4 回帰: 変換・予測選択中の BackSpace は表示文字列の末尾1文字を削除して即確定しコンポジションを終了する
-        // (1) 1文字（「あ」）-> Space -> BackSpace -> §3.3 0 文字待機 ε -> → で空破棄し IDLE
+        // (1) 1文字（「あ」）-> Space -> BackSpace -> B2 フラット編集で即 IDLE
         EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
                                   KeyEventRequest{sid, KeyEvent{KeyCode::Space, kModNone, 0}}, resp));
         EXPECT_EQ(resp.snapshot.mode, ImeMode::ConvertStage2);
@@ -471,10 +471,7 @@ MOKZ_TEST(CompositionPreservingImeModeToggleInServer) {
                                   KeyEventRequest{sid, KeyEvent{KeyCode::BackSpace, kModNone, 0}}, resp));
         EXPECT_TRUE(resp.snapshot.consumed);
         EXPECT_TRUE(resp.snapshot.committedText.empty());
-        EXPECT_EQ(resp.snapshot.mode, ImeMode::SegmentEditing);
-        EXPECT_TRUE(resp.snapshot.hasComposition);
-        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
-                                  KeyEventRequest{sid, KeyEvent{KeyCode::Right, kModNone, 0}}, resp));
+        EXPECT_EQ(resp.snapshot.mode, ImeMode::Inputting);
         EXPECT_FALSE(resp.snapshot.hasComposition);
         EXPECT_TRUE(resp.snapshot.preedit.empty());
 
@@ -504,20 +501,25 @@ MOKZ_TEST(CompositionPreservingImeModeToggleInServer) {
         EXPECT_EQ(resp.snapshot.mode, ImeMode::ConvertStage2);
         EXPECT_EQ(resp.snapshot.activeSegmentIndex, 0u);
         EXPECT_EQ(resp.snapshot.preeditCursorByte, static_cast<std::uint32_t>(joinPreedit(resp.snapshot).size()));
-        // Escape (ClosePopup) で γ -> β 復帰を確認
+        // Escape (ClosePopup) で γ -> β 復帰（msime は γ の選択候補を保持）を確認
+        const std::string gammaChosen = joinPreedit(resp.snapshot);
         EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
                                   KeyEventRequest{sid, KeyEvent{KeyCode::Escape, kModNone, 0}}, resp));
         EXPECT_FALSE(resp.snapshot.candidates.visible);
         EXPECT_TRUE(resp.snapshot.committedText.empty());
-        // Issue #28 / #39 (msime): 状態 β で BackSpace -> 専用状態 ε (SEGMENT_EDITING) へ遷移し
-        // 選択中文節の末尾 1 文字を削除 ("アッシリ" / 4文字)。IPC v3 では ImeMode::SegmentEditing をそのまま伝える。
+        EXPECT_EQ(joinPreedit(resp.snapshot), gammaChosen);
+        // B2 フラット編集 (msime): 状態 β で BackSpace -> 漢字混じりフラットバッファ (ALPHA / ImeMode::Inputting) で
+        // 末尾 1 文字を削除 (4文字)。
+        std::string expectedAfterBs = gammaChosen;
+        mokz::KanaUtils::popBackUtf8(expectedAfterBs);
         EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
                                   KeyEventRequest{sid, KeyEvent{KeyCode::BackSpace, kModNone, 0}}, resp));
         EXPECT_TRUE(resp.snapshot.consumed);
-        EXPECT_EQ(resp.snapshot.mode, ImeMode::SegmentEditing);
+        EXPECT_EQ(resp.snapshot.mode, ImeMode::Inputting);
         EXPECT_FALSE(resp.snapshot.candidates.visible);
         EXPECT_TRUE(resp.snapshot.committedText.empty());
         EXPECT_TRUE(resp.snapshot.hasComposition);
+        EXPECT_EQ(joinPreedit(resp.snapshot), expectedAfterBs);
         EXPECT_EQ(joinPreedit(resp.snapshot).size(), resp.snapshot.preeditCursorByte);
         EXPECT_EQ(resp.snapshot.charPos, 4u);
         // 削除後に Space -> 残り文字列で再度イベント β（candidates.visible == false）
@@ -1144,10 +1146,10 @@ MOKZ_TEST(Batch8ServerIpcSegmentEditingProjectionAndCaretRoundTrip) {
         EXPECT_EQ(joinPreedit(resp.snapshot), std::string("東京都"));
         EXPECT_EQ(mokz::tsf::computePreeditCaretUtf16Offset(resp.snapshot), 3u);
 
-        // BS -> ε (IPC v3 では ImeMode::SegmentEditing = 3 をそのまま送出、"東京"、縦棒キャレット UTF-16=2)
+        // BS -> B2 フラット編集 (ALPHA / ImeMode::Inputting, "東京", 縦棒キャレット UTF-16=2)
         sendKey(KeyEvent{KeyCode::BackSpace, kModNone, 0});
         EXPECT_TRUE(resp.snapshot.consumed);
-        EXPECT_EQ(resp.snapshot.mode, ImeMode::SegmentEditing);
+        EXPECT_EQ(resp.snapshot.mode, ImeMode::Inputting);
         EXPECT_FALSE(resp.snapshot.candidates.visible);
         EXPECT_FALSE(resp.snapshot.singleKanjiExpanded);
         EXPECT_EQ(resp.snapshot.preedit[0].text, std::string("東京"));
@@ -1156,42 +1158,70 @@ MOKZ_TEST(Batch8ServerIpcSegmentEditingProjectionAndCaretRoundTrip) {
         EXPECT_EQ(resp.snapshot.charPos, 2u);
         EXPECT_EQ(mokz::tsf::computePreeditCaretUtf16Offset(resp.snapshot), 2u);
 
-        // Left -> Phase 3 固まり防止: fixedPrefix のみ ε で全読み "とうきょう"(5) へ展開し UTF-16=4 に配置
+        // Left -> フラットバッファ "東京" のまま UTF-16=1 へ移動
         sendKey(KeyEvent{KeyCode::Left, kModNone, 0});
-        EXPECT_EQ(resp.snapshot.mode, ImeMode::SegmentEditing);
-        EXPECT_EQ(joinPreedit(resp.snapshot), std::string("とうきょう"));
-        EXPECT_EQ(resp.snapshot.charPos, 4u);
-        EXPECT_EQ(mokz::tsf::computePreeditCaretUtf16Offset(resp.snapshot), 4u);
+        EXPECT_EQ(resp.snapshot.mode, ImeMode::Inputting);
+        EXPECT_EQ(joinPreedit(resp.snapshot), std::string("東京"));
+        EXPECT_EQ(resp.snapshot.charPos, 1u);
+        EXPECT_EQ(mokz::tsf::computePreeditCaretUtf16Offset(resp.snapshot), 1u);
 
-        // Right -> 末尾へ戻り "eki" 追記 ("とうきょうえき", 自動確定せず ε 維持)
+        // Right -> 末尾へ戻り "eki" 追記 ("東京えき", 自動確定せず Inputting 維持)
         sendKey(KeyEvent{KeyCode::Right, kModNone, 0});
         for (char c : std::string("eki")) {
             sendKey(KeyEvent{KeyCode::PrintableAscii, kModNone, static_cast<std::uint8_t>(c)});
         }
         EXPECT_TRUE(resp.snapshot.committedText.empty());
-        EXPECT_EQ(resp.snapshot.mode, ImeMode::SegmentEditing);
-        EXPECT_EQ(joinPreedit(resp.snapshot), std::string("とうきょうえき"));
-        EXPECT_EQ(mokz::tsf::computePreeditCaretUtf16Offset(resp.snapshot), 7u);
+        EXPECT_EQ(resp.snapshot.mode, ImeMode::Inputting);
+        EXPECT_EQ(joinPreedit(resp.snapshot), std::string("東京えき"));
+        EXPECT_EQ(mokz::tsf::computePreeditCaretUtf16Offset(resp.snapshot), 4u);
 
-        // Space -> 再変換 (ε -> β: ["東京都", "駅"] ではなく "とうきょう"+"えき" -> ["東京", "駅"]、または ["東京都"] 系。candidates.visible == false)
+        // Space -> 再変換 (β: candidates.visible == false)
         sendKey(KeyEvent{KeyCode::Space, kModNone, 0});
         EXPECT_EQ(resp.snapshot.mode, ImeMode::ConvertStage2);
         EXPECT_FALSE(resp.snapshot.candidates.visible);
-        EXPECT_EQ(joinPreedit(resp.snapshot), std::string("とうきょうえき"));
+        EXPECT_EQ(joinPreedit(resp.snapshot), std::string("東京えき"));
 
-        // 再度 Space で γ -> BS (ClosePopup) -> β -> BS (ε) -> Esc で β ロールバック
+        // 再度 Space で γ -> BS (ClosePopup) -> β -> Shift+BS (ε) -> Esc で β ロールバック
         sendKey(KeyEvent{KeyCode::Space, kModNone, 0});
         EXPECT_TRUE(resp.snapshot.candidates.visible);
         const std::string gammaText = joinPreedit(resp.snapshot);
         sendKey(KeyEvent{KeyCode::BackSpace, kModNone, 0});
         EXPECT_EQ(resp.snapshot.mode, ImeMode::ConvertStage2);
         EXPECT_FALSE(resp.snapshot.candidates.visible);
-        sendKey(KeyEvent{KeyCode::BackSpace, kModNone, 0});
+        sendKey(KeyEvent{KeyCode::BackSpace, kModShift, 0});
         EXPECT_EQ(resp.snapshot.mode, ImeMode::SegmentEditing);
         sendKey(KeyEvent{KeyCode::Escape, kModNone, 0});
         EXPECT_EQ(resp.snapshot.mode, ImeMode::ConvertStage2);
         EXPECT_FALSE(resp.snapshot.candidates.visible);
         EXPECT_EQ(joinPreedit(resp.snapshot), gammaText);
+
+        // IPC v4: Enter 確定後に canUndoLastCommit == true -> IDLE + Ctrl+BackSpace で Undo 要求が返る
+        sendKey(KeyEvent{KeyCode::Enter, kModNone, 0});
+        EXPECT_FALSE(resp.snapshot.hasComposition);
+        EXPECT_EQ(resp.snapshot.committedText, gammaText);
+        EXPECT_TRUE(resp.snapshot.canUndoLastCommit);
+        EXPECT_TRUE(mirror.canUndoLastCommit);
+
+        sendKey(KeyEvent{KeyCode::BackSpace, kModCtrl, 0});
+        EXPECT_TRUE(resp.snapshot.consumed);
+        EXPECT_TRUE(resp.snapshot.undoCommit.active);
+        EXPECT_EQ(resp.snapshot.undoCommit.expectedText, gammaText);
+        EXPECT_EQ(resp.snapshot.undoCommit.utf8Chars, 4u);
+        EXPECT_EQ(resp.snapshot.undoCommit.utf16Units, 4u);
+        EXPECT_TRUE(resp.snapshot.hasComposition);
+        EXPECT_EQ(resp.snapshot.mode, ImeMode::ConvertStage2);
+        EXPECT_EQ(joinPreedit(resp.snapshot), gammaText);
+        EXPECT_FALSE(resp.snapshot.canUndoLastCommit);
+        EXPECT_FALSE(mirror.canUndoLastCommit);
+
+        // 2 回目の確定直後に別キー (Escape) -> Undo 失効、続く Ctrl+BackSpace は consumed = false
+        sendKey(KeyEvent{KeyCode::Enter, kModNone, 0});
+        EXPECT_TRUE(resp.snapshot.canUndoLastCommit);
+        sendKey(KeyEvent{KeyCode::Escape, kModNone, 0});
+        EXPECT_FALSE(resp.snapshot.canUndoLastCommit);
+        sendKey(KeyEvent{KeyCode::BackSpace, kModCtrl, 0});
+        EXPECT_FALSE(resp.snapshot.consumed);
+        EXPECT_FALSE(resp.snapshot.undoCommit.active);
 
         disp.onConnectionClosed(1);
     }

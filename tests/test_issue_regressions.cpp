@@ -304,9 +304,9 @@ MOKZ_TEST(Issue3And4_ForcedCommitIndexResetAndConvertedBackSpace) {
     EXPECT_EQ(nextChar.mode, mokz::ImeMode::INPUTTING);
     EXPECT_EQ(joinPreedit(nextChar), std::string("あ"));
 
-    // Issue #28 / #39 (msime / ε 専用・Phase 3 対象): リセット後、「日本語」変換状態 (β) で BackSpace ->
-    // α へ巻き戻さず確定もせず専用状態 ε (SEGMENT_EDITING) で末尾 1 文字を削除（「日本」、charPos=2）し、
-    // その後の Space で残り文字列「にほん」を再変換・候補展開すること
+    // B2 フラット編集 (msime): リセット後、「日本語」変換状態 (β) で BackSpace ->
+    // 漢字混じりフラットバッファ (ALPHA) で末尾 1 文字を削除（「日本」、charPos=2）し、
+    // その後の Space で「日本」を再変換すること
     s.setProfile(mokz::KeymapProfile::MsIme);
     (void)s.reset();
     for (char c : std::string_view("nihongo")) {
@@ -315,7 +315,7 @@ MOKZ_TEST(Issue3And4_ForcedCommitIndexResetAndConvertedBackSpace) {
     (void)sendVerified(s, specialEv(mokz::KeyCode::Space));
     const auto bs = sendVerified(s, specialEv(mokz::KeyCode::BackSpace));
     EXPECT_TRUE(bs.consumed);
-    EXPECT_EQ(bs.mode, mokz::ImeMode::SEGMENT_EDITING);
+    EXPECT_EQ(bs.mode, mokz::ImeMode::INPUTTING);
     EXPECT_FALSE(bs.candidates.visible);
     EXPECT_TRUE(bs.committedText.empty());
     EXPECT_TRUE(bs.hasComposition);

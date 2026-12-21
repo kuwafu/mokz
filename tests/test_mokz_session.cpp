@@ -415,7 +415,7 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     EXPECT_EQ(out.charPos, 2);
     EXPECT_TRUE(out.candidates.visible);
 
-    // 5. Issue #28 / #39 (msime / ε 専用・Phase 3 対象): β で BackSpace -> α へ戻らず確定もせず専用状態 ε (SEGMENT_EDITING) で末尾 1 文字を削除（「で」、charPos=1）
+    // 5. B2 フラット編集 (msime): β で BackSpace -> ε へ入らず確定もせず漢字混じりフラットバッファ (ALPHA) で末尾 1 文字を削除（「で」、charPos=1）
     session.setProfile(mokz::KeymapProfile::MsIme);
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
     EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
@@ -424,7 +424,7 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
 
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
     EXPECT_TRUE(out.consumed);
-    EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
+    EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
     EXPECT_FALSE(out.candidates.visible);
     EXPECT_TRUE(out.committedText.empty());
     EXPECT_TRUE(out.hasComposition);
@@ -525,7 +525,7 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     EXPECT_EQ(joinPreedit(out), std::string("ってどこだっけ？A"));
     (void)session.reset();
 
-    //    (b) Issue #28 / #39 (msime / ε 専用・Phase 3 対象): 状態 β での BackSpace は α へ戻さず専用状態 ε (SEGMENT_EDITING) で選択中文節末尾 1 文字を削除する（"アッシリ"）
+    //    (b) B2 フラット編集 (msime): 状態 β での BackSpace は確定前全文を漢字混じりフラットバッファ (ALPHA) にして末尾 1 文字を削除する（"アッシリ"）
     session.setProfile(mokz::KeymapProfile::MsIme);
     for (char c : std::string("asshiria")) {
         EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
@@ -536,7 +536,7 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
 
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
     EXPECT_TRUE(out.consumed);
-    EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
+    EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
     EXPECT_FALSE(out.candidates.visible);
     EXPECT_TRUE(out.committedText.empty());
     EXPECT_TRUE(out.hasComposition);
@@ -559,8 +559,8 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     EXPECT_TRUE(joinPreedit(out).empty());
     EXPECT_FALSE(out.candidates.visible);
 
-    // Issue #39 / Win11 MS-IME 準拠: 複数文節 CONVERT_STAGE2（「今日は良い天気」、文節 0「今日は」選択中）での BackSpace ->
-    // フォーカス文節ではなく常に末尾文節 (seg 2: "天気") の末尾 1 文字を削除して ε (SEGMENT_EDITING) へ移行（「今日は良い天」/ charPos == 6）
+    // B2 フラット編集 (msime): 複数文節 CONVERT_STAGE2（「今日は良い天気」、文節 0「今日は」選択中）での BackSpace ->
+    // 確定前全文を漢字混じり 1 本のフラットバッファへ展開して末尾 1 文字を削除（「今日は良い天」/ charPos == 6）
     for (char c : std::string("kyouhaiitenki")) {
         EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
     }
@@ -569,34 +569,29 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     EXPECT_EQ(joinPreedit(out), std::string("今日は良い天気"));
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
     EXPECT_TRUE(out.consumed);
-    EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
+    EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
     EXPECT_FALSE(out.candidates.visible);
     EXPECT_TRUE(out.committedText.empty());
     EXPECT_TRUE(out.hasComposition);
-    EXPECT_EQ(out.activeSegmentIndex, 2);
+    EXPECT_EQ(out.preeditSegments.size(), size_t{1});
+    EXPECT_EQ(out.activeSegmentIndex, 0);
     EXPECT_EQ(joinPreedit(out), std::string("今日は良い天"));
     EXPECT_EQ(out.charPos, 6);
     EXPECT_EQ(out.preeditCursorByte, static_cast<int>(std::string("今日は良い天").size()));
-    for (const auto& seg : out.preeditSegments) {
-        EXPECT_EQ(seg.style, mokz::PreeditStyle::Underline);
-    }
+    EXPECT_EQ(out.preeditSegments[0].style, mokz::PreeditStyle::Underline);
     (void)session.reset();
 
-    // §3.3 (案 2, msime): 1文字だけの β での BackSpace -> 0 文字待機 ε に留まり、→ / Enter 等で IDLE へ脱出
+    // B2 フラット編集 (msime): 1文字だけの β での BackSpace -> そのまま IDLE へ遷移
     EXPECT_TRUE(session.handleKeyEvent(asciiKey('a')).consumed);
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
     EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
     EXPECT_EQ(joinPreedit(out), std::string("あ"));
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
     EXPECT_TRUE(out.consumed);
-    EXPECT_EQ(out.mode, mokz::ImeMode::SEGMENT_EDITING);
-    EXPECT_TRUE(out.committedText.empty());
-    EXPECT_TRUE(out.hasComposition);
-    EXPECT_TRUE(joinPreedit(out).empty());
-    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
     EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
-    EXPECT_FALSE(out.hasComposition);
     EXPECT_TRUE(out.committedText.empty());
+    EXPECT_FALSE(out.hasComposition);
+    EXPECT_TRUE(joinPreedit(out).empty());
 
     // η (CONVERT_STAGE1) の BackSpace は従来通り空文字確定でコンポジション終了
     runtime.history().recordCommit("か", "蚊");
@@ -1407,13 +1402,26 @@ MOKZ_TEST(Phase2MozcTableDrivenAndPurgeRegressions) {
                 EXPECT_EQ(pred, act.consumed);
             }
         }
-        // ε (MsIme) でも一致
+        // B2 フラット編集 (MsIme) でも一致
         for (const auto& probe : allKeys) {
             mokz::MokzSession s(rt);
             s.setProfile(mokz::KeymapProfile::MsIme);
             for (char c : std::string("kyouha")) (void)s.handleKeyEvent(asciiKey(c));
             (void)s.handleKeyEvent(specialKey(mokz::KeyCode::Space));
             (void)s.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
+            EXPECT_EQ(s.state(), mokz::SessionState::ALPHA);
+            EXPECT_TRUE(s.isFlatConvertedEdit());
+            const bool pred = s.wouldConsume(probe);
+            const auto act = s.handleKeyEvent(probe);
+            EXPECT_EQ(pred, act.consumed);
+        }
+        // ε (MsIme: Shift+BS 経由) でも一致
+        for (const auto& probe : allKeys) {
+            mokz::MokzSession s(rt);
+            s.setProfile(mokz::KeymapProfile::MsIme);
+            for (char c : std::string("kyouha")) (void)s.handleKeyEvent(asciiKey(c));
+            (void)s.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+            (void)s.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace, mokz::KeyMod_Shift));
             EXPECT_EQ(s.state(), mokz::SessionState::EPSILON);
             const bool pred = s.wouldConsume(probe);
             const auto act = s.handleKeyEvent(probe);

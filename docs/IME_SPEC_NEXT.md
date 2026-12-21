@@ -31,7 +31,7 @@
     learning = true                # true | false（自動学習・変換履歴）
 
     # 上級者向け非公開項目（UI には表示しない）
-    # パターンB（予約・Phase 5 候補 / 現時点では未接続）: → で先頭文節を Δ 部分確定して進む
+    # パターンB: → で先頭文節を Δ 部分確定して進む（複数列グリッド表示中はグリッド移動優先）
     commit_on_segment_move = false # false | true
 
 ### 1.3 各キーの厳密定義・バリデーション
@@ -92,7 +92,7 @@
 
 ※ `η`（予測変換）は廃止せず独立サブ状態として分離温存するが、`α + Space → β` および変換候補窓（`γ`）の SSOT とは混ぜない。
 ※ `ε`（`SEGMENT_EDITING`）のデータモデルは現行の `fixedPrefix + remainingPrefixYomi + editPreedit` 方式を維持し、`RevertSegmentToEdit` は `fixedPrefix` 空・`editPreedit = 読み` で開始して統一表現とする。
-※ IPC プロトコル v3 では `ImeMode::SegmentEditing = 3` を正式追加し、`ConvertStage1` への射影を廃止する（`KeyCode::Home` / `End` も追加）。
+※ IPC プロトコル v4 では `ImeMode::SegmentEditing = 3` を維持しつつ、`CandidateList::gridCols`、`SessionSnapshot::canUndoLastCommit`、`UndoCommitRequest`（`active` / `utf8Chars` / `utf16Units` / `expectedText`）を追加する（旧 v1〜v3 とは `version_mismatch` で安全切断）。
 
 ### 3.2 状態不変条件（バグ再発防止契約）
 1. **変換候補窓表示の SSOT**: `conversion_popup_visible == (state == γ)` を常に満たす。変換候補窓は `γ` 以外では常に閉じ、予測 UI（`α` サジェスト / `η`）とは明確に分離する。
@@ -104,8 +104,9 @@
 ### 3.3 `ε` の 0 文字化契約（案2：待機脱出型）
 - 編集中文節の 0 文字判定は **`fixedPrefix.empty() && editPreedit.empty()`（かつ未確定ローマ字なし）** とする（0 文字時に `remainingPrefixYomi` が残留してゴミ変換されないことを保証）。
 - `BS` / `Delete` で 0 文字にしても **`ε` のまま待機**し、勝手に隣接文節へフォーカスを飛ばさない。
-- **Win11 MS-IME 準拠の `β + BS` 対象規則**: 文節フォーカス（変換・伸縮用）と末尾キャレット（`BS` 削除用）を別ポインタとして扱い、`msime` の `β + BS`（`EnterSegmentEditBackspace`）は `focusedSegmentIndex_` の位置に関わらず**常に末尾文節 `segments.size() - 1`** を編集対象にする（`leftSegments = 0 .. size - 2`、`rightSegments` 空）。`Esc` で `ε` をロールバックすると、突入前の元の `focusedSegmentIndex_` と `β` 状態へ復元する。
-- `RevertSegmentToEdit`（`β`/`γ` の `Esc` / `Ctrl+BS` / `Shift+BS`）および `EnterSegmentEditDelete`（`β` の `Delete`）は引き続きフォーカス文節を対象とする。
+- **msime の `β + BS`（B2 フラット編集）**: `ε`（1 文節閉じ込め・0 文字待機壁）へ入らず、確定前全文を漢字混じりのまま 1 本のフラットバッファとして `α`（`INPUTTING`）へ展開し、末尾 1 文字を削除してキャレット末尾に置く。以後の `BS` は文節境界を突き抜けて全消し（`IDLE`）まで連続削除できる。`flatConvertedEdit_ = true` の間は不要な予測ポップアップおよび漢字混じりバッファの学習記録（`Enter` / `Space` 再変換後確定 / `Ctrl+↓` を含む）を抑止し、`Space` 再変換・`F6`〜`F10`・追加入力・`←`/`→` を安全に継続できる。
+- `RevertSegmentToEdit`（`β`/`γ` の `Esc` / `Ctrl+BS` / `Shift+BS`）および `EnterSegmentEditDelete`（`β` の `Delete`）は既存互換のため `ε`（`SEGMENT_EDITING`）を維持し、引き続きフォーカス文節を対象とする。
+- `mozc` の `β`/`γ + BS`（`CancelToComposition -> α` 全ひらがな戻し・非削除）および `msime` の `γ + BS`（`ClosePopup -> β`）は変更しない。
 - 非空 `ε` で `fixedPrefix` 非空・`editPreedit` 空のまま `←` / `Shift+←` / `Ctrl+←` を押した場合は、`fixedPrefix` をクリアして全読みを `editPreedit` へ展開し、末尾から左（`←` / `Shift+←` は `len - 1`、`Ctrl+←` は `0`）へカーソル移動して固まりを防止する。
 - 待機中（0 文字時）の各キー挙動:
   - **印字文字**: 空の同位置へそのまま入力して打ち直し（`ε` 継続）。
@@ -119,11 +120,20 @@
 - 非空 `ε` での `Space` / `Shift+Space` / `F6`〜`F10` は `β` へ遷移する。
 - UI 契約: 0 文字待機中でも編集位置のキャレット（または空の編集中セグメント表現）を表示し、完全に消えたように見せない。
 
-### 3.4 パターンB（`commit_on_segment_move = true`）【予約・Phase 5 候補 / 現時点では未接続】
-※ 非確定の `γ + →` で `Enter` を挟まず次文節へ進む課題自体は解消済みであり、互換 2 プロファイル（MS-IME / Mozc）のどちらも `→` で `Δ` 確定しないため、Phase 3 では未実装・予約扱いとする（`config.ini` でのパース・保持のみ維持）。
-1. **左端からの片道消費ルール**: アプリへの `commit` は先頭からの片道ストリームであるため、このモードでは**常に先頭文節（`index 0`）を操作対象**とする。`β` / `γ` で `→` を実行すると `segments[0]` の現在選択候補を即 `Δ` 部分確定（`learning = true` なら学習反映）して先頭を消費し、残りがあれば `index 0` を新フォーカスとして `β` へ遷移する（最後の 1 文節なら `IDLE`）。
-2. **他操作への波及**: `leftSegments` は常に空。確定済み左文節へ戻る `←` / `Home` / `Ctrl+←` は no-op。`Esc` / `Shift+Esc` / `Cancel` が取り消せるのは未確定の残りバッファのみ。
-3. **複数列グリッド候補表示時の衝突回避**: `γ` の `→` は 1 列リスト時は即 `Δ` 部分確定＋次文節。複数列グリッドと衝突させないため、1 列リストを標準とするか列移動を別キー（またはページ送り）へ分離する。
+### 3.4 パターンB（`commit_on_segment_move = true`）
+- **単一列数判定（SSOT）**: `core` の `computeCandidateGridCols()` で表示列数 `gridCols` を 1 箇所算出し、判定とスナップショット（IPC v4 `CandidateList::gridCols` → `CandidateWindow`）で同一値を使う（フロントエンド側の独自再計算は禁止）。
+- **`γ`（候補表示中）**:
+  - `gridCols == 1`（1 列表示）: `←` は no-op、`→` は先頭文節 `segments[0]` を `Δ` 部分確定して次文節へ進む（最後の 1 文節なら `IDLE`）。
+  - `gridCols >= 2`（複数列グリッド表示中）: `←` / `→` はグリッド内列移動とし、端列でも誤確定・離脱せず `Enter` / `Esc` / `BS` 等で抜けるまでグリッド内移動を継続する。
+- **`β`（候補窓非表示）**: `→` で先頭文節 `segments[0]` を `Δ` 部分確定して次文節へ進み、`←` / `Home` / `Ctrl+←` は no-op。
+- `commit_on_segment_move = false`（既定）の挙動は変更しない。
+
+### 3.5 確定取消 Undo（`IDLE + Ctrl+BackSpace`、両プロファイル共通）
+- 全文確定時に `lastCommit`（確定文字列、UTF-8 文字数、UTF-16 コード単位長、元の読み・文節分割・復元先モード）を単発（1 件）保持する。
+- 確定後に別入力・カーソル移動・フォーカス喪失・リセット・部分確定が来た場合は即座に `lastCommit` を破棄する。
+- `IDLE` かつ `lastCommit` 有効時の `Ctrl+BackSpace` で、周囲削除要求（`UndoCommitRequest`: `utf8Chars` / `utf16Units` / `expectedText`）と復元状態（`α` / `β`）を返す。`lastCommit` 無効時は `consumed = false` でアプリへ貫通する。
+- **誤爆防止**: Windows TSF は `TS_SD_READONLY`・非空選択・`ShiftStart(-utf16Units)` 後の完全一致を確認。Fcitx5 / IBus は SurroundingText 対応・選択なし・直前文字列完全一致を確認。不一致・非対応時は絶対に削除せずセッションをリセットして終了する。
+- 学習履歴ロールバックは `HistoryManager` / `DecayHistory` に単発ロールバック API がないため、テキスト復元のみとする。
 
 ## 4. コマンド一覧
 
@@ -141,7 +151,7 @@
 | `CancelToComposition` | 変換取消し・未変換読みへ全戻し | – | `α` |
 | `ClearComposition` | 未確定内容を全消去 | – | `IDLE` |
 | `BackspaceChar` / `DeleteChar` | カーソル前後1字削除（0字で`IDLE`） | – | `α` / `IDLE` |
-| `EnterSegmentEditBackspace` | 常に末尾文節の末尾1字削除し`ε`へ（`msime`専用、`Esc`で元フォーカスへ復帰） | – | `ε` |
+| `EnterFlatEditBackspace` | 確定前全文を漢字混じり 1 本バッファへ展開し末尾 1 字削除で `α` へ（`msime` 専用・B2 フラット編集） | – | `α` / `IDLE` |
 | `EnterSegmentEditDelete` | フォーカス文節を全読み化し先頭1字削除し`ε`へ（`msime`専用） | – | `ε` |
 | `RevertSegmentToEdit` | 選択文節を読みに戻し`ε`へ（`msime`専用） | – | `ε` |
 | `SegmentEditBackspace` / `Delete` | `ε`内で1字削除（0字時は3.3待機） | – | `ε` |
@@ -185,8 +195,9 @@
 | `Enter` / `Ctrl+Enter` | 通過 | `Commit` → `IDLE` | `Commit` → `IDLE` | `Commit` → `IDLE` | `Commit` → `IDLE`*(空破棄)* |
 | `Esc` | 通過 | `ClearComposition` → `IDLE` | `RevertSegmentToEdit` → `ε` | `ClosePopup` → `β` | `Rollback` → 編集前`β`/`γ` |
 | `Shift+Esc` | 通過 | `ClearComposition` → `IDLE` | `CancelToComposition` → `α` | `CancelToComposition` → `α` | `CancelToComposition` → `α` |
-| `BS` | 通過 | `BackspaceChar` | `EnterSegmentEditBackspace` → `ε` | `ClosePopup` → `β` | `SegmentEditBackspace`*(0字待機)* |
-| `Ctrl+BS` / `Shift+BS` | `Undo`*(Ctrl予約)* | `BackspaceChar` | `RevertSegmentToEdit` → `ε` | `RevertSegmentToEdit` → `ε` | `SegmentEditBackspace`*(0字待機)* |
+| `BS` | 通過 | `BackspaceChar` | `EnterFlatEditBackspace` → `α` / `IDLE` | `ClosePopup` → `β` | `SegmentEditBackspace`*(0字待機)* |
+| `Ctrl+BS` | `Undo`*(§3.5)* | `BackspaceChar` | `RevertSegmentToEdit` → `ε` | `RevertSegmentToEdit` → `ε` | `SegmentEditBackspace`*(0字待機)* |
+| `Shift+BS` | 通過 | `BackspaceChar` | `RevertSegmentToEdit` → `ε` | `RevertSegmentToEdit` → `ε` | `SegmentEditBackspace`*(0字待機)* |
 | `Delete` | 通過 | `DeleteChar` | `EnterSegmentEditDelete` → `ε` | `ClosePopup` → `β` | `SegmentEditDelete`*(0字待機)* |
 | `←` / `→` | 通過 | `MoveCursorLeft`/`Right` | `SegmentFocusLeft`/`Right` | `SegmentFocusLeft`/`Right`*(注1)* | `SegmentEditMoveLeft`/`Right`*(0字脱出)* |
 | `Shift+←` / `→` | 通過 | `MoveCursorLeft`/`Right` | `SegmentWidthShrink`/`Expand` | `SegmentWidthShrink`/`Expand` | `SegmentEditMoveLeft`/`Right` |
@@ -197,10 +208,10 @@
 | `Ctrl+←` / `→` | 通過 | `MoveCursorHome`/`End` | `SegmentFocusFirst`/`Last` | 候補先頭 / 末尾 | `MoveCursorHome`/`End`*(文節内)* |
 | `F6`〜`F10` | 通過 | `ConvertTo*` → `β` | `ConvertTo*` → `β` | `ConvertTo*` → `β` | `ConvertTo*` → `β`*(空破棄)* |
 
-*(注1)*: `commit_on_segment_move = true`（予約・Phase 5 候補 / 現時点では未接続）は Phase 3 では接続しない。通常時の `γ + → / ←` は**候補窓を開いたまま隣接文節へ追従する `γ` 維持**（前文節の候補インデックス・バックアップ等の一時状態は必ずリセット）で固定する。4×9 グリッド（`windowsTsfGrid`）時は端列越えで隣接文節（`γ` 維持）へ移動する。実機確認後に「閉じる（`β` 遷移）」へ差し替えやすいよう遷移先は 1 箇所のルールに閉じ込める。
+*(注1)*: `commit_on_segment_move = false`（既定）時の `γ + → / ←` は**候補窓を開いたまま隣接文節へ追従する `γ` 維持**（前文節の一時状態は必ずリセット）で固定する。`commit_on_segment_move = true` 時は §3.4（`gridCols == 1` のみ左確定＋次文節、`gridCols >= 2` はグリッド移動継続）に従う。
 *(注2)*: `OFF` ⇄ `IDLE`/`α`/`β`/`γ`/`ε`/`η` の切替キー（半角/全角 等）は現行のフロントエンド契約を維持する。未確定時の `IMEOff` は全文 `Δ` 確定後に `OFF` へ遷移する。
 *(注3)*: 履歴パージキー（`isPurgeKeyEvent()`）は `Shift+BS` / `Shift+Delete` から退避し、`γ` / `η` 限定の `Ctrl+D` / `Ctrl+Delete` とする（`learning = false` 時は安全に no-op）。
-*(注4)*: Windows TSF は `hasComposition == false`（`OFF` / `IDLE`）では `Ctrl+*` を必ず IPC 0 回で透過し、`hasComposition == true` 時のみ `Ctrl+Z` / `Ctrl+N` / `Ctrl+Enter` / `Ctrl+BS` / `Ctrl+←` / `Ctrl+→` / `Ctrl+↓` / `Ctrl+D` / `Ctrl+Delete`（`Ctrl+Shift+*` は除外）をホワイトリスト転送する。
+*(注4)*: Windows TSF は `hasComposition == false`（`OFF` / `IDLE`）では `canUndoLastCommit == true` 時の `Ctrl+BackSpace` のみ転送し、他の `Ctrl+*`（および `Ctrl+Shift/Alt/Win` 併用）は IPC 0 回で透過する。`hasComposition == true` 時は 9 キー（`Ctrl+Z/N/Enter/BS/←/→/↓/D/Delete`、`Ctrl+Shift+*` 除外）をホワイトリスト転送する。
 
 ## 6. フロントエンド境界契約（TSF / Fcitx5 共通）
 

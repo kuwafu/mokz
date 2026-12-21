@@ -251,14 +251,15 @@ MOKZ_TEST(Phase4HotReloadIdleSyncAndHotPathNoStat) {
                                   CommitActionRequest{sidBusy, CommitActionKind::QueryState}, resp));
         EXPECT_EQ(joinPreedit(resp.snapshot), std::string("てすとあ"));
 
-        // sidIdle は即座に msime へ切り替わっている（Space -> BS で SegmentEditing）
+        // sidIdle は即座に msime へ切り替わっている（Space -> BS で B2 フラット編集 Inputting + 1文字削除 "てす"）
         typeAscii(disp, 1, sidIdle, reqId, "tesuto", resp);
         EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
                                   KeyEventRequest{sidIdle, KeyEvent{KeyCode::Space, kModNone, 0}}, resp));
         EXPECT_EQ(resp.snapshot.mode, ImeMode::ConvertStage2);
         EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
                                   KeyEventRequest{sidIdle, KeyEvent{KeyCode::BackSpace, kModNone, 0}}, resp));
-        EXPECT_EQ(resp.snapshot.mode, ImeMode::SegmentEditing);
+        EXPECT_EQ(resp.snapshot.mode, ImeMode::Inputting);
+        EXPECT_EQ(joinPreedit(resp.snapshot), std::string("てす"));
         EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::CommitAction, reqId++,
                                   CommitActionRequest{sidIdle, CommitActionKind::Cancel}, resp));
 
@@ -272,7 +273,8 @@ MOKZ_TEST(Phase4HotReloadIdleSyncAndHotPathNoStat) {
                                   KeyEventRequest{sidBusy, KeyEvent{KeyCode::Space, kModNone, 0}}, resp));
         EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
                                   KeyEventRequest{sidBusy, KeyEvent{KeyCode::BackSpace, kModNone, 0}}, resp));
-        EXPECT_EQ(resp.snapshot.mode, ImeMode::SegmentEditing);
+        EXPECT_EQ(resp.snapshot.mode, ImeMode::Inputting);
+        EXPECT_EQ(joinPreedit(resp.snapshot), std::string("てす"));
         EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::CommitAction, reqId++,
                                   CommitActionRequest{sidBusy, CommitActionKind::Cancel}, resp));
 
