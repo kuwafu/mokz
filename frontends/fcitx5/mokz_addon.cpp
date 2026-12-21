@@ -8,6 +8,7 @@
 #include <fcitx/inputmethodengine.h>
 #include <fcitx/inputpanel.h>
 #include <fcitx/instance.h>
+#include <fcitx/surroundingtext.h>
 #include <fcitx-config/configuration.h>
 #include <fcitx-config/enum.h>
 #include <fcitx-config/option.h>
@@ -27,6 +28,7 @@
 #include "mokz/config/mokz_config.hpp"
 
 #include "mokz/engine_runtime.hpp"
+#include "mokz/input/kana_utils.hpp"
 #include "mokz/platform/storage_paths.hpp"
 #include "mokz/session/mokz_session.hpp"
 #include "preedit_renderer.hpp"
@@ -449,6 +451,7 @@ public:
             state->tabHeld = false;
             if (runtime_ && !state->session().hasComposition()) {
                 state->session().setProfile(runtime_->activeProfile());
+                state->session().setCommitOnSegmentMove(runtime_->config().commitOnSegmentMove);
             }
         }
     } catch (const std::exception& e) {
@@ -466,6 +469,7 @@ public:
         renderOutput(ic, out);
         if (runtime_ && !state->session().hasComposition()) {
             state->session().setProfile(runtime_->activeProfile());
+            state->session().setCommitOnSegmentMove(runtime_->config().commitOnSegmentMove);
         }
     } catch (const std::exception& e) {
         FCITX_ERROR() << "[MokzAddon] Exception caught in deactivate firewall: " << e.what();
@@ -482,6 +486,7 @@ public:
         renderOutput(ic, out);
         if (runtime_ && !state->session().hasComposition()) {
             state->session().setProfile(runtime_->activeProfile());
+            state->session().setCommitOnSegmentMove(runtime_->config().commitOnSegmentMove);
         }
     } catch (const std::exception& e) {
         FCITX_ERROR() << "[MokzAddon] Exception caught in reset firewall: " << e.what();
@@ -518,7 +523,15 @@ public:
                          << expectedConsume << " actual=" << out.consumed;
         }
         if (out.consumed) {
-            renderOutput(ic, out);
+            if (out.undoCommit.active) {
+                if (tryDeleteSurroundingForUndo(ic, out.undoCommit)) {
+                    renderOutput(ic, out);
+                } else {
+                    (void)state->session().reset();
+                }
+            } else {
+                renderOutput(ic, out);
+            }
             event.filterAndAccept();
         }
     } catch (const std::exception& e) {
@@ -577,15 +590,45 @@ private:
         if (!instance_ || !runtime_ || !propertyRegistered_) {
             return;
         }
-        const auto profile = runtime_->activeProfile();
-        instance_->inputContextManager().foreach([this, profile](fcitx::InputContext* ic) {
+        const auto profile      = runtime_->activeProfile();
+        const bool commitOnMove = runtime_->config().commitOnSegmentMove;
+        instance_->inputContextManager().foreach([this, profile, commitOnMove](fcitx::InputContext* ic) {
             if (auto* state = stateFor(ic)) {
                 if (!state->session().hasComposition()) {
                     state->session().setProfile(profile);
+                    state->session().setCommitOnSegmentMove(commitOnMove);
                 }
             }
             return true;
         });
+    }
+
+    static bool tryDeleteSurroundingForUndo(fcitx::InputContext* ic,
+                                            const mokz::UndoCommitRequest& req) {
+        if (!ic || !req.active || req.utf8Chars == 0u || req.expectedText.empty()) {
+            return false;
+        }
+        if (!ic->capabilityFlags().test(fcitx::CapabilityFlag::SurroundingText)) {
+            return false;
+        }
+        const auto& st = ic->surroundingText();
+        if (!st.isValid() || st.cursor() != st.anchor() || st.cursor() < req.utf8Chars) {
+            return false;
+        }
+        const std::string& text = st.text();
+        const std::size_t totalChars = mokz::KanaUtils::countUtf8Chars(text);
+        if (st.cursor() > totalChars) {
+            return false;
+        }
+        const int startChar = static_cast<int>(st.cursor() - req.utf8Chars);
+        const std::string actual = mokz::KanaUtils::substrByUtf8Char(
+            text, startChar, static_cast<int>(req.utf8Chars));
+        if (actual != req.expectedText) {
+            return false;
+        }
+        ic->deleteSurroundingText(
+            -static_cast<int>(req.utf8Chars), static_cast<unsigned int>(req.utf8Chars));
+        return true;
     }
 
     void reloadFromDiskAndSync(bool reloadUserDictAlways) {

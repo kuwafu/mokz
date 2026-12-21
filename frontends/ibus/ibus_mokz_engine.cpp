@@ -1,6 +1,7 @@
 #include "ibus_mokz_engine.hpp"
 
 #include "key_translator.hpp"
+#include "mokz/input/kana_utils.hpp"
 #include "mokz/session/mokz_session.hpp"
 
 #include <algorithm>
@@ -303,6 +304,42 @@ void dispatchSyntheticKey(IBusMokzEngine* self, mokz::KeyCode code) {
     }
 }
 
+bool tryDeleteSurroundingForUndo(IBusMokzEngine* self, const mokz::UndoCommitRequest& req) {
+    if (!self || !req.active || req.utf8Chars == 0u || req.expectedText.empty()) {
+        return false;
+    }
+    IBusEngine* engine = IBUS_ENGINE(self);
+    if ((engine->client_capabilities & IBUS_CAP_SURROUNDING_TEXT) == 0u) {
+        return false;
+    }
+    IBusText* stText    = nullptr;
+    guint     cursorPos = 0u;
+    guint     anchorPos = 0u;
+    ibus_engine_get_surrounding_text(engine, &stText, &cursorPos, &anchorPos);
+    if (!stText || cursorPos != anchorPos || cursorPos < req.utf8Chars) {
+        return false;
+    }
+    const gchar* raw = ibus_text_get_text(stText);
+    if (!raw) {
+        return false;
+    }
+    const std::string_view text(raw);
+    const std::size_t totalChars = mokz::KanaUtils::countUtf8Chars(text);
+    if (cursorPos > totalChars) {
+        return false;
+    }
+    const int startChar = static_cast<int>(cursorPos - req.utf8Chars);
+    const std::string actual = mokz::KanaUtils::substrByUtf8Char(
+        text, startChar, static_cast<int>(req.utf8Chars));
+    if (actual != req.expectedText) {
+        return false;
+    }
+    // stText は transfer none のため g_object_unref しない
+    ibus_engine_delete_surrounding_text(
+        engine, -static_cast<gint>(req.utf8Chars), static_cast<guint>(req.utf8Chars));
+    return true;
+}
+
 gboolean ibus_mokz_engine_process_key_event(IBusEngine* engine,
                                             guint       keyval,
                                             guint       keycode,
@@ -335,7 +372,15 @@ gboolean ibus_mokz_engine_process_key_event(IBusEngine* engine,
                       expectedConsume ? 1 : 0, out.consumed ? 1 : 0, keyval, state);
         }
         if (out.consumed) {
-            renderSessionOutput(self, out);
+            if (out.undoCommit.active) {
+                if (tryDeleteSurroundingForUndo(self, out.undoCommit)) {
+                    renderSessionOutput(self, out);
+                } else {
+                    (void)self->session->reset();
+                }
+            } else {
+                renderSessionOutput(self, out);
+            }
             return TRUE;
         }
         return FALSE;
@@ -364,6 +409,7 @@ void refreshSharedConfigAndProfile(IBusMokzEngine* self) {
     }
     if (self && self->session && !self->session->hasComposition()) {
         self->session->setProfile(runtime.activeProfile());
+        self->session->setCommitOnSegmentMove(runtime.config().commitOnSegmentMove);
     }
 }
 
@@ -394,7 +440,9 @@ void ibus_mokz_engine_focus_out(IBusEngine* engine) {
             (void)self->session->commitOnDeactivate();
             hideUiElements(self);
             if (!self->session->hasComposition()) {
-                self->session->setProfile(mokz::ibus_fe::sharedEngineRuntime().activeProfile());
+                auto& rt = mokz::ibus_fe::sharedEngineRuntime();
+                self->session->setProfile(rt.activeProfile());
+                self->session->setCommitOnSegmentMove(rt.config().commitOnSegmentMove);
             }
         } catch (const std::exception& e) {
             g_warning("[ibus-engine-mokz] Exception in focus_out: %s", e.what());
@@ -415,7 +463,9 @@ void ibus_mokz_engine_reset(IBusEngine* engine) {
             const auto out = self->session->reset();
             renderSessionOutput(self, out);
             if (!self->session->hasComposition()) {
-                self->session->setProfile(mokz::ibus_fe::sharedEngineRuntime().activeProfile());
+                auto& rt = mokz::ibus_fe::sharedEngineRuntime();
+                self->session->setProfile(rt.activeProfile());
+                self->session->setCommitOnSegmentMove(rt.config().commitOnSegmentMove);
             }
         } catch (const std::exception& e) {
             g_warning("[ibus-engine-mokz] Exception in reset: %s", e.what());
@@ -452,7 +502,9 @@ void ibus_mokz_engine_disable(IBusEngine* engine) {
             const auto out = self->session->commitOnDeactivate();
             renderSessionOutput(self, out);
             if (!self->session->hasComposition()) {
-                self->session->setProfile(mokz::ibus_fe::sharedEngineRuntime().activeProfile());
+                auto& rt = mokz::ibus_fe::sharedEngineRuntime();
+                self->session->setProfile(rt.activeProfile());
+                self->session->setCommitOnSegmentMove(rt.config().commitOnSegmentMove);
             }
         } catch (const std::exception& e) {
             g_warning("[ibus-engine-mokz] Exception in disable: %s", e.what());
