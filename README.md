@@ -39,7 +39,7 @@ C++20 製の完全ローカル日本語 IME です（**非 LLM・`llama.cpp` 不
   - IPC v3（[protocol.hpp](frontends/windows/ipc/include/mokz/ipc/protocol.hpp)）は固定 24 バイトヘッダ + 明示 LE シリアライズ。`protocol_version` 不一致（旧 v1/v2 混在）時は `HeaderError::VersionMismatch` で安全に切断。AppContainer / LPAC 向け SDDL と二段トークン認証（`TokenUser` / `TokenSessionId` 一致検証）を実装。
 - **GUI フレームワークゼロ・設定正本 `config.ini` 1 枚**
   - `profile` / `user_dict` / `learning` の 3 項目のみを公開し、CLI（`mokz config`、C++20 標準ライブラリのみ）で対話・非対話の双方から更新可能。
-  - Windows の設定画面は別プロセスの PowerShell + WinForms（`configure.bat` / `configure.ps1`、`ps2exe` 不使用）。内部で `mokz.exe config` を呼び出し、TSF DLL に UI を混在させません。
+  - Windows の設定画面は別プロセスの軽量 Win32 GUI `mokz_settings.exe`（スタートメニュー「Mokz 設定」、通知領域の `mokz_server.exe` アイコンのダブルクリック／右クリックから起動。TSF DLL に UI を混在させません）。初回ウィザード・互換用途として PowerShell + WinForms（`configure.bat` / `configure.ps1`、`ps2exe` 不使用）も同梱します。
 - **テーブル駆動プロファイル切替（Mozc 互換 / MS-IME 互換）**
   - `MokzSession` を `(State, Key) -> Command` テーブル駆動で実装（1 バイナリ、プロファイル別の別ビルドなし）。
   - `mozc`（既定）では `ε`（文節編集 `SEGMENT_EDITING`）が `static_assert` で到達不能。`msime` のみ `ε` を隔離サブ状態として利用可能。
@@ -89,7 +89,7 @@ C++20 製の完全ローカル日本語 IME です（**非 LLM・`llama.cpp` 不
 1. ZIP を任意のフォルダへ**すべて展開**します（ZIP 内から直接実行しない）。
 2. 展開フォルダ直下の `install.bat` をダブルクリックし、UAC で「はい」を選択します。
    - SmartScreen が表示された場合は「詳細情報」→「実行」。
-   - 配置先は `C:\Program Files\Mokz` です。`mokz_server.exe`・`mokz_tsf_x64.dll`・`mokz_tsf_x86.dll`・`mokz_ipc_cli.exe`・`mokz.exe`・`configure.ps1`・`configure.bat`・辞書データが配置されます。
+   - 配置先は `C:\Program Files\Mokz` です。`mokz_server.exe`・`mokz_settings.exe`・`mokz_tsf_x64.dll`・`mokz_tsf_x86.dll`・`mokz_ipc_cli.exe`・`mokz.exe`・互換/初回ウィザード用 `configure.ps1`・`configure.bat`・辞書データが配置されます。
    - 対話実行時はインストール末尾で初期設定ダイアログが開きます（非対話／自動化時は `install.ps1 -NoWizard`）。
 3. タスクバーの言語切替または `Win + Space` で **Mokz Japanese IME** を選択します。
 4. 更新前から起動中のアプリに最新 DLL を反映するには、該当アプリの再起動または再サインインを行ってください。
@@ -131,7 +131,7 @@ sudo ./install.sh
 
 ## 基本操作・プロファイル別キーバインド
 
-既定プロファイルは **`mozc`** です。`config.ini` / `mokz config` / `configure.bat` で `msime` へ切り替えられます。
+既定プロファイルは **`mozc`** です。`config.ini` / `mokz config` / Windows 設定 UI（`mokz_settings.exe`・通知領域アイコン・スタートメニュー「Mokz 設定」、互換用 `configure.bat`）で `msime` へ切り替えられます。
 
 状態記号: `IDLE` = 未入力、`α` = 読み入力中、`β` = 変換済み（候補窓閉）、`γ` = 変換済み（候補窓開）、`ε` = 文節読み編集（`msime` 専用）、`η` = 予測候補選択（`Tab` / `↓` / `PgDn` 起点の隔離サブ状態）。
 
@@ -224,7 +224,7 @@ mokz config --help
 ```
 
 - 終了コード: `0` = 成功 / `1` = I/O・内部エラー / `2` = 引数不正・非 TTY。
-- Windows では `C:\Program Files\Mokz\configure.bat`（PowerShell + WinForms 1 画面）から同じ 3 項目と設定・辞書フォルダを開けます。保存時は内部で `mokz.exe config` を呼び出します。
+- Windows ではスタートメニュー「Mokz 設定」、通知領域アイコン（`mokz_server.exe` のダブルクリック／右クリック）、または `C:\Program Files\Mokz\mokz_settings.exe` から同じ 3 項目と設定・辞書フォルダを開けます（初回ウィザード・互換用途の `configure.bat` / `configure.ps1` も同梱）。
 
 ### 学習機能 OFF（`learning = false`）の挙動
 

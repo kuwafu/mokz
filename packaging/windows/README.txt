@@ -11,7 +11,7 @@
   install.bat      : インストール／上書き更新（自動で管理者昇格）
   uninstall.bat    : アンインストール（自動で管理者昇格）
   README.txt       : 本ファイル
-  bin\             : サーバー・設定アプリ・TSF DLL・mokz.exe・configure.bat・辞書データ一式
+  bin\             : サーバー・mokz_settings.exe・TSF DLL・mokz.exe・互換用 configure.bat/ps1・辞書データ一式
 
 ■ 対応環境
   Windows 10 / Windows 11 (64bit / x64)
@@ -29,12 +29,12 @@
 
   インストール先 : C:\Program Files\Mokz
   設定・辞書     : %LOCALAPPDATA%\Mokz\config.ini, user_dict.tsv（学習履歴と同フォルダ）
-  後からの設定   : スタートメニュー「Mokz 設定」、通知領域アイコン、
-                   C:\Program Files\Mokz\mokz_settings.exe、
-                   configure.bat または mokz.exe config
+  後からの設定   : スタートメニュー「Mokz 設定」、通知領域の Mokz アイコン
+                   （ダブルクリック／右クリック）、C:\Program Files\Mokz\mokz_settings.exe、
+                   または mokz.exe config（互換用 configure.bat も同梱）
                    （再インストール不要で反映。TSF DLL には UI を同梱しません）
 
-■ 基本操作（既定プロファイル: mozc / configure.bat で msime 切替可）
+■ 基本操作（既定プロファイル: mozc / 「Mokz 設定」または mokz.exe config で msime 切替可）
   半角/全角 / Alt + `   : 日本語（あ）⇔ 英数（A）切替（未確定文字を保持）
   Space                 : 変換開始（β: 候補窓閉）／次候補選択（γ: 候補窓開）
   Shift + Space         : 変換中（β/γ）は前候補選択（IDLE 中は半角スペース）
@@ -45,7 +45,8 @@
   Ctrl + ↓ / Ctrl + N   : 先頭文節のみ部分確定して継続
   Enter                 : 確定（mozc のアクション項目は展開。msime の γ は窓を閉じ β へ）
   BackSpace (β / γ)     : mozc は読み（α）へ全戻し
-                          msime は β で文節末尾 1 字削除（ε）、γ で窓を閉じ β へ
+                          msime は β で確定前全文を漢字混じりのまま α へ展開し
+                          末尾 1 字削除（B2 フラット編集・学習非汚染）、γ で窓を閉じ β へ
   Escape                : mozc は読みへ全戻し（Shift+Esc も同様）
                           msime は β で ε、γ で窓を閉じ β、ε で編集前へロールバック
   Shift + 英字 (A-Z)    : 未確定日本語を保持したまま一時英語入力モードへ切替
