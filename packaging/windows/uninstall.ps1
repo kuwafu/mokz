@@ -69,6 +69,18 @@ try {
         Remove-Item -Path "HKLM:\SOFTWARE\Mokz" -Recurse -Force -ErrorAction SilentlyContinue
     }
 
+    $programsDir  = Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\Mokz"
+    $shortcutPath = Join-Path $programsDir "Mokz 設定.lnk"
+    if (Test-Path -LiteralPath $shortcutPath) {
+        Remove-Item -LiteralPath $shortcutPath -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $programsDir) {
+        $remainingItems = @(Get-ChildItem -LiteralPath $programsDir -Force -ErrorAction SilentlyContinue)
+        if ($remainingItems.Count -eq 0) {
+            Remove-Item -LiteralPath $programsDir -Force -ErrorAction SilentlyContinue
+        }
+    }
+
     Write-Host "[4/4] インストール済みファイルを削除しています..."
     $needsReboot = $false
     if (Test-Path -LiteralPath $InstallDir) {

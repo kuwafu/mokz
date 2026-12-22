@@ -53,7 +53,8 @@ option(MOKZ_BUILD_FCITX5     "Build Linux Fcitx5 addon frontend"                
 set(MOKZ_BUILD_IBUS "${_MOKZ_DEFAULT_IBUS}" CACHE STRING "Build Linux IBus engine frontend (AUTO, ON, OFF)")
 set_property(CACHE MOKZ_BUILD_IBUS PROPERTY STRINGS AUTO ON OFF)
 option(MOKZ_BUILD_IPC        "Build mokz_ipc library (protocol + Win32 pipe)"    ON)
-option(MOKZ_BUILD_WIN_SERVER "Build Windows x64 mokz_server.exe"                 ${_MOKZ_DEFAULT_WIN_SERVER})
+option(MOKZ_BUILD_WIN_SERVER   "Build Windows x64 mokz_server.exe"                 ${_MOKZ_DEFAULT_WIN_SERVER})
+option(MOKZ_BUILD_WIN_SETTINGS "Build Windows x64 mokz_settings.exe"               ${_MOKZ_DEFAULT_WIN_SERVER})
 option(MOKZ_BUILD_WIN_CLI    "Build Windows x64/x86 mokz_ipc_cli.exe"            ${_MOKZ_DEFAULT_WIN_CLI})
 option(MOKZ_BUILD_WIN_BENCH  "Build Windows x64 mokz_bench.exe"                  ${_MOKZ_DEFAULT_WIN_SERVER})
 option(MOKZ_BUILD_WIN_TSF    "Build Windows x64/x86 mokz_tsf_*.dll (TSF TIP)"    ${_MOKZ_DEFAULT_WIN_TSF})
@@ -150,6 +151,10 @@ endif()
 
 if((MOKZ_BUILD_CORE AND MOKZ_BUILD_IPC) OR MOKZ_BUILD_WIN_SERVER)
     add_subdirectory(frontends/windows/server)
+endif()
+
+if(MOKZ_BUILD_WIN_SETTINGS)
+    add_subdirectory(frontends/windows/settings)
 endif()
 
 if(MOKZ_BUILD_WIN_CLI)

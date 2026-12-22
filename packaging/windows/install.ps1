@@ -109,11 +109,12 @@ try {
     # mokz_server.exe と TSF DLL (x64/x86) および CLI を同一セットでトランザクション風に更新し、
     # 途中失敗時は旧バイナリへロールバックして IPC v1/v2 混在を防ぐ。
     $binaryPairs = @(
-        @{ Source = (Join-Path $srcBinDir "mokz_server.exe");  Destination = (Join-Path $InstallDir "mokz_server.exe");  Required = $true },
-        @{ Source = (Join-Path $srcBinDir "mokz_tsf_x64.dll"); Destination = (Join-Path $InstallDir "mokz_tsf_x64.dll"); Required = $true },
-        @{ Source = (Join-Path $srcBinDir "mokz_tsf_x86.dll"); Destination = (Join-Path $InstallDir "mokz_tsf_x86.dll"); Required = $true },
-        @{ Source = (Join-Path $srcBinDir "mokz_ipc_cli.exe"); Destination = (Join-Path $InstallDir "mokz_ipc_cli.exe"); Required = $true },
-        @{ Source = (Join-Path $srcBinDir "mokz.exe");         Destination = (Join-Path $InstallDir "mokz.exe");         Required = $true }
+        @{ Source = (Join-Path $srcBinDir "mokz_server.exe");   Destination = (Join-Path $InstallDir "mokz_server.exe");   Required = $true },
+        @{ Source = (Join-Path $srcBinDir "mokz_settings.exe"); Destination = (Join-Path $InstallDir "mokz_settings.exe"); Required = $true },
+        @{ Source = (Join-Path $srcBinDir "mokz_tsf_x64.dll");  Destination = (Join-Path $InstallDir "mokz_tsf_x64.dll");  Required = $true },
+        @{ Source = (Join-Path $srcBinDir "mokz_tsf_x86.dll");  Destination = (Join-Path $InstallDir "mokz_tsf_x86.dll");  Required = $true },
+        @{ Source = (Join-Path $srcBinDir "mokz_ipc_cli.exe");  Destination = (Join-Path $InstallDir "mokz_ipc_cli.exe");  Required = $true },
+        @{ Source = (Join-Path $srcBinDir "mokz.exe");          Destination = (Join-Path $InstallDir "mokz.exe");          Required = $true }
     )
     $swapResult = Invoke-MokzAtomicBinarySwap `
         -FilePairs $binaryPairs `
@@ -166,6 +167,25 @@ try {
         New-Item -Path $runKey -Force | Out-Null
     }
     Set-ItemProperty -Path $runKey -Name "MokzServer" -Value "`"$serverExe`"" -Type String
+
+    $settingsExe = Join-Path $InstallDir "mokz_settings.exe"
+    if (Test-Path -LiteralPath $settingsExe) {
+        try {
+            $programsDir = Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\Mokz"
+            New-Item -ItemType Directory -Path $programsDir -Force | Out-Null
+            $shortcutPath = Join-Path $programsDir "Mokz 設定.lnk"
+            $wsh = New-Object -ComObject WScript.Shell
+            $shortcut = $wsh.CreateShortcut($shortcutPath)
+            $shortcut.TargetPath       = $settingsExe
+            $shortcut.WorkingDirectory = $InstallDir
+            $shortcut.Description      = "Mokz Japanese IME 設定"
+            $shortcut.Save()
+            [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($shortcut)
+            [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($wsh)
+        } catch {
+            Write-Host "  [警告] スタートメニュー ショートカットの作成をスキップしました: $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
 
     Write-Host "[5/7] TSF TIP DLL (x64 / x86) を登録しています..."
     $regsvr64 = Join-Path $env:SystemRoot "System32\regsvr32.exe"
@@ -250,7 +270,7 @@ try {
             Write-Host "  [警告] 初期設定ダイアログをスキップしました: $($_.Exception.Message)" -ForegroundColor Yellow
         }
     }
-    Write-Host "  ※ 設定（Mozc / MS-IME 互換・ユーザー辞書・学習機能）は後から `"$(Join-Path $InstallDir 'configure.bat')`" または `"$mokzConfigExe config`" で変更できます。"
+    Write-Host "  ※ 設定（Mozc / MS-IME 互換・ユーザー辞書・学習機能）は後からスタートメニュー「Mokz 設定」・通知領域アイコン・`"$(Join-Path $InstallDir 'mokz_settings.exe')`"・`"$(Join-Path $InstallDir 'configure.bat')`" または `"$mokzConfigExe config`" で変更できます。"
 } catch {
     $exitCode = 1
     Write-Host ""

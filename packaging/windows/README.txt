@@ -11,7 +11,7 @@
   install.bat      : インストール／上書き更新（自動で管理者昇格）
   uninstall.bat    : アンインストール（自動で管理者昇格）
   README.txt       : 本ファイル
-  bin\             : サーバー・TSF DLL・mokz.exe・configure.bat・辞書データ一式
+  bin\             : サーバー・設定アプリ・TSF DLL・mokz.exe・configure.bat・辞書データ一式
 
 ■ 対応環境
   Windows 10 / Windows 11 (64bit / x64)
@@ -29,7 +29,9 @@
 
   インストール先 : C:\Program Files\Mokz
   設定・辞書     : %LOCALAPPDATA%\Mokz\config.ini, user_dict.tsv（学習履歴と同フォルダ）
-  後からの設定   : C:\Program Files\Mokz\configure.bat または mokz.exe config
+  後からの設定   : スタートメニュー「Mokz 設定」、通知領域アイコン、
+                   C:\Program Files\Mokz\mokz_settings.exe、
+                   configure.bat または mokz.exe config
                    （再インストール不要で反映。TSF DLL には UI を同梱しません）
 
 ■ 基本操作（既定プロファイル: mozc / configure.bat で msime 切替可）

@@ -1,0 +1,609 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <commctrl.h>
+#include <shellapi.h>
+
+#include "mokz/config/mokz_config.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <string_view>
+
+namespace {
+
+constexpr wchar_t kWindowClass[]   = L"MokzSettingsWindowV1";
+constexpr wchar_t kInstanceMutex[] = L"Local\\MokzSettingsWindowMutexV1";
+constexpr wchar_t kAppTitle[]      = L"Mokz 設定";
+
+constexpr char kUserDictTemplate[] =
+    "# Mokz ユーザー辞書 (UTF-8 TSV: 読み\\t表記\\t品詞)\n"
+    "# 例: もくず\t藻屑\t名詞\n"
+    "# 品詞を省略した場合は「名詞」として登録されます。\n"
+    "# 使用できる品詞: 名詞, サ変名詞, 固有名詞, 人名, 名, 姓, 地名, 接尾人名, 数\n";
+
+constexpr int kIdGroupProfile  = 1001;
+constexpr int kIdRadMozc       = 1002;
+constexpr int kIdRadMsIme      = 1003;
+constexpr int kIdGroupFeatures = 1004;
+constexpr int kIdChkUserDict   = 1005;
+constexpr int kIdChkLearning   = 1006;
+constexpr int kIdBtnOpenDir    = 1007;
+constexpr int kIdBtnOpenDict   = 1008;
+constexpr int kIdLblHint       = 1009;
+constexpr int kIdLblWarning    = 1010;
+constexpr int kIdBtnDefaults   = 1011;
+constexpr int kIdBtnSave       = IDOK;
+constexpr int kIdBtnCancel     = IDCANCEL;
+
+constexpr int kBaseClientW = 440;
+constexpr int kBaseClientH = 304;
+
+using PfnGetDpiForWindow = UINT(WINAPI*)(HWND);
+using PfnGetDpiForSystem = UINT(WINAPI*)();
+using PfnSysParamsForDpi = BOOL(WINAPI*)(UINT, UINT, PVOID, UINT, UINT);
+
+std::wstring utf8ToWide(std::string_view utf8) {
+    if (utf8.empty()) return {};
+    const int needed = ::MultiByteToWideChar(
+        CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (needed <= 0) return {};
+    std::wstring out(static_cast<std::size_t>(needed), L'\0');
+    const int written = ::MultiByteToWideChar(
+        CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), needed);
+    if (written <= 0) return {};
+    out.resize(static_cast<std::size_t>(written));
+    return out;
+}
+
+int queryWindowDpi(HWND hwnd) noexcept {
+    HMODULE hUser32 = ::GetModuleHandleW(L"user32.dll");
+    if (hUser32 != nullptr) {
+        if (hwnd != nullptr) {
+            const auto pGetDpiForWindow = reinterpret_cast<PfnGetDpiForWindow>(
+                ::GetProcAddress(hUser32, "GetDpiForWindow"));
+            if (pGetDpiForWindow != nullptr) {
+                const UINT dpi = pGetDpiForWindow(hwnd);
+                if (dpi > 0u) return static_cast<int>(dpi);
+            }
+        }
+        const auto pGetDpiForSystem = reinterpret_cast<PfnGetDpiForSystem>(
+            ::GetProcAddress(hUser32, "GetDpiForSystem"));
+        if (pGetDpiForSystem != nullptr) {
+            const UINT dpi = pGetDpiForSystem();
+            if (dpi > 0u) return static_cast<int>(dpi);
+        }
+    }
+    HDC hdc = ::GetDC(hwnd);
+    int dpi = 96;
+    if (hdc != nullptr) {
+        dpi = ::GetDeviceCaps(hdc, LOGPIXELSY);
+        ::ReleaseDC(hwnd, hdc);
+    }
+    return dpi > 0 ? dpi : 96;
+}
+
+int scalePx(int px96, int dpi) noexcept {
+    return ::MulDiv(px96, dpi, 96);
+}
+
+HFONT createUiFont(int dpi) noexcept {
+    NONCLIENTMETRICSW ncm{};
+    ncm.cbSize = sizeof(ncm);
+    bool gotMetrics = false;
+    HMODULE hUser32 = ::GetModuleHandleW(L"user32.dll");
+    if (hUser32 != nullptr) {
+        const auto pSysParamsForDpi = reinterpret_cast<PfnSysParamsForDpi>(
+            ::GetProcAddress(hUser32, "SystemParametersInfoForDpi"));
+        if (pSysParamsForDpi != nullptr) {
+            gotMetrics = (pSysParamsForDpi(
+                              SPI_GETNONCLIENTMETRICS,
+                              sizeof(ncm),
+                              &ncm,
+                              0,
+                              static_cast<UINT>(dpi)) != FALSE);
+        }
+    }
+    if (gotMetrics) {
+        HFONT hFont = ::CreateFontIndirectW(&ncm.lfMessageFont);
+        if (hFont != nullptr) return hFont;
+    }
+    LOGFONTW lf{};
+    lf.lfHeight  = -scalePx(12, dpi);
+    lf.lfWeight  = FW_NORMAL;
+    lf.lfCharSet = DEFAULT_CHARSET;
+    lf.lfQuality = CLEARTYPE_QUALITY;
+    ::lstrcpynW(lf.lfFaceName, L"Yu Gothic UI", LF_FACESIZE);
+    return ::CreateFontIndirectW(&lf);
+}
+
+struct SettingsState {
+    std::filesystem::path configPath;
+    std::filesystem::path dataDir;
+    std::filesystem::path userDictPath;
+    mokz::MokzConfig      initialConfig{};
+    bool                  hasLoadWarnings = false;
+    std::wstring          warningSummary;
+
+    int   dpi      = 96;
+    HFONT uiFont   = nullptr;
+
+    HWND grpProfile  = nullptr;
+    HWND radMozc     = nullptr;
+    HWND radMsIme    = nullptr;
+    HWND grpFeatures = nullptr;
+    HWND chkUserDict = nullptr;
+    HWND chkLearning = nullptr;
+    HWND btnOpenDir  = nullptr;
+    HWND btnOpenDict = nullptr;
+    HWND lblHint     = nullptr;
+    HWND lblWarning  = nullptr;
+    HWND btnDefaults = nullptr;
+    HWND btnSave     = nullptr;
+    HWND btnCancel   = nullptr;
+
+    void releaseFont() noexcept {
+        if (uiFont != nullptr) {
+            ::DeleteObject(uiFont);
+            uiFont = nullptr;
+        }
+    }
+};
+
+void applyFontToChildren(HWND hwnd, HFONT font) noexcept {
+    if (font == nullptr) return;
+    HWND child = ::GetWindow(hwnd, GW_CHILD);
+    while (child != nullptr) {
+        ::SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+        child = ::GetWindow(child, GW_HWNDNEXT);
+    }
+}
+
+void moveChild(HWND child, int x, int y, int w, int h, int dpi) noexcept {
+    if (child == nullptr) return;
+    ::MoveWindow(
+        child,
+        scalePx(x, dpi),
+        scalePx(y, dpi),
+        scalePx(w, dpi),
+        scalePx(h, dpi),
+        TRUE);
+}
+
+void layoutControls(SettingsState& st) noexcept {
+    const int d = st.dpi;
+    moveChild(st.grpProfile,  16,  14, 408,  68, d);
+    moveChild(st.radMozc,     34,  40, 160,  26, d);
+    moveChild(st.radMsIme,   216,  40, 180,  26, d);
+
+    moveChild(st.grpFeatures, 16,  92, 408,  80, d);
+    moveChild(st.chkUserDict, 34, 114, 372,  24, d);
+    moveChild(st.chkLearning, 34, 140, 372,  24, d);
+
+    moveChild(st.btnOpenDir,  16, 184, 200,  30, d);
+    moveChild(st.btnOpenDict, 224, 184, 200,  30, d);
+
+    moveChild(st.lblHint,     16, 222, 408,  20, d);
+    moveChild(st.lblWarning,  16, 240, 408,  18, d);
+
+    moveChild(st.btnDefaults, 16, 262, 108,  28, d);
+    moveChild(st.btnSave,    204, 262, 120,  28, d);
+    moveChild(st.btnCancel,  332, 262,  92,  28, d);
+}
+
+void calcOuterWindowSize(HWND hwnd, int dpi, int& outW, int& outH) noexcept {
+    RECT rc{0, 0, scalePx(kBaseClientW, dpi), scalePx(kBaseClientH, dpi)};
+    const DWORD style   = static_cast<DWORD>(::GetWindowLongPtrW(hwnd, GWL_STYLE));
+    const DWORD exStyle = static_cast<DWORD>(::GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+    ::AdjustWindowRectEx(&rc, style, FALSE, exStyle);
+    outW = rc.right - rc.left;
+    outH = rc.bottom - rc.top;
+}
+
+void centerWindowOnWorkArea(HWND hwnd, int winW, int winH) noexcept {
+    POINT cursor{};
+    ::GetCursorPos(&cursor);
+    HMONITOR mon = ::MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    RECT wa{0, 0, ::GetSystemMetrics(SM_CXSCREEN), ::GetSystemMetrics(SM_CYSCREEN)};
+    if (::GetMonitorInfoW(mon, &mi) != FALSE &&
+        mi.rcWork.right > mi.rcWork.left &&
+        mi.rcWork.bottom > mi.rcWork.top) {
+        wa = mi.rcWork;
+    }
+    const int waW = wa.right - wa.left;
+    const int waH = wa.bottom - wa.top;
+    const int x   = wa.left + (waW - winW) / 2;
+    const int y   = wa.top + (waH - winH) / 2;
+    ::SetWindowPos(hwnd, nullptr, x, y, winW, winH, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void applyConfigToControls(const SettingsState& st, const mokz::MokzConfig& cfg) noexcept {
+    const bool isMsIme = (cfg.profile == mokz::KeymapProfile::MsIme);
+    ::SendMessageW(st.radMozc, BM_SETCHECK, isMsIme ? BST_UNCHECKED : BST_CHECKED, 0);
+    ::SendMessageW(st.radMsIme, BM_SETCHECK, isMsIme ? BST_CHECKED : BST_UNCHECKED, 0);
+    ::SendMessageW(st.chkUserDict, BM_SETCHECK, cfg.userDict ? BST_CHECKED : BST_UNCHECKED, 0);
+    ::SendMessageW(st.chkLearning, BM_SETCHECK, cfg.learning ? BST_CHECKED : BST_UNCHECKED, 0);
+}
+
+bool ensureDirectoryExists(HWND hwnd, const std::filesystem::path& dir) {
+    if (dir.empty()) {
+        ::MessageBoxW(hwnd, L"設定・辞書フォルダのパスを解決できませんでした。", kAppTitle,
+                      MB_OK | MB_ICONWARNING);
+        return false;
+    }
+    std::error_code ec;
+    if (std::filesystem::is_directory(dir, ec)) {
+        return true;
+    }
+    ec.clear();
+    std::filesystem::create_directories(dir, ec);
+    if (ec || !std::filesystem::is_directory(dir, ec)) {
+        std::wstring msg = L"設定・辞書フォルダを作成できませんでした。\n";
+        msg += dir.wstring();
+        if (ec) {
+            msg += L"\n";
+            msg += utf8ToWide(ec.message());
+        }
+        ::MessageBoxW(hwnd, msg.c_str(), kAppTitle, MB_OK | MB_ICONWARNING);
+        return false;
+    }
+    return true;
+}
+
+void openDataFolder(HWND hwnd, const SettingsState& st) {
+    if (!ensureDirectoryExists(hwnd, st.dataDir)) {
+        return;
+    }
+    const INT_PTR rc = reinterpret_cast<INT_PTR>(
+        ::ShellExecuteW(hwnd, L"open", st.dataDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+    if (rc <= 32) {
+        std::wstring msg = L"フォルダを開けませんでした。\n";
+        msg += st.dataDir.wstring();
+        ::MessageBoxW(hwnd, msg.c_str(), kAppTitle, MB_OK | MB_ICONWARNING);
+    }
+}
+
+void openUserDictFile(HWND hwnd, const SettingsState& st) {
+    if (!ensureDirectoryExists(hwnd, st.dataDir)) {
+        return;
+    }
+    std::error_code ec;
+    if (!std::filesystem::exists(st.userDictPath, ec)) {
+        const int choice = ::MessageBoxW(
+            hwnd,
+            L"user_dict.tsv がまだ作成されていません。\nテンプレートを作成して開きますか？",
+            kAppTitle,
+            MB_YESNO | MB_ICONQUESTION);
+        if (choice != IDYES) {
+            return;
+        }
+        std::ofstream ofs(st.userDictPath, std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            std::wstring msg = L"user_dict.tsv を作成できませんでした。\n";
+            msg += st.userDictPath.wstring();
+            ::MessageBoxW(hwnd, msg.c_str(), kAppTitle, MB_OK | MB_ICONWARNING);
+            return;
+        }
+        ofs.write(kUserDictTemplate, static_cast<std::streamsize>(sizeof(kUserDictTemplate) - 1u));
+        ofs.flush();
+        if (!ofs.good()) {
+            std::wstring msg = L"user_dict.tsv テンプレートの書き込みに失敗しました。\n";
+            msg += st.userDictPath.wstring();
+            ::MessageBoxW(hwnd, msg.c_str(), kAppTitle, MB_OK | MB_ICONWARNING);
+            return;
+        }
+    }
+
+    std::wstring quotedArg = L"\"" + st.userDictPath.wstring() + L"\"";
+    INT_PTR rc = reinterpret_cast<INT_PTR>(
+        ::ShellExecuteW(hwnd, L"open", L"notepad.exe", quotedArg.c_str(), nullptr, SW_SHOWNORMAL));
+    if (rc <= 32) {
+        rc = reinterpret_cast<INT_PTR>(
+            ::ShellExecuteW(hwnd, L"open", st.userDictPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+    }
+    if (rc <= 32) {
+        std::wstring msg = L"user_dict.tsv を開けませんでした。\n";
+        msg += st.userDictPath.wstring();
+        ::MessageBoxW(hwnd, msg.c_str(), kAppTitle, MB_OK | MB_ICONWARNING);
+    }
+}
+
+bool saveSettings(HWND hwnd, const SettingsState& st) {
+    mokz::ConfigPatch patch;
+    const bool isMsIme = (::SendMessageW(st.radMsIme, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    patch.profile  = isMsIme ? mokz::KeymapProfile::MsIme : mokz::KeymapProfile::Mozc;
+    patch.userDict = (::SendMessageW(st.chkUserDict, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    patch.learning = (::SendMessageW(st.chkLearning, BM_GETCHECK, 0, 0) == BST_CHECKED);
+
+    // commit_on_segment_move は UI 非公開のため patch に含めず、updateConfigFileAtomically() で既存値を温存する
+    std::string writeError;
+    if (!mokz::updateConfigFileAtomically(st.configPath, patch, &writeError)) {
+        std::wstring msg = L"設定の保存に失敗しました。\n";
+        msg += utf8ToWide(writeError);
+        ::MessageBoxW(hwnd, msg.c_str(), kAppTitle, MB_OK | MB_ICONERROR);
+        return false;
+    }
+    return true;
+}
+
+HWND createCtrl(HWND parent,
+                const wchar_t* cls,
+                const wchar_t* text,
+                DWORD style,
+                int id,
+                HINSTANCE hInst) noexcept {
+    return ::CreateWindowExW(
+        0,
+        cls,
+        text,
+        WS_CHILD | WS_VISIBLE | style,
+        0, 0, 0, 0,
+        parent,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+        hInst,
+        nullptr);
+}
+
+bool createAllControls(HWND hwnd, SettingsState& st, HINSTANCE hInst) noexcept {
+    st.grpProfile = createCtrl(
+        hwnd, L"BUTTON", L"キー操作スタイル", BS_GROUPBOX, kIdGroupProfile, hInst);
+    st.radMozc = createCtrl(
+        hwnd, L"BUTTON", L"Mozc 互換", BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, kIdRadMozc, hInst);
+    st.radMsIme = createCtrl(
+        hwnd, L"BUTTON", L"MS-IME 互換", BS_AUTORADIOBUTTON, kIdRadMsIme, hInst);
+
+    st.grpFeatures = createCtrl(
+        hwnd, L"BUTTON", L"機能設定", BS_GROUPBOX, kIdGroupFeatures, hInst);
+    st.chkUserDict = createCtrl(
+        hwnd, L"BUTTON", L"ユーザー辞書を有効にする (user_dict.tsv)",
+        BS_AUTOCHECKBOX | WS_TABSTOP, kIdChkUserDict, hInst);
+    st.chkLearning = createCtrl(
+        hwnd, L"BUTTON", L"学習機能を有効にする",
+        BS_AUTOCHECKBOX | WS_TABSTOP, kIdChkLearning, hInst);
+
+    st.btnOpenDir = createCtrl(
+        hwnd, L"BUTTON", L"設定・辞書フォルダを開く",
+        BS_PUSHBUTTON | WS_TABSTOP, kIdBtnOpenDir, hInst);
+    st.btnOpenDict = createCtrl(
+        hwnd, L"BUTTON", L"user_dict.tsv を開く",
+        BS_PUSHBUTTON | WS_TABSTOP, kIdBtnOpenDict, hInst);
+
+    st.lblHint = createCtrl(
+        hwnd, L"STATIC", L"設定は再インストール不要で自動反映されます。",
+        SS_LEFT | SS_NOPREFIX, kIdLblHint, hInst);
+    st.lblWarning = createCtrl(
+        hwnd, L"STATIC", st.hasLoadWarnings ? st.warningSummary.c_str() : L"",
+        SS_LEFT | SS_NOPREFIX, kIdLblWarning, hInst);
+
+    st.btnDefaults = createCtrl(
+        hwnd, L"BUTTON", L"既定に戻す",
+        BS_PUSHBUTTON | WS_TABSTOP, kIdBtnDefaults, hInst);
+    st.btnSave = createCtrl(
+        hwnd, L"BUTTON", L"保存して閉じる",
+        BS_DEFPUSHBUTTON | WS_TABSTOP, kIdBtnSave, hInst);
+    st.btnCancel = createCtrl(
+        hwnd, L"BUTTON", L"キャンセル",
+        BS_PUSHBUTTON | WS_TABSTOP, kIdBtnCancel, hInst);
+
+    return st.grpProfile != nullptr && st.radMozc != nullptr && st.radMsIme != nullptr &&
+           st.grpFeatures != nullptr && st.chkUserDict != nullptr && st.chkLearning != nullptr &&
+           st.btnOpenDir != nullptr && st.btnOpenDict != nullptr &&
+           st.lblHint != nullptr && st.lblWarning != nullptr &&
+           st.btnDefaults != nullptr && st.btnSave != nullptr && st.btnCancel != nullptr;
+}
+
+LRESULT CALLBACK settingsWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* st = reinterpret_cast<SettingsState*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+
+    switch (msg) {
+    case WM_NCCREATE: {
+        const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+        ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        return TRUE;
+    }
+
+    case WM_CREATE: {
+        if (st == nullptr) return -1;
+        const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+        st->dpi    = queryWindowDpi(hwnd);
+        st->uiFont = createUiFont(st->dpi);
+        if (!createAllControls(hwnd, *st, cs->hInstance)) {
+            return -1;
+        }
+        applyFontToChildren(hwnd, st->uiFont);
+        layoutControls(*st);
+        applyConfigToControls(*st, st->initialConfig);
+
+        int winW = 0;
+        int winH = 0;
+        calcOuterWindowSize(hwnd, st->dpi, winW, winH);
+        centerWindowOnWorkArea(hwnd, winW, winH);
+        return 0;
+    }
+
+    case WM_DPICHANGED: {
+        if (st == nullptr) return 0;
+        const int newDpi = static_cast<int>(HIWORD(wParam));
+        if (newDpi > 0) {
+            st->dpi = newDpi;
+            st->releaseFont();
+            st->uiFont = createUiFont(st->dpi);
+            applyFontToChildren(hwnd, st->uiFont);
+            layoutControls(*st);
+            const auto* suggested = reinterpret_cast<const RECT*>(lParam);
+            if (suggested != nullptr) {
+                ::SetWindowPos(
+                    hwnd, nullptr,
+                    suggested->left, suggested->top,
+                    suggested->right - suggested->left,
+                    suggested->bottom - suggested->top,
+                    SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+        return 0;
+    }
+
+    case WM_CTLCOLORSTATIC: {
+        HDC hdc = reinterpret_cast<HDC>(wParam);
+        ::SetBkMode(hdc, TRANSPARENT);
+        ::SetTextColor(hdc, ::GetSysColor(COLOR_WINDOWTEXT));
+        return reinterpret_cast<LRESULT>(::GetSysColorBrush(COLOR_3DFACE));
+    }
+
+    case WM_COMMAND: {
+        if (st == nullptr) return 0;
+        const int id   = LOWORD(wParam);
+        const int code = HIWORD(wParam);
+        if (code != BN_CLICKED && id != kIdBtnSave && id != kIdBtnCancel) {
+            return 0;
+        }
+        switch (id) {
+        case kIdBtnOpenDir:
+            openDataFolder(hwnd, *st);
+            return 0;
+        case kIdBtnOpenDict:
+            openUserDictFile(hwnd, *st);
+            return 0;
+        case kIdBtnDefaults:
+            applyConfigToControls(*st, mokz::MokzConfig{});
+            return 0;
+        case kIdBtnSave:
+            if (saveSettings(hwnd, *st)) {
+                ::DestroyWindow(hwnd);
+            }
+            return 0;
+        case kIdBtnCancel:
+            ::DestroyWindow(hwnd);
+            return 0;
+        default:
+            return 0;
+        }
+    }
+
+    case WM_CLOSE:
+        ::DestroyWindow(hwnd);
+        return 0;
+
+    case WM_DESTROY:
+        if (st != nullptr) {
+            st->releaseFont();
+        }
+        ::PostQuitMessage(0);
+        return 0;
+
+    default:
+        return ::DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+}
+
+class UniqueMutex {
+public:
+    explicit UniqueMutex(HANDLE h) noexcept : h_(h) {}
+    ~UniqueMutex() noexcept {
+        if (h_ != nullptr) ::CloseHandle(h_);
+    }
+    UniqueMutex(const UniqueMutex&) = delete;
+    UniqueMutex& operator=(const UniqueMutex&) = delete;
+    HANDLE get() const noexcept { return h_; }
+
+private:
+    HANDLE h_ = nullptr;
+};
+
+} // namespace
+
+int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
+    UniqueMutex singleMutex(::CreateMutexW(nullptr, TRUE, kInstanceMutex));
+    if (singleMutex.get() != nullptr && ::GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND existing = ::FindWindowW(kWindowClass, nullptr);
+        if (existing != nullptr) {
+            if (::IsIconic(existing)) {
+                ::ShowWindow(existing, SW_RESTORE);
+            }
+            ::SetForegroundWindow(existing);
+        }
+        return 0;
+    }
+
+    INITCOMMONCONTROLSEX icc{};
+    icc.dwSize = sizeof(icc);
+    icc.dwICC  = ICC_STANDARD_CLASSES;
+    (void)::InitCommonControlsEx(&icc);
+
+    SettingsState state;
+    state.configPath = mokz::resolveDefaultConfigPath();
+    if (state.configPath.empty()) {
+        ::MessageBoxW(nullptr, L"config.ini のパスを解決できませんでした。", kAppTitle,
+                      MB_OK | MB_ICONERROR);
+        return 1;
+    }
+    state.dataDir      = state.configPath.parent_path();
+    state.userDictPath = state.dataDir / L"user_dict.tsv";
+
+    const mokz::ConfigLoadResult loaded = mokz::loadConfigFile(state.configPath);
+    state.initialConfig = loaded.config;
+    if (!loaded.warnings.empty()) {
+        state.hasLoadWarnings = true;
+        state.warningSummary  =
+            L"※ config.ini に警告があります（不正項目は既定値表示）。";
+    }
+
+    WNDCLASSEXW wc{};
+    wc.cbSize        = sizeof(wc);
+    wc.lpfnWndProc   = &settingsWindowProc;
+    wc.hInstance     = hInstance;
+    wc.hCursor       = ::LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon         = ::LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hIconSm       = wc.hIcon;
+    wc.hbrBackground = ::GetSysColorBrush(COLOR_3DFACE);
+    wc.lpszClassName = kWindowClass;
+    if (::RegisterClassExW(&wc) == 0) {
+        ::MessageBoxW(nullptr, L"設定ウィンドウの初期化に失敗しました。", kAppTitle,
+                      MB_OK | MB_ICONERROR);
+        return 1;
+    }
+
+    constexpr DWORD kStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    HWND hwnd = ::CreateWindowExW(
+        0,
+        kWindowClass,
+        kAppTitle,
+        kStyle,
+        CW_USEDEFAULT, CW_USEDEFAULT,
+        scalePx(kBaseClientW, 96),
+        scalePx(kBaseClientH, 96),
+        nullptr,
+        nullptr,
+        hInstance,
+        &state);
+    if (hwnd == nullptr) {
+        ::UnregisterClassW(kWindowClass, hInstance);
+        ::MessageBoxW(nullptr, L"設定ウィンドウを作成できませんでした。", kAppTitle,
+                      MB_OK | MB_ICONERROR);
+        return 1;
+    }
+
+    ::ShowWindow(hwnd, nCmdShow);
+    ::UpdateWindow(hwnd);
+    ::SetForegroundWindow(hwnd);
+
+    MSG msg{};
+    while (::GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (!::IsDialogMessageW(hwnd, &msg)) {
+            ::TranslateMessage(&msg);
+            ::DispatchMessageW(&msg);
+        }
+    }
+
+    ::UnregisterClassW(kWindowClass, hInstance);
+    return 0;
+}
