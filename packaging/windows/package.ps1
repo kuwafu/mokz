@@ -8,6 +8,23 @@
 
 $ErrorActionPreference = "Stop"
 
+function Assert-MokzValidPackageVersion {
+    param([string]$Value)
+
+    if ([string]::IsNullOrWhiteSpace($Value)) {
+        throw "バージョン文字列が空です。"
+    }
+    if ($Value.Contains("..") -or
+        $Value.Contains("/") -or
+        $Value.Contains("\") -or
+        $Value.EndsWith(".") -or
+        ($Value -notmatch '\A[0-9A-Za-z][0-9A-Za-z._-]*\z')) {
+        throw "不正なバージョン文字列です（英数字・'.'・'_'・'-' のみ許可、パス区切り・'..'・末尾 '.' は不可）: $Value"
+    }
+}
+
+Assert-MokzValidPackageVersion -Value $Version
+
 $scriptDir = $PSScriptRoot
 $repoRoot  = (Resolve-Path (Join-Path $scriptDir "..\..")).Path
 
@@ -39,26 +56,32 @@ foreach ($bin in @($serverExe, $settingsExe, $tsfX64Dll, $tsfX86Dll, $cliExe, $m
 # 辞書・言語モデルデータ探索
 $dataCandidates = @()
 if ($DataDir) {
-    $dataCandidates += (Resolve-RepoPath $DataDir)
+    $dataCandidates += [PSCustomObject]@{ Path = (Resolve-RepoPath $DataDir); Source = "explicit" }
+} else {
+    $dataCandidates += [PSCustomObject]@{ Path = (Join-Path $x64Dir "frontends\windows\server\Release\data"); Source = "build" }
+    if (-not [string]::IsNullOrWhiteSpace($env:ProgramData)) {
+        $dataCandidates += [PSCustomObject]@{ Path = (Join-Path $env:ProgramData "Mokz\data"); Source = "programdata" }
+    }
+    $dataCandidates += [PSCustomObject]@{ Path = (Join-Path $repoRoot "data"); Source = "repo" }
 }
-$dataCandidates += @(
-    (Join-Path $x64Dir "frontends\windows\server\Release\data"),
-    (Join-Path $env:ProgramData "Mokz\data"),
-    (Join-Path $repoRoot "data")
-)
 
 $resolvedDataDir = ""
+$resolvedDataSource = ""
 foreach ($cand in $dataCandidates) {
-    if ($cand -and
-        (Test-Path -LiteralPath (Join-Path $cand "dict.bin")) -and
-        (Test-Path -LiteralPath (Join-Path $cand "kenlm.binary")) -and
-        (Test-Path -LiteralPath (Join-Path $cand "reranker.bin"))) {
-        $resolvedDataDir = $cand
+    if ($cand.Path -and
+        (Test-Path -LiteralPath (Join-Path $cand.Path "dict.bin")) -and
+        (Test-Path -LiteralPath (Join-Path $cand.Path "kenlm.binary")) -and
+        (Test-Path -LiteralPath (Join-Path $cand.Path "reranker.bin"))) {
+        $resolvedDataDir = $cand.Path
+        $resolvedDataSource = $cand.Source
         break
     }
 }
 if (-not $resolvedDataDir) {
     throw "辞書・言語モデルデータ (dict.bin, kenlm.binary, reranker.bin) が見つかりません。-DataDir で指定してください。"
+}
+if ($resolvedDataSource -eq "programdata") {
+    Write-Warning "-DataDir 未指定かつビルド出力にモデルがないため、ProgramData ($resolvedDataDir) へフォールバックします。配布用ビルドでは -DataDir の明示指定を推奨します。"
 }
 
 Write-Host "=== Mokz Windows x64 配布 ZIP パッケージング (v$Version) ===" -ForegroundColor Cyan
@@ -102,9 +125,10 @@ try {
 
     foreach ($lic in @("LICENSE", "THIRD_PARTY_LICENSES.md")) {
         $licPath = Join-Path $repoRoot $lic
-        if (Test-Path -LiteralPath $licPath) {
-            Copy-Item -LiteralPath $licPath -Destination (Join-Path $stageBinDir $lic) -Force
+        if (-not (Test-Path -LiteralPath $licPath -PathType Leaf)) {
+            throw "必須ライセンスファイルが見つかりません: $licPath"
         }
+        Copy-Item -LiteralPath $licPath -Destination (Join-Path $stageBinDir $lic) -Force
     }
 
     foreach ($model in @("dict.bin", "kenlm.binary", "reranker.bin")) {

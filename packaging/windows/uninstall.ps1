@@ -243,14 +243,14 @@ try {
     if (Test-Path -LiteralPath $InstallDir) {
         Assert-MokzNoReparsePoints -RootPath $InstallDir
         try {
-            Remove-Item -LiteralPath $InstallDir -Recurse -Force -ErrorAction Stop
+            Remove-Item -LiteralPath $InstallDir -Recurse -Force -Confirm:$false -ErrorAction Stop
         } catch {
             # 一部の DLL が起動中アプリにロックされている場合は再起動後削除を予約
             Get-ChildItem -LiteralPath $InstallDir -Recurse -Force -ErrorAction SilentlyContinue |
                 Sort-Object { $_.FullName.Length } -Descending |
                 ForEach-Object {
                     try {
-                        Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop
+                        Remove-Item -LiteralPath $_.FullName -Force -Confirm:$false -ErrorAction Stop
                     } catch {
                         [void](Register-MokzDeleteOnReboot -Path $_.FullName)
                         $needsReboot = $true
@@ -258,7 +258,7 @@ try {
                 }
             if (Test-Path -LiteralPath $InstallDir) {
                 try {
-                    Remove-Item -LiteralPath $InstallDir -Force -ErrorAction Stop
+                    Remove-Item -LiteralPath $InstallDir -Force -Confirm:$false -ErrorAction Stop
                 } catch {
                     [void](Register-MokzDeleteOnReboot -Path $InstallDir)
                     $needsReboot = $true

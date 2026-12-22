@@ -11,7 +11,8 @@ $script:MokzMutexReleaseSettleMs       = 250
 $script:MokzServerStartPingRetries     = 12
 $script:MokzServerStartPingIntervalMs  = 250
 $script:MokzBackupFilePattern          = "*.old.*"
-$script:MokzMoveFileDelayUntilReboot   = 0x4
+$script:MokzSessionManagerSubKey       = "SYSTEM\CurrentControlSet\Control\Session Manager"
+$script:MokzPendingFileRenameValueName = "PendingFileRenameOperations"
 
 function Test-MokzIsAdministrator {
     $identity  = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -19,30 +20,182 @@ function Test-MokzIsAdministrator {
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-function Register-MokzDeleteOnReboot {
+function Test-MokzIsSameInteractiveUser {
+    param(
+        [string]$CurrentUserSid = "",
+        [int]$SessionId = -1,
+        [scriptblock]$ExplorerOwnerSidProvider = $null
+    )
+
+    try {
+        if (-not $CurrentUserSid) {
+            $CurrentUserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        }
+        if ($SessionId -lt 0) {
+            $SessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+        }
+        if (-not $CurrentUserSid) {
+            return $false
+        }
+
+        $ownerSids = @()
+        if ($null -ne $ExplorerOwnerSidProvider) {
+            $ownerSids = @(& $ExplorerOwnerSidProvider $SessionId)
+        } else {
+            $shells = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='explorer.exe' AND SessionId=$SessionId" -ErrorAction Stop)
+            foreach ($proc in $shells) {
+                $sidRes = Invoke-CimMethod -InputObject $proc -MethodName GetOwnerSid -ErrorAction Stop
+                if ($null -ne $sidRes -and $sidRes.ReturnValue -eq 0 -and -not [string]::IsNullOrWhiteSpace([string]$sidRes.Sid)) {
+                    $ownerSids += [string]$sidRes.Sid
+                } else {
+                    return $false
+                }
+            }
+        }
+
+        if ($ownerSids.Count -eq 0) {
+            return $false
+        }
+        foreach ($sid in $ownerSids) {
+            if ([string]::IsNullOrWhiteSpace($sid) -or ($sid -ine $CurrentUserSid)) {
+                return $false
+            }
+        }
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function ConvertTo-MokzNtPath {
     param(
         [Parameter(Mandatory = $true)]
         [string]$Path
     )
 
-    if (-not $Path) {
+    if ([string]::IsNullOrWhiteSpace($Path) -or ($Path -match '[\x00-\x1F\x7F]')) {
+        return ""
+    }
+
+    if ($Path.StartsWith('\??\', [System.StringComparison]::Ordinal)) {
+        return $Path
+    }
+    if ($Path.StartsWith('\\?\UNC\', [System.StringComparison]::OrdinalIgnoreCase)) {
+        return '\??\UNC\' + $Path.Substring(8)
+    }
+    if ($Path.StartsWith('\\?\', [System.StringComparison]::Ordinal)) {
+        return '\??\' + $Path.Substring(4)
+    }
+
+    $fullPath = [System.IO.Path]::GetFullPath($Path)
+    if ($fullPath.StartsWith('\\', [System.StringComparison]::Ordinal)) {
+        return '\??\UNC\' + $fullPath.Substring(2)
+    }
+    return '\??\' + $fullPath
+}
+
+function Merge-MokzPendingFileRenameOperations {
+    param(
+        [AllowNull()]
+        [object]$ExistingValues,
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+
+    $ntPath = ConvertTo-MokzNtPath -Path $Path
+    if (-not $ntPath) {
+        throw "PendingFileRenameOperations へ登録できない不正なパスです: $Path"
+    }
+
+    $list = New-Object 'System.Collections.Generic.List[string]'
+    if ($null -ne $ExistingValues) {
+        if ($ExistingValues -is [string]) {
+            $list.Add($ExistingValues)
+        } else {
+            foreach ($item in $ExistingValues) {
+                if ($null -eq $item) {
+                    $list.Add("")
+                } else {
+                    $list.Add([string]$item)
+                }
+            }
+        }
+    }
+
+    # REG_MULTI_SZ の異常な末尾単独空要素（偶数インデックスの空 src）は以降の項目を遮断するため除去する
+    if (($list.Count % 2) -eq 1 -and $list[$list.Count - 1] -eq "") {
+        $list.RemoveAt($list.Count - 1)
+    }
+
+    for ($i = 0; ($i + 1) -lt $list.Count; $i += 2) {
+        if (($list[$i] -ieq $ntPath) -and ($list[$i + 1] -eq "")) {
+            return [PSCustomObject]@{
+                NtPath  = $ntPath
+                Changed = $false
+                Values  = [string[]]$list.ToArray()
+            }
+        }
+    }
+
+    $list.Add($ntPath)
+    $list.Add("")
+    return [PSCustomObject]@{
+        NtPath  = $ntPath
+        Changed = $true
+        Values  = [string[]]$list.ToArray()
+    }
+}
+
+function Register-MokzDeleteOnReboot {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+        [scriptblock]$ExistingValuesProvider = $null,
+        [scriptblock]$ValuesWriter = $null
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Path)) {
         return $false
     }
 
+    $regKey = $null
     try {
-        if (-not ("MokzNativeMoveFile" -as [type])) {
-            Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-public static class MokzNativeMoveFile {
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    public static extern bool MoveFileEx(string lpExistingFileName, string lpNewFileName, int dwFlags);
-}
-"@
+        if (($null -ne $ExistingValuesProvider) -or ($null -ne $ValuesWriter)) {
+            $existing = $null
+            if ($null -ne $ExistingValuesProvider) {
+                $existing = & $ExistingValuesProvider
+            }
+            $merged = Merge-MokzPendingFileRenameOperations -ExistingValues $existing -Path $Path
+            if ($merged.Changed -and ($null -ne $ValuesWriter)) {
+                & $ValuesWriter $merged.Values
+            }
+            return $true
         }
-        return [bool][MokzNativeMoveFile]::MoveFileEx($Path, $null, $script:MokzMoveFileDelayUntilReboot)
+
+        $regKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($script:MokzSessionManagerSubKey, $true)
+        if ($null -eq $regKey) {
+            return $false
+        }
+        $existing = $regKey.GetValue(
+            $script:MokzPendingFileRenameValueName,
+            $null,
+            [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
+        )
+        $merged = Merge-MokzPendingFileRenameOperations -ExistingValues $existing -Path $Path
+        if ($merged.Changed) {
+            $regKey.SetValue(
+                $script:MokzPendingFileRenameValueName,
+                $merged.Values,
+                [Microsoft.Win32.RegistryValueKind]::MultiString
+            )
+        }
+        return $true
     } catch {
         return $false
+    } finally {
+        if ($null -ne $regKey) {
+            $regKey.Dispose()
+        }
     }
 }
 
@@ -72,10 +225,15 @@ function Invoke-MokzCliWithTimeout {
         if (-not $proc.Start()) {
             return -1
         }
+        # パイプバッファ詰まりによるデッドロックを防ぐため stdout/stderr を非同期排出する
+        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
         if (-not $proc.WaitForExit($TimeoutMs)) {
             try { $proc.Kill() } catch {}
             return -2
         }
+        try { [void]$stdoutTask.Wait(500) } catch {}
+        try { [void]$stderrTask.Wait(500) } catch {}
         return [int]$proc.ExitCode
     } catch {
         return -1
@@ -115,8 +273,10 @@ function Get-MokzTargetServerProcesses {
             if ($leaf -ine $expectedLeaf) {
                 continue
             }
-            if ($expectedExePath -and ($procPath -ieq $expectedExePath)) {
-                $preferred += $p
+            if ($expectedExePath) {
+                if ($procPath -ieq $expectedExePath) {
+                    $preferred += $p
+                }
                 continue
             }
         }
@@ -398,12 +558,14 @@ function Invoke-MokzAtomicBinarySwap {
             }
 
             $entry = [PSCustomObject]@{
-                Destination = $dest
-                BackupPath  = $backupPath
-                PlacedNew   = $false
+                Destination   = $dest
+                BackupPath    = $backupPath
+                AttemptedCopy = $false
+                PlacedNew     = $false
             }
             [void]$journal.Add($entry)
 
+            $entry.AttemptedCopy = $true
             if ($null -ne $CopyAction) {
                 & $CopyAction $src $dest
             } else {
@@ -416,9 +578,9 @@ function Invoke-MokzAtomicBinarySwap {
         $rollbackErrors = @()
         for ($i = $journal.Count - 1; $i -ge 0; $i--) {
             $e = $journal[$i]
-            if ($e.PlacedNew -and (Test-Path -LiteralPath $e.Destination)) {
+            if (($e.PlacedNew -or $e.AttemptedCopy) -and (Test-Path -LiteralPath $e.Destination)) {
                 try {
-                    Remove-Item -LiteralPath $e.Destination -Force -ErrorAction Stop
+                    Remove-Item -LiteralPath $e.Destination -Force -Confirm:$false -ErrorAction Stop
                 } catch {
                     $rollbackErrors += "新規配置ファイルの削除失敗 ($($e.Destination)): $($_.Exception.Message)"
                 }

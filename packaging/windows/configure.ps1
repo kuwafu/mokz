@@ -8,16 +8,19 @@ $ErrorActionPreference = "Stop"
 function Resolve-MokzCliPath {
     param([string]$ExplicitPath)
 
-    $candidates = @()
-    if ($ExplicitPath) {
-        $candidates += $ExplicitPath
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
+        if (Test-Path -LiteralPath $ExplicitPath -PathType Leaf) {
+            return $ExplicitPath
+        }
+        return ""
     }
-    $candidates += @(
+
+    $candidates = @(
         (Join-Path $PSScriptRoot "mokz.exe"),
         (Join-Path $env:ProgramFiles "Mokz\mokz.exe")
     )
     foreach ($cand in $candidates) {
-        if ($cand -and (Test-Path -LiteralPath $cand)) {
+        if ($cand -and (Test-Path -LiteralPath $cand -PathType Leaf)) {
             return $cand
         }
     }
@@ -46,9 +49,11 @@ function Invoke-MokzConfigCli {
     $proc.StartInfo = $psi
     try {
         [void]$proc.Start()
-        $stdout = $proc.StandardOutput.ReadToEnd()
-        $stderr = $proc.StandardError.ReadToEnd()
+        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
         $proc.WaitForExit()
+        $stdout = $stdoutTask.GetAwaiter().GetResult()
+        $stderr = $stderrTask.GetAwaiter().GetResult()
         return [PSCustomObject]@{
             ExitCode = [int]$proc.ExitCode
             StdOut   = $stdout
@@ -120,6 +125,9 @@ function Read-CurrentMokzConfig {
 
 $resolvedCli = Resolve-MokzCliPath -ExplicitPath $MokzExe
 if (-not $resolvedCli) {
+    if (-not [string]::IsNullOrWhiteSpace($MokzExe)) {
+        throw "指定された mokz.exe が見つかりませんでした: $MokzExe"
+    }
     throw "mokz.exe が見つかりませんでした。-MokzExe で指定するか、インストールフォルダ内から実行してください。"
 }
 

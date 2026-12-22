@@ -7,10 +7,51 @@
 $ErrorActionPreference = "Stop"
 
 $helperPath = Join-Path $PSScriptRoot "mokz_deploy_helpers.ps1"
-if (-not (Test-Path -LiteralPath $helperPath)) {
+if (-not (Test-Path -LiteralPath $helperPath -PathType Leaf)) {
     throw "必須ヘルパースクリプトが見つかりません: $helperPath"
 }
+$helperItem = Get-Item -LiteralPath $helperPath -Force -ErrorAction Stop
+if (($helperItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+    throw "ヘルパースクリプトがリパースポイントのため読み込みを中止しました: $helperPath"
+}
 . $helperPath
+
+function Assert-MokzSourceNotReparsePoint {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "配布元パスがリパースポイントのためインストールを中止しました: $Path"
+    }
+}
+
+function New-MokzAdminStagingDirectory {
+    $tempRoot = Join-Path $env:SystemRoot "Temp"
+    if (-not (Test-Path -LiteralPath $tempRoot -PathType Container)) {
+        throw "システム一時ディレクトリが見つかりません: $tempRoot"
+    }
+
+    $stagePath = Join-Path $tempRoot ("mokz-install-" + [System.Guid]::NewGuid().ToString("N"))
+    $dirSecurity = New-Object System.Security.AccessControl.DirectorySecurity
+    $dirSecurity.SetAccessRuleProtection($true, $false)
+
+    $inheritance = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+    $propagation = [System.Security.AccessControl.PropagationFlags]::None
+    $allow       = [System.Security.AccessControl.AccessControlType]::Allow
+    $fullControl = [System.Security.AccessControl.FileSystemRights]::FullControl
+
+    foreach ($sidValue in @("S-1-5-32-544", "S-1-5-18")) {
+        $sid = New-Object System.Security.Principal.SecurityIdentifier($sidValue)
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, $fullControl, $inheritance, $propagation, $allow)
+        $dirSecurity.AddAccessRule($rule)
+    }
+
+    [void][System.IO.Directory]::CreateDirectory($stagePath, $dirSecurity)
+    return $stagePath
+}
 
 function Wait-ExitPause {
     if ($PauseOnExit) {
@@ -56,21 +97,77 @@ function Set-MokzDefaultInputMethod {
 }
 
 $exitCode = 0
+$stageDir = ""
 try {
     if (-not (Test-MokzIsAdministrator)) {
         throw "管理者権限が必要です（配置先: $InstallDir）。install.bat を実行するか、管理者として起動した PowerShell から実行してください。"
     }
 
-    $srcBinDir = $PSScriptRoot
-    $srcDataDir = Join-Path $srcBinDir "data"
-    if (-not (Test-Path -LiteralPath $srcDataDir)) {
-        $srcDataDir = $srcBinDir
+    $rawSrcBinDir = $PSScriptRoot
+    $rawSrcDataDir = Join-Path $rawSrcBinDir "data"
+    if (-not (Test-Path -LiteralPath $rawSrcDataDir -PathType Container)) {
+        $rawSrcDataDir = $rawSrcBinDir
+    }
+    Assert-MokzSourceNotReparsePoint -Path $rawSrcBinDir
+    Assert-MokzSourceNotReparsePoint -Path $rawSrcDataDir
+
+    # ユーザー書込可能な展開フォルダからの TOCTOU 差替を防ぐため、管理者専用一時ディレクトリへ退避する
+    $requiredBinFiles = @("mokz_server.exe", "mokz_settings.exe", "mokz_tsf_x64.dll", "mokz_tsf_x86.dll", "mokz_ipc_cli.exe", "mokz.exe")
+    $optionalScriptFiles = @("mokz_deploy_helpers.ps1", "configure.ps1", "configure.bat", "uninstall.ps1", "LICENSE", "THIRD_PARTY_LICENSES.md")
+    $requiredModelFiles = @("dict.bin", "kenlm.binary", "reranker.bin")
+    $optionalModelFiles = @("connection.bin", "en_dict.bin", "bio_tagger.bin", "reranker_v2.bin")
+
+    $stageDir = New-MokzAdminStagingDirectory
+    $stageDataDir = Join-Path $stageDir "data"
+    New-Item -ItemType Directory -Path $stageDataDir -Force | Out-Null
+    $stagedFilesToUnblock = New-Object 'System.Collections.Generic.List[string]'
+
+    foreach ($binFile in $requiredBinFiles) {
+        $rawSrc = Join-Path $rawSrcBinDir $binFile
+        if (-not (Test-Path -LiteralPath $rawSrc -PathType Leaf)) {
+            throw "必須バイナリが見つかりません: $rawSrc"
+        }
+        Assert-MokzSourceNotReparsePoint -Path $rawSrc
+        $stagedDest = Join-Path $stageDir $binFile
+        Copy-Item -LiteralPath $rawSrc -Destination $stagedDest -Force -ErrorAction Stop
+        $stagedFilesToUnblock.Add($stagedDest)
+    }
+    foreach ($optFile in $optionalScriptFiles) {
+        $rawOptSrc = Join-Path $rawSrcBinDir $optFile
+        if (Test-Path -LiteralPath $rawOptSrc -PathType Leaf) {
+            Assert-MokzSourceNotReparsePoint -Path $rawOptSrc
+            $stagedOptDest = Join-Path $stageDir $optFile
+            Copy-Item -LiteralPath $rawOptSrc -Destination $stagedOptDest -Force -ErrorAction Stop
+            $stagedFilesToUnblock.Add($stagedOptDest)
+        }
+    }
+    foreach ($model in $requiredModelFiles) {
+        $rawModelSrc = Join-Path $rawSrcDataDir $model
+        if (-not (Test-Path -LiteralPath $rawModelSrc -PathType Leaf)) {
+            throw "必須データファイルが見つかりません: $rawModelSrc"
+        }
+        Assert-MokzSourceNotReparsePoint -Path $rawModelSrc
+        $stagedModelDest = Join-Path $stageDataDir $model
+        Copy-Item -LiteralPath $rawModelSrc -Destination $stagedModelDest -Force -ErrorAction Stop
+        $stagedFilesToUnblock.Add($stagedModelDest)
+    }
+    foreach ($optModel in $optionalModelFiles) {
+        $rawOptModelSrc = Join-Path $rawSrcDataDir $optModel
+        if (Test-Path -LiteralPath $rawOptModelSrc -PathType Leaf) {
+            Assert-MokzSourceNotReparsePoint -Path $rawOptModelSrc
+            $stagedOptModelDest = Join-Path $stageDataDir $optModel
+            Copy-Item -LiteralPath $rawOptModelSrc -Destination $stagedOptModelDest -Force -ErrorAction Stop
+            $stagedFilesToUnblock.Add($stagedOptModelDest)
+        }
     }
 
-    # 配布 ZIP 展開時に引き継がれた Mark of the Web (Zone.Identifier) を解除し、
-    # 実行ファイルや DLL に対するセキュリティ警告ダイアログを抑止する
-    Get-ChildItem -LiteralPath $srcBinDir -Recurse -File -ErrorAction SilentlyContinue |
-        Unblock-File -ErrorAction SilentlyContinue
+    $srcBinDir = $stageDir
+    $srcDataDir = $stageDataDir
+
+    # 退避済みの配布ファイルのみ Mark of the Web (Zone.Identifier) を解除する
+    foreach ($f in $stagedFilesToUnblock) {
+        Unblock-File -LiteralPath $f -ErrorAction SilentlyContinue
+    }
 
     $isUpgrade = (Test-Path -LiteralPath (Join-Path $InstallDir "mokz_server.exe")) -or
                  (Test-Path -LiteralPath (Join-Path $InstallDir "mokz_tsf_x64.dll"))
@@ -127,36 +224,55 @@ try {
         }
     }
 
-    foreach ($optFile in @("mokz_deploy_helpers.ps1", "configure.ps1", "configure.bat", "uninstall.ps1", "LICENSE", "THIRD_PARTY_LICENSES.md")) {
+    $installedFilesToUnblock = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($pair in $binaryPairs) {
+        $installedFilesToUnblock.Add([string]$pair["Destination"])
+    }
+
+    foreach ($optFile in $optionalScriptFiles) {
         $optSrc = Join-Path $srcBinDir $optFile
-        if (Test-Path -LiteralPath $optSrc) {
-            Copy-Item -LiteralPath $optSrc -Destination (Join-Path $InstallDir $optFile) -Force
+        if (Test-Path -LiteralPath $optSrc -PathType Leaf) {
+            $optDest = Join-Path $InstallDir $optFile
+            Copy-Item -LiteralPath $optSrc -Destination $optDest -Force
+            $installedFilesToUnblock.Add($optDest)
         }
     }
 
     Write-Host "[3/7] 辞書・言語モデルデータを配置しています..."
-    foreach ($model in @("dict.bin", "kenlm.binary", "reranker.bin")) {
+    foreach ($model in $requiredModelFiles) {
         $modelSrc = Join-Path $srcDataDir $model
-        if (-not (Test-Path -LiteralPath $modelSrc)) {
+        if (-not (Test-Path -LiteralPath $modelSrc -PathType Leaf)) {
             throw "必須データファイルが見つかりません: $modelSrc"
         }
-        Copy-Item -LiteralPath $modelSrc -Destination (Join-Path $destDataDir $model) -Force
+        $modelDest = Join-Path $destDataDir $model
+        Copy-Item -LiteralPath $modelSrc -Destination $modelDest -Force
+        $installedFilesToUnblock.Add($modelDest)
     }
-    foreach ($optModel in @("connection.bin", "en_dict.bin", "bio_tagger.bin", "reranker_v2.bin")) {
+    foreach ($optModel in $optionalModelFiles) {
         $optModelSrc = Join-Path $srcDataDir $optModel
-        if (Test-Path -LiteralPath $optModelSrc) {
-            Copy-Item -LiteralPath $optModelSrc -Destination (Join-Path $destDataDir $optModel) -Force
+        if (Test-Path -LiteralPath $optModelSrc -PathType Leaf) {
+            $optModelDest = Join-Path $destDataDir $optModel
+            Copy-Item -LiteralPath $optModelSrc -Destination $optModelDest -Force
+            $installedFilesToUnblock.Add($optModelDest)
         }
     }
 
-    # コピー先に引き継がれた Zone.Identifier (Mark of the Web) を念のため再解除する
-    Get-ChildItem -LiteralPath $InstallDir -Recurse -File -ErrorAction SilentlyContinue |
-        Unblock-File -ErrorAction SilentlyContinue
+    # 配置した明示対象ファイルのみ Zone.Identifier (Mark of the Web) を再解除する
+    foreach ($f in $installedFilesToUnblock) {
+        if (Test-Path -LiteralPath $f -PathType Leaf) {
+            Unblock-File -LiteralPath $f -ErrorAction SilentlyContinue
+        }
+    }
 
     # AppContainer (UWP / 新メモ帳 / Edge 等) から DLL を読み込めるよう RX 権限を付与（/L でリンク非追従）
     $icaclsExe = Join-Path $env:SystemRoot "System32\icacls.exe"
-    & $icaclsExe $InstallDir /grant "*S-1-15-2-1:(OI)(CI)(RX)" /T /C /Q /L 2>$null | Out-Null
-    & $icaclsExe $InstallDir /grant "*S-1-15-2-2:(OI)(CI)(RX)" /T /C /Q /L 2>$null | Out-Null
+    foreach ($appContainerSid in @("*S-1-15-2-1", "*S-1-15-2-2")) {
+        $icaclsOutput = & $icaclsExe $InstallDir /grant "${appContainerSid}:(OI)(CI)(RX)" /T /C /Q /L 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            $detail = (($icaclsOutput | Out-String).Trim())
+            throw "AppContainer 権限付与 (icacls $appContainerSid) に失敗しました (終了コード: $LASTEXITCODE): $detail"
+        }
+    }
 
     Write-Host "[4/7] レジストリ設定および自動起動を登録しています..."
     $serverExe = Join-Path $InstallDir "mokz_server.exe"
@@ -227,15 +343,7 @@ try {
     }
 
     if (-not $started) {
-        Start-Process -FilePath $serverExe | Out-Null
-        for ($i = 0; $i -lt $script:MokzServerStartPingRetries; $i++) {
-            Start-Sleep -Milliseconds $script:MokzServerStartPingIntervalMs
-            $pingRc = Invoke-MokzCliWithTimeout -CliPath $cliExe -Arguments "--ping --no-autostart" -TimeoutMs $script:MokzGracefulCliTimeoutMs
-            if ($pingRc -eq 0) {
-                $started = $true
-                break
-            }
-        }
+        Write-Host "  [補足] 通常権限 (Medium IL) での変換サーバー即時起動を確認できませんでした。High IL でのフォールバック起動は行いません。" -ForegroundColor Yellow
     }
 
     Write-Host ""
@@ -247,7 +355,7 @@ try {
     if ($started) {
         Write-Host "  新変換サーバー起動確認: OK" -ForegroundColor Green
     } else {
-        Write-Host "  変換サーバーは初回入力時または次回サインイン時に自動起動します。" -ForegroundColor Yellow
+        Write-Host "  Windows から再サインインすると変換サーバーが通常権限で自動起動します（または初回入力時に自動起動します）。" -ForegroundColor Yellow
     }
     if ($defaultImeSet) {
         Write-Host "  既定の入力方式設定: OK (再起動後も Mokz Japanese IME が維持されます)" -ForegroundColor Green
@@ -266,11 +374,19 @@ try {
         -not [Console]::IsInputRedirected -and
         (Test-Path -LiteralPath $configureScript) -and
         (Test-Path -LiteralPath $mokzConfigExe)) {
-        try {
-            $powershellExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
-            & $powershellExe -NoProfile -ExecutionPolicy Bypass -File $configureScript -MokzExe $mokzConfigExe -WizardMode | Out-Null
-        } catch {
-            Write-Host "  [警告] 初期設定ダイアログをスキップしました: $($_.Exception.Message)" -ForegroundColor Yellow
+        if (Test-MokzIsSameInteractiveUser) {
+            try {
+                $powershellExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+                & $powershellExe -NoProfile -ExecutionPolicy Bypass -File $configureScript -MokzExe $mokzConfigExe -WizardMode | Out-Null
+                if ($LASTEXITCODE -ne 0) {
+                    Write-Host "  [警告] 初期設定ダイアログが異常終了しました (終了コード: $LASTEXITCODE)。再サインイン後にスタートメニュー「Mokz 設定」から設定してください。" -ForegroundColor Yellow
+                }
+            } catch {
+                Write-Host "  [警告] 初期設定ダイアログをスキップしました: $($_.Exception.Message)" -ForegroundColor Yellow
+            }
+        } else {
+            Write-Host "  [補足] 昇格中の実行ユーザーと対話サインイン中ユーザーが異なる（または判定不能）ため、管理者側プロファイルへの誤書込を防ぐ目的で初期設定ダイアログをスキップしました。" -ForegroundColor Yellow
+            Write-Host "         再サインイン後に通常ユーザー権限でスタートメニュー「Mokz 設定」または `"$(Join-Path $InstallDir 'mokz_settings.exe')`" を開いて設定してください。" -ForegroundColor Yellow
         }
     }
     Write-Host "  ※ 設定（Mozc / MS-IME 互換・ユーザー辞書・学習機能）は後からスタートメニュー「Mokz 設定」・通知領域アイコン・`"$(Join-Path $InstallDir 'mokz_settings.exe')`"・`"$(Join-Path $InstallDir 'configure.bat')`" または `"$mokzConfigExe config`" で変更できます。"
@@ -278,6 +394,10 @@ try {
     $exitCode = 1
     Write-Host ""
     Write-Host "[エラー] インストールに失敗しました: $($_.Exception.Message)" -ForegroundColor Red
+} finally {
+    if ($stageDir -and (Test-Path -LiteralPath $stageDir)) {
+        Remove-Item -LiteralPath $stageDir -Recurse -Force -Confirm:$false -ErrorAction SilentlyContinue
+    }
 }
 
 Wait-ExitPause
