@@ -214,7 +214,7 @@ MOKZ_TEST(Phase3MsImeTableDeltasAndGammaFollowNonResidual) {
         for (char c : s) (void)sendChecked(asciiKey(c));
     };
 
-    // 1. Esc in β -> RevertSegmentToEdit (fixedPrefix 空、editPreedit = 読み、末尾カーソル)
+    // 1. Esc in β -> RevertSegmentToEdit (editPreedit = 読み、末尾カーソル)
     {
         session.reset();
         typeRaw("kyouhaiitenki");
@@ -648,7 +648,7 @@ MOKZ_TEST(Phase3EpsilonZeroCharWaitEscapeAndFixedPrefixExpand) {
         }
     }
 
-    // 8. 回帰: 0 文字待機 ε（および非空 fixedPrefix 末尾）で pending ローマ字 ('n' / 'sh') を入力した際、
+    // 8. 回帰: 0 文字待機 ε（および B2 フラット編集末尾）で pending ローマ字 ('n' / 'sh') を入力した際、
     //    charPos / preeditCursorByte が pending の末尾を指すこと
     {
         // 中間 0 文字待機 ε: "今日は" (3 chars / 9 bytes) | [] | "天気"

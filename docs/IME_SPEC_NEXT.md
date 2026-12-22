@@ -86,12 +86,12 @@
 | `α` | `INPUTTING` | 未変換の読み入力中 | 共通 |
 | `β` | `CONVERTING_HIDDEN` | 変換済み（候補窓 **閉**） | 共通 |
 | `γ` | `CONVERTING_POPUP` | 変換済み（候補窓 **開**） | 共通 |
-| `ε` | `SEGMENT_EDITING` | 文節編集（3分割: `leftSegments` + `fixedPrefix`/`remainingPrefixYomi`/`editPreedit` + `rightSegments`） | `msime` のみ |
+| `ε` | `SEGMENT_EDITING` | 文節編集（3分割: `leftSegments` + `editPreedit` + `rightSegments`） | `msime` のみ |
 | `η` | `CONVERT_STAGE1` (`PREDICTING`) | 予測候補選択サブ状態（`α` の `Tab` / `↓` / `PgDn`、`Tab+1..9` を含む） | 共通（隔離サブ状態） |
 | `Δ` | （遷移アクション） | 確定出力（`commit`）。状態に留まらない | 共通 |
 
 ※ `η`（予測変換）は廃止せず独立サブ状態として分離温存するが、`α + Space → β` および変換候補窓（`γ`）の SSOT とは混ぜない。
-※ `ε`（`SEGMENT_EDITING`）のデータモデルは現行の `fixedPrefix + remainingPrefixYomi + editPreedit` 方式を維持し、`RevertSegmentToEdit` は `fixedPrefix` 空・`editPreedit = 読み` で開始して統一表現とする。
+※ `ε`（`SEGMENT_EDITING`）のデータモデルは `leftSegments + editPreedit + rightSegments` の 3 分割方式とし、`RevertSegmentToEdit` は `editPreedit = 読み`・末尾カーソル、`EnterSegmentEditDelete` は `editPreedit = 読み` の先頭 1 文字削除・先頭カーソルで開始する（`8f975ab` で到達不能な `fixedPrefix` / `remainingPrefixYomi` は削除済み）。
 ※ IPC プロトコル v4 では `ImeMode::SegmentEditing = 3` を維持しつつ、`CandidateList::gridCols`、`SessionSnapshot::canUndoLastCommit`、`UndoCommitRequest`（`active` / `utf8Chars` / `utf16Units` / `expectedText`）を追加する（旧 v1〜v3 とは `version_mismatch` で安全切断）。
 
 ### 3.2 状態不変条件（バグ再発防止契約）
@@ -99,15 +99,15 @@
 2. **バッファ空時の遷移**: `α` / `β` / `γ` / `η` でコンポジション全文が空になったら必ず `IDLE` へ遷移（`ε` のみ 3.3 に従う）。
 3. **非残留**: `γ`（または `η`）を抜けて他状態へ移るとき、古い候補リスト・候補インデックス参照・単漢字展開状態・バックアップフラグ（`gammaBackup`）を残さない。
 4. **文節境界**: `β` / `γ` では常に `0 <= focus_index < segments.size()`。
-5. **`ε` 隔離**: `leftSegments` / `rightSegments` は非空の確定候補保持文節群、編集中文節（`fixedPrefix + remainingPrefixYomi + editPreedit` + `cursorInSeg`）のみが文節内編集状態を持つ。
+5. **`ε` 隔離**: `leftSegments` / `rightSegments` は非空の確定候補保持文節群、編集中文節（`editPreedit` + `cursorInSeg`）のみが文節内編集状態を持つ。
 
 ### 3.3 `ε` の 0 文字化契約（案2：待機脱出型）
-- 編集中文節の 0 文字判定は **`fixedPrefix.empty() && editPreedit.empty()`（かつ未確定ローマ字なし）** とする（0 文字時に `remainingPrefixYomi` が残留してゴミ変換されないことを保証）。
+- 編集中文節の 0 文字判定は **`editPreedit.empty() && romajiConverter_.pending().empty()`** とする。
 - `BS` / `Delete` で 0 文字にしても **`ε` のまま待機**し、勝手に隣接文節へフォーカスを飛ばさない。
 - **msime の `β + BS`（B2 フラット編集）**: `ε`（1 文節閉じ込め・0 文字待機壁）へ入らず、確定前全文を漢字混じりのまま 1 本のフラットバッファとして `α`（`INPUTTING`）へ展開し、末尾 1 文字を削除してキャレット末尾に置く。以後の `BS` は文節境界を突き抜けて全消し（`IDLE`）まで連続削除できる。`flatConvertedEdit_ = true` の間は不要な予測ポップアップおよび漢字混じりバッファの学習記録（`Enter` / `Space` 再変換後確定 / `Ctrl+↓` を含む）を抑止し、`Space` 再変換・`F6`〜`F10`・追加入力・`←`/`→` を安全に継続できる。
 - `RevertSegmentToEdit`（`β`/`γ` の `Esc` / `Ctrl+BS` / `Shift+BS`）および `EnterSegmentEditDelete`（`β` の `Delete`）は既存互換のため `ε`（`SEGMENT_EDITING`）を維持し、引き続きフォーカス文節を対象とする。
 - `mozc` の `β`/`γ + BS`（`CancelToComposition -> α` 全ひらがな戻し・非削除）および `msime` の `γ + BS`（`ClosePopup -> β`）は変更しない。
-- 非空 `ε` で `fixedPrefix` 非空・`editPreedit` 空のまま `←` / `Shift+←` / `Ctrl+←` を押した場合は、`fixedPrefix` をクリアして全読みを `editPreedit` へ展開し、末尾から左（`←` / `Shift+←` は `len - 1`、`Ctrl+←` は `0`）へカーソル移動して固まりを防止する。
+- `ε` では全読みが常に `editPreedit` 上にあるため、`←` / `Shift+←` / `Ctrl+←` は `editPreedit` 内のカーソルを直接移動する。
 - 待機中（0 文字時）の各キー挙動:
   - **印字文字**: 空の同位置へそのまま入力して打ち直し（`ε` 継続）。
   - **`←` / `→` / `Shift+←` / `Shift+→`**: 空文節を破棄し、`leftSegments` と `rightSegments` を結合して `β` へ遷移（全体が空なら `IDLE`）。着地先は `→` なら旧右先頭（なければ旧左末尾）、`←` なら旧左末尾（なければ旧右先頭）。`Enter` 必須の閉じ込めを完全に排除する。
@@ -244,6 +244,6 @@ TSF / Fcitx5 アダプタは「部分確定時に一部アプリでチラつく�
 
 1. **Phase 1**: `config.ini` パーサー＋`mokz config` CLI＋`tests` のテストハーネス整備。
 2. **Phase 2**: `MokzSession` を `(State, Key) -> Command` テーブル駆動へ刷新し、`mozc` プロファイル（5状態）を先行開通させて `γ` 関連の遷移バグを根治。
-3. **Phase 3**: `msime` プロファイル（`kMsImeTable` 差分・`ε` §3.3 の 0 文字待機脱出・`fixedPrefix` `←` 展開）、`γ + →/←` の `γ` 維持追従、`user_dict.tsv` ローダーを実装。
+3. **Phase 3**: `msime` プロファイル（`kMsImeTable` 差分・`ε` §3.3 の 0 文字待機脱出。当時の `fixedPrefix` `←` 展開は `8f975ab` で削除済み）、`γ + →/←` の `γ` 維持追従、`user_dict.tsv` ローダーを実装。
 4. **Phase 4（完了）**: 各フロント起動時の `loadAndApplyConfigFile()` / `loadUserDictFile()` 明示接続（`win_main.cpp` / `mokz_addon.cpp` / `ibus_mokz_engine.cpp`）、IPC v3 非変更のまま低頻度 `mtime`/サイズ検知リロード（`EngineRuntime::reloadConfigAndUserDictIfChanged()`・`SessionManager::syncIdleSessionProfiles()`）、全配布スクリプト／CI への `mokz` / `mokz.exe` 同梱、Windows 薄い WinForms 設定 UI（`packaging/windows/configure.ps1` / `configure.bat`・`install.ps1 -NoWizard`）、`README.md` 導線を実装。
 5. **Phase 5（候補・保留）**: 必要性が実機で確認された場合に限り、`commit_on_segment_move = true`（§3.4）、`fcitx5-configtool`（`FCITX_CONFIGURATION`）連携、未検証品詞 ID 拡充を検討・実装する。
