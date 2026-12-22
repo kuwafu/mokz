@@ -141,7 +141,7 @@ jobs:
           ./build/ibus-engine-mokz --xml | grep -F "<language>ja</language>" >/dev/null
 
           echo "=== ctest (all suites) ==="
-          ctest --test-dir build --output-on-failure
+          ctest --test-dir build --output-on-failure -V
 
       - name: Local archive install.sh & ldd dependency check
         run: |
@@ -220,7 +220,7 @@ jobs:
           echo "$DEB_LIST" | grep -F "./usr/share/fcitx5/mokz/reranker_v2.bin" >/dev/null
 
   verify-windows-msvc:
-    name: Verify Windows MSVC (x64 Core/Server/IPC/CLI/TSF + x86 IPC/CLI/TSF)
+    name: Verify Windows MSVC (x64 Core/Server/Settings/IPC/CLI/TSF + x86 IPC/CLI/TSF)
     runs-on: windows-latest
     env:
       MODEL_ARCHIVE_URL: "https://github.com/kuwafu/mokz/releases/download/v1.0.1/fcitx5-mokz-v1.0.1-x86_64.tar.gz"
@@ -232,9 +232,10 @@ jobs:
       - name: Configure and build (MSVC x64 Release)
         shell: pwsh
         run: |
-          cmake -B build-win64 -A x64 -DMOKZ_BUILD_CORE=ON -DMOKZ_BUILD_FCITX5=OFF -DMOKZ_BUILD_IBUS=OFF -DMOKZ_BUILD_IPC=ON -DMOKZ_BUILD_WIN_SERVER=ON -DMOKZ_BUILD_WIN_CLI=ON -DMOKZ_BUILD_WIN_TSF=ON -DMOKZ_BUILD_TESTS=ON
+          cmake -B build-win64 -A x64 -DMOKZ_BUILD_CORE=ON -DMOKZ_BUILD_FCITX5=OFF -DMOKZ_BUILD_IBUS=OFF -DMOKZ_BUILD_IPC=ON -DMOKZ_BUILD_WIN_SERVER=ON -DMOKZ_BUILD_WIN_SETTINGS=ON -DMOKZ_BUILD_WIN_CLI=ON -DMOKZ_BUILD_WIN_TSF=ON -DMOKZ_BUILD_TESTS=ON
           cmake --build build-win64 --config Release --parallel
           if (!(Test-Path build-win64\frontends\windows\server\Release\mokz_server.exe)) { throw "mokz_server.exe missing" }
+          if (!(Test-Path build-win64\frontends\windows\settings\Release\mokz_settings.exe)) { throw "mokz_settings.exe missing" }
           if (!(Test-Path build-win64\frontends\windows\cli\Release\mokz_ipc_cli.exe)) { throw "x64 mokz_ipc_cli.exe missing" }
           if (!(Test-Path build-win64\cli\Release\mokz.exe)) { throw "x64 mokz.exe missing" }
           if (!(Test-Path build-win64\frontends\windows\tsf\Release\mokz_tsf_x64.dll)) { throw "mokz_tsf_x64.dll missing" }
@@ -247,7 +248,7 @@ jobs:
       - name: Configure and build (MSVC x86 Release - IPC + CLI + TSF x86)
         shell: pwsh
         run: |
-          cmake -B build-win32 -A Win32 -DMOKZ_BUILD_CORE=OFF -DMOKZ_BUILD_FCITX5=OFF -DMOKZ_BUILD_IBUS=OFF -DMOKZ_BUILD_IPC=ON -DMOKZ_BUILD_WIN_SERVER=OFF -DMOKZ_BUILD_WIN_CLI=ON -DMOKZ_BUILD_WIN_TSF=ON -DMOKZ_BUILD_TESTS=ON
+          cmake -B build-win32 -A Win32 -DMOKZ_BUILD_CORE=OFF -DMOKZ_BUILD_FCITX5=OFF -DMOKZ_BUILD_IBUS=OFF -DMOKZ_BUILD_IPC=ON -DMOKZ_BUILD_WIN_SERVER=OFF -DMOKZ_BUILD_WIN_SETTINGS=OFF -DMOKZ_BUILD_WIN_CLI=ON -DMOKZ_BUILD_WIN_TSF=ON -DMOKZ_BUILD_TESTS=ON
           cmake --build build-win32 --config Release --parallel
           if (!(Test-Path build-win32\frontends\windows\cli\Release\mokz_ipc_cli.exe)) { throw "x86 mokz_ipc_cli.exe missing" }
           if (!(Test-Path build-win32\frontends\windows\tsf\Release\mokz_tsf_x86.dll)) { throw "mokz_tsf_x86.dll missing" }

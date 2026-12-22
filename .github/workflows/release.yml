@@ -175,10 +175,12 @@ jobs:
             -DMOKZ_BUILD_IBUS=OFF `
             -DMOKZ_BUILD_IPC=ON `
             -DMOKZ_BUILD_WIN_SERVER=ON `
+            -DMOKZ_BUILD_WIN_SETTINGS=ON `
             -DMOKZ_BUILD_WIN_CLI=ON `
             -DMOKZ_BUILD_WIN_TSF=ON `
             -DMOKZ_BUILD_TESTS=ON
           cmake --build build-win64 --config Release --parallel
+          if (!(Test-Path build-win64\frontends\windows\settings\Release\mokz_settings.exe)) { throw "mokz_settings.exe missing" }
           ctest --test-dir build-win64 -C Release --output-on-failure -V
 
       - name: Configure, build, and test (MSVC x86 Release)
@@ -190,6 +192,7 @@ jobs:
             -DMOKZ_BUILD_IBUS=OFF `
             -DMOKZ_BUILD_IPC=ON `
             -DMOKZ_BUILD_WIN_SERVER=OFF `
+            -DMOKZ_BUILD_WIN_SETTINGS=OFF `
             -DMOKZ_BUILD_WIN_CLI=ON `
             -DMOKZ_BUILD_WIN_TSF=ON `
             -DMOKZ_BUILD_TESTS=ON
@@ -306,7 +309,7 @@ jobs:
 
           | 対象環境 | ダウンロードファイル | 内容 |
           | --- | --- | --- |
-          | **Windows 10 / 11 (x64)** | `mokz-v__VERSION__-windows-x64.zip` | x64/x86 TSF DLL + `mokz_server.exe` + `mokz.exe` + `configure.bat` / `configure.ps1` + 全辞書・v2 モデル同梱（展開後 `install.bat`） |
+          | **Windows 10 / 11 (x64)** | `mokz-v__VERSION__-windows-x64.zip` | x64/x86 TSF DLL + `mokz_server.exe` + `mokz_settings.exe` + `mokz.exe` + 互換用 `configure.bat` / `configure.ps1` + 全辞書・v2 モデル同梱（展開後 `install.bat`） |
           | **Linux 汎用 (Fedora / Ubuntu / Arch / x86_64)** | `mokz-v__VERSION__-x86_64.tar.gz` | Fcitx5 (`libmokz.so`) + IBus (`ibus-engine-mokz`, `mokz.xml`) + `mokz` CLI + 全辞書・v2 モデル同梱（`sudo ./install.sh`） |
           | **Ubuntu / Debian 系 (amd64)** | `mokz___VERSION___amd64.deb` | Fcitx5 + IBus + `mokz` CLI + 全辞書・v2 モデル同梱（`sudo apt install ./mokz___VERSION___amd64.deb`） |
           | **Linux ソースコード版** | `mokz-v__VERSION__-source.tar.gz` | ソース一式 + `marisa-trie` + 全辞書・v2 モデル同梱（`sudo ./build_and_install.sh`） |
@@ -320,7 +323,7 @@ jobs:
           - **1 バイナリ・1 コア・正本 `config.ini` 1 枚**: Windows（TSF x64/x86 + `mokz_server.exe`）と Linux（Fcitx5 / IBus）で共通コア `mokz_core` を共有し、テーブル駆動 `MokzSession` で **`mozc`（既定）/ `msime`** を切り替えます。
             - `mozc`: `ε`（`SEGMENT_EDITING`）は `static_assert` で到達不能。`β` / `γ` での `BackSpace` / `Delete` / `Escape` は `α`（読み）へ全戻し。
             - `msime`: `β + BackSpace` は B2 フラット編集（確定前全文を漢字混じりのまま 1 本の入力バッファへ展開し、文節境界を突き抜けて全消し可能・学習非汚染）。`γ + BackSpace` は `ClosePopup -> β`。`Shift+BackSpace` / `Ctrl+BackSpace` / `Escape` / `Delete` in `β` は隔離サブ状態 `ε` を利用。
-          - **設定 CLI（`mokz config`）・設定 UI**: C++20 標準ライブラリのみ・依存ゼロの `mokz config`（対話ウィザード / `--profile` / `--user-dict` / `--learning` / `--show` / `--reset`）を全プラットフォームに同梱。Windows では別プロセスの PowerShell + WinForms（`configure.bat` / `configure.ps1`、TSF DLL 非同梱、`install.ps1 -NoWizard` 対応）、Linux Fcitx5 では `fcitx5-configtool`（`FCITX_CONFIGURATION`）から同一 `config.ini` を編集可能。
+          - **設定 CLI（`mokz config`）・設定 UI**: C++20 標準ライブラリのみ・依存ゼロの `mokz config`（対話ウィザード / `--profile` / `--user-dict` / `--learning` / `--show` / `--reset`）を全プラットフォームに同梱。Windows では別プロセスの軽量 Win32 GUI `mokz_settings.exe`（スタートメニュー「Mokz 設定」・通知領域の `mokz_server.exe` トレイアイコンから起動、TSF DLL 非同梱）を提供し、初回ウィザード・互換用途として `configure.bat` / `configure.ps1`（`install.ps1 -NoWizard` 対応）も残置。Linux Fcitx5 では `fcitx5-configtool`（`FCITX_CONFIGURATION`）から同一 `config.ini` を編集可能。
           - **手動ユーザー辞書（`user_dict.tsv`）と非破壊 ON/OFF**: UTF-8 TSV（`読み\t表記\t品詞`、上限 2 MiB / 20,000 件、検証済み Mozc 品詞 ID のみマップ・未検証カテゴリは `1851` フォールバック＋警告）。`user_dict = false` / `learning = false` 時はファイルを削除せずメモリ上の読込・適用（`learning` は書込・パージも）を停止。
           - **ホットリロード**: 変換キーイベントのホットパスでは `stat()` ゼロ。低頻度イベント時（`mokz_server` 1 秒保守タイマー / `CreateSession`、Fcitx5 `activate()`、IBus 初期化 / `focus_in()` / `enable()`）に `mtime`・サイズ変化を検知して再読込（プロファイル切替は未確定入力がないタイミングで適用）。
 
@@ -354,7 +357,7 @@ jobs:
           #### Windows 10 / 11 (x64)
           1. `mokz-v__VERSION__-windows-x64.zip` を展開し、`install.bat` を実行（自動化時は `install.ps1 -NoWizard`）。
           2. 更新前のアプリが起動中の場合は、再起動または再サインインを実施。
-          3. `Win + Space` で **Mokz Japanese IME** を選択（設定変更は `C:\Program Files\Mokz\configure.bat` または `mokz.exe config`）。
+          3. `Win + Space` で **Mokz Japanese IME** を選択（設定変更はスタートメニュー「Mokz 設定」、通知領域アイコン、`C:\Program Files\Mokz\mokz_settings.exe`、`mokz.exe config`、または互換用 `configure.bat`）。
 
           #### Linux（Fcitx5 / IBus 共通アーカイブ）
           ```bash
