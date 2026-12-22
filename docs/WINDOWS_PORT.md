@@ -1,7 +1,8 @@
 # Mokz Windows (TSF) 移植 設計仕様・引き継ぎドキュメント
 
-> **現在の進捗ステータス**: **Phase 0 / Phase 1 / Phase 2 完了・Multi-Distro CI（Windows MSVC x64/x86 含む）全パス**  
-> 検証済みコミット: `66c4223`（ブランチ `feat/windows-tsf-port` / CI Run [`46779352584`](https://github.com/kuwafu/mokz/actions/runs/46779352584)）
+> **現行ステータス（`v2.2.3` 時点）**: **Out-of-Process 構成・IPC v4・`mokz_settings.exe`・通知領域トレイアイコン・ZIP + `install.bat`/`install.ps1` 配布方式を実装済み**
+>
+> （以下 §2〜§3 の一部は Phase 0〜2 完了時点の検証スナップショットです。最新仕様は §1.4・§4・§5 および [IME_SPEC_NEXT.md](IME_SPEC_NEXT.md) を参照してください。）
 
 本ドキュメントは、`fcitx5-mokz` を Linux (Fcitx5) のビルド・動作互換性を維持したまま Windows (TSF) へ移植するための確定設計方針、Phase 0〜2 完了内容・CI 検証結果、Windows 実機セットアップ＆検証手順、および Phase 3 ロードマップをまとめた引き継ぎ資料です。
 
@@ -24,7 +25,8 @@
   - **Loader Lock 回避要件（厳守）**: `DllMain` では `g_hInst` 保存と `DisableThreadLibraryCalls` のみを行い、IPC 接続・COM 初期化・スレッド生成・ファイル I/O・Direct2D 初期化などの重たい処理を一切実行しない。すべて `ITfTextInputProcessorEx::ActivateEx` 以降へ遅延させる。
 
 ### 1.3 辞書・モデルバイナリ互換
-- 既存バイナリ（`dict.bin` 61.3 MB / `kenlm.binary` 9.6 MB / `reranker.bin` 513 KB、計約 71.5 MB）は固定幅リトルエンディアン構造のため、再ビルド不要で Windows へそのまま流用する（`connection.bin` は実行時未使用）。
+- ベース辞書バイナリ（`dict.bin` / `kenlm.binary` / `reranker.bin`）は固定幅リトルエンディアン構造のため、Linux 版と同一ファイルを Windows へ流用する（`connection.bin` は実行時未使用だが、配布ディレクトリに存在する場合は同梱可能）。
+- v2 追加アセット（`en_dict.bin` / `bio_tagger.bin` / `reranker_v2.bin`、`dict_tools/` 同梱）は Stage 1 / Stage 2 で利用され、`reranker_v2.bin` 不在時は 2 層 INT8 GRU（`GruV1`）へフォールバックする。
 
 ### 1.4 Named Pipe IPC バイナリ規約＆セキュリティ設計
 
@@ -33,26 +35,32 @@
 - サーバー単一インスタンス Mutex: `Local\mokz-server-mutex-v1-<UserSidHash>`
 - サーバー起動完了通知 Event: `Local\mokz-server-ready-v1-<UserSidHash>`
 
+※ オブジェクト名サフィックスは互換維持のため `v1` のままですが、フレームヘッダの `protocol_version` は現行 **`4`** です（[protocol.hpp](../frontends/windows/ipc/include/mokz/ipc/protocol.hpp)）。
+
 #### AppContainer 対応 SDDL ACL ＋ 二段認証
 - 初回パイプ作成時に **`FILE_FLAG_FIRST_PIPE_INSTANCE`**（パイプハイジャック防止）、全インスタンスに **`PIPE_REJECT_REMOTE_CLIENTS`**・**`FILE_FLAG_OVERLAPPED`** を必須指定。
-- SDDL 文字列:
+- Named Pipe 用 SDDL 文字列（[pipe_names.hpp](../frontends/windows/ipc/include/mokz/ipc/pipe_names.hpp)）:
   ```text
-  D:P(A;;GA;;;<ServerUserSID>)(A;;0x0012019B;;;AC)(A;;0x0012019B;;;S-1-15-2-2)S:(ML;;NW;;;LW)
+  O:<ServerUserSID>D:P(A;;GA;;;<ServerUserSID>)(A;;0x0012019B;;;AC)(A;;0x0012019B;;;S-1-15-2-2)S:(ML;;NW;;;ME)
   ```
+  - `O:<ServerUserSID>`: 明示的 Owner により、昇格（High IL）起動時でも Owner SID が User SID と一致するようにする。
   - `D:P`: Protected DACL（継承遮断）。
   - 権限マスク **`0x0012019B`**（`FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_EA | FILE_WRITE_EA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE`）を `AC` (`ALL APPLICATION PACKAGES`, `S-1-15-2-1`) および `S-1-15-2-2` (`ALL RESTRICTED APPLICATION PACKAGES`, Win11 LPAC) へ付与。**`FILE_CREATE_PIPE_INSTANCE (0x0004)` を明示除外**し、AppContainer 側からのパイプインスタンス乗っ取りを防止。
-  - `S:(ML;;NW;;;LW)`: オブジェクト整合性レベルを Low (`LW`) に設定し、Low IL / AppContainer からの書き込みを許可しつつ Untrusted IL を遮断。
+  - `S:(ML;;NW;;;ME)`: オブジェクト整合性レベルを Medium (`ME`) に設定し、Low IL / AppContainer からの偽装作成を拒否しつつ、DACL 上許可済みの正規 AppContainer / LPAC クライアント接続を許可する。
 - **サーバー側二段認証**: クライアントは `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` で接続し、サーバーは接続直後に `ImpersonateNamedPipeClient` → `OpenThreadToken` → `RevertToSelf` で `TokenUser`（User SID）と `TokenSessionId` がサーバー自身と完全一致することを検証する（High IL 昇格アプリに対しても `ACCESS_DENIED` なく本人確認可能）。
 
 #### バイナリフレーミング＆フェイルセーフ
 - x86 DLL ↔ x64 Server 間の ABI 差を吸収するため、生構造体の `memcpy` を禁止し、固定幅リトルエンディアンの明示的 `BinaryWriter` / `BinaryReader` を用いる。文字列は全フィールド UTF-8（TSF 境界でのみ UTF-8 ↔ UTF-16 変換）。
-- **固定フレームヘッダ（24 bytes）**:
-  - `magic (u32 = 0x5A4B4F4D 'MOKZ')` / `protocol_version (u16 = 1)` / `msg_type (u16)` / `flags (u32)` / `payload_size (u32, 上限 256 KiB)` / `request_id (u64)`
+- **固定フレームヘッダ（24 bytes、現行 IPC v4）**:
+  - `magic (u32 = 0x5A4B4F4D 'MOKZ')` / `protocol_version (u16 = 4)` / `msg_type (u16)` / `flags (u32)` / `payload_size (u32, 上限 256 KiB)` / `request_id (u64)`
+  - 旧 `v1`〜`v3` や未来バージョンとの混在時は `HeaderError::VersionMismatch` でペイロード読取前に安全切断し、直接入力パススルーへフォールバックする。
 - **メッセージ種別**: `PING`/`PONG`, `CREATE_SESSION`, `DESTROY_SESSION`, `TEST_KEY_EVENT`, `KEY_EVENT`, `SELECT_CANDIDATE`, `COMMIT_ACTION`, `SESSION_STATE_RESP`, `SHUTDOWN_SERVER`。
-- **応答形式**: 状態ズレ防止のため毎回 `SessionOutput` の完全スナップショットを返却。
-- **TSF 2 段階キー通知最適化**: DLL 側に最小ミラーフラグ（`has_composition`, `mode`, `candidate_visible`, `ime_open`）をキャッシュし、非対象キーは `OnTestKeyDown` で IPC なし即通過（`pfEaten = FALSE`）、対象キーのみ `OnKeyDown` で 1 往復 RPC。
+- **応答形式**: 状態ズレ防止のため毎回 `SessionSnapshot` の完全スナップショットを返却。IPC v4 では `CandidateList::gridCols`（グリッド表示列数、上限 `16`）・`SessionSnapshot::canUndoLastCommit`・`UndoCommitRequest`（`active` / `utf8Chars` / `utf16Units` / `expectedText`）を含む。
+- **境界値**: `kMaxTextBytes = 64 KiB`、`kMaxClientNameBytes = 256 B`、`kMaxPreeditSegments = 256`、`kMaxCandidates = 1024`、`kMaxCandidatePageSize = 64`、`kMaxCandidateGridCols = 16`。
+- **Status**: `Ok` / `MalformedRequest` / `UnknownSession` / `SessionLimitExceeded` / `UnsupportedMessage` / `ServerShuttingDown` / `InternalError` / `ResponseTooLarge` / `PermissionDenied`。
+- **TSF 2 段階キー通知最適化**: DLL 側に最小ミラーフラグ（`has_composition`, `mode`, `candidate_visible`, `ime_open`, `canUndoLastCommit` 等）をキャッシュし、非対象キーは `OnTestKeyDown` で IPC なし即通過（`pfEaten = FALSE`）、対象キーのみ `OnKeyDown` で 1 往復 RPC。
 - **厳格タイムアウト＆サーキットブレーカー**: クライアントはすべて `FILE_FLAG_OVERLAPPED` + `WaitForSingleObject`（接続 100 ms / RPC 150 ms）。タイムアウト時は `CancelIoEx` + `GetOverlappedResult(..., TRUE)` で未完了 I/O を回収後に切断し、進行中 Composition を安全に閉じて `DISCONNECTED`（直接入力パススルー）へ遷移。ホストアプリ UI スレッドを絶対に凍結させない。
-- **サーバー起動**: 標準運用はログオン時タスク（Medium IL）常駐。Medium IL アプリからのパイプ不在時のみ信頼済みレジストリ絶対パスから指数バックオフ付きで起動（AppContainer 内では `CreateProcessW` を行わず再接続のみ）。
+- **サーバー起動**: 標準運用はサインイン時（`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run` の `MokzServer`）常駐。Medium IL アプリからのパイプ不在時のみ信頼済みレジストリ絶対パス（`HKLM\SOFTWARE\Mokz\ServerPath`）から指数バックオフ付きで起動（AppContainer 内では `CreateProcessW` を行わず再接続のみ）。
 
 ---
 
@@ -171,11 +179,11 @@ tests/
 ### 3.2 実装した設計上の要点
 
 1. **IPC フレーム＆シリアライズ（`mokz_ipc`）**:
-   - 24 byte 固定リトルエンディアンヘッダ（`magic = 0x5A4B4F4D 'MOKZ'`, `version = 1`, `msg_type`, `flags`, `payload_size <= 256 KiB`, `request_id`）と `BinaryWriter` / `BinaryReader` により、x86 TSF DLL ↔ x64 `mokz_server.exe` 間の構造体パディング・ポインタ幅差異を完全に排除。
+   - 現行は 24 byte 固定リトルエンディアンヘッダ（`magic = 0x5A4B4F4D 'MOKZ'`, `version = 4`（Phase 1 初期は `1`）, `msg_type`, `flags`, `payload_size <= 256 KiB`, `request_id`）と `BinaryWriter` / `BinaryReader` により、x86 TSF DLL ↔ x64 `mokz_server.exe` 間の構造体パディング・ポインタ幅差異を完全に排除。
    - 文字列はすべて UTF-8 厳格検証を行い、応答は常に `SessionSnapshot` の完全スナップショットを返却。サーバー側で上限超過時は候補数を安全に切り詰めて `ResponseTooLarge` フォールバックを実装。
 2. **AppContainer 対応 SDDL ＆ サーバー側二段認証**:
    - サーバー初回インスタンスは `FILE_FLAG_FIRST_PIPE_INSTANCE` + `PIPE_REJECT_REMOTE_CLIENTS` + `FILE_FLAG_OVERLAPPED` で作成。
-   - SDDL `D:P(A;;GA;;;<ServerUserSID>)(A;;0x0012019B;;;AC)(A;;0x0012019B;;;S-1-15-2-2)S:(ML;;NW;;;LW)` を適用し、`AC` / `S-1-15-2-2`（LPAC）から `FILE_CREATE_PIPE_INSTANCE (0x0004)` を明示除外。
+   - 現行 SDDL は `O:<ServerUserSID>D:P(A;;GA;;;<ServerUserSID>)(A;;0x0012019B;;;AC)(A;;0x0012019B;;;S-1-15-2-2)S:(ML;;NW;;;ME)` を適用し、`AC` / `S-1-15-2-2`（LPAC）から `FILE_CREATE_PIPE_INSTANCE (0x0004)` を明示除外（Phase 1 初期の `S:(ML;;NW;;;LW)` から強化済み）。
    - クライアントは `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` で接続し、サーバーは `ImpersonateNamedPipeClient` → `OpenThreadToken(OpenAsSelf=TRUE)` → `RevertToSelf` で `TokenUser` (`EqualSid`) と `TokenSessionId` の一致を検証。
 3. **`OnTestKeyDown` ローカルミラーキャッシュ（`key_translator.cpp`）**:
    - DLL 側に最小状態 `LocalMirrorState`（`imeOpen`, `hasComposition`, `mode`, `candidateVisible`）をキャッシュ。
@@ -200,6 +208,8 @@ tests/
 ---
 
 ## 4. Windows 実機セットアップ＆検証手順
+
+一般利用者向けには、GitHub Releases から `mokz-v<VERSION>-windows-x64.zip` を展開して `install.bat`（実体は `bin\install.ps1`、管理者昇格・原子差し替え・ロールバック・`regsvr32` 登録・スタートメニュー「Mokz 設定」作成・`mokz_server.exe` 起動を実行）を使うのが標準手順です。以下は開発者向けのソースビルド・手動検証手順です。
 
 Visual Studio 2022（C++ デスクトップ開発ワークロード + CMake）をインストールした Windows 10 / 11 (x64) 実機でのセットアップおよび動作確認手順です。
 
@@ -234,12 +244,15 @@ ctest --preset win-x86-tsf-release -V
 
 主な生成物パス（プリセット使用時）:
 - サーバー (x64): `build\win-x64\frontends\windows\server\Release\mokz_server.exe`
+- 設定 UI (x64): `build\win-x64\frontends\windows\settings\Release\mokz_settings.exe`（`MOKZ_BUILD_WIN_SETTINGS=ON` が既定）
+- 設定 CLI (x64): `build\win-x64\cli\Release\mokz.exe`
 - CLI テストクライアント (x64): `build\win-x64\frontends\windows\cli\Release\mokz_ipc_cli.exe`
 - CLI テストクライアント (x86): `build\win-x86\frontends\windows\cli\Release\mokz_ipc_cli.exe`
+- ベンチマーク CLI (x64): `build\win-x64\frontends\windows\bench\Release\mokz_bench.exe`
 - TSF TIP DLL (x64): `build\win-x64\frontends\windows\tsf\Release\mokz_tsf_x64.dll`
 - TSF TIP DLL (x86): `build\win-x86\frontends\windows\tsf\Release\mokz_tsf_x86.dll`
 
-### 4.2 辞書・モデルバイナリの配置先仕様と取得コマンド
+### 4.2 辞書・モデル・設定ファイルの配置先仕様と環境変数
 
 `mokz_server.exe` は起動時に `dict.bin`, `kenlm.binary`, `reranker.bin` の 3 ファイルが揃っているディレクトリを以下の優先順で探索します（見つからない場合は辞書なしの degraded mode で起動し、`%LOCALAPPDATA%\Mokz\logs\mokz_server.log` に警告を記録します）。
 
@@ -248,6 +261,38 @@ ctest --preset win-x86-tsf-release -V
 3. 実行ファイル隣接 `<exe_dir>\data\` および `<exe_dir>\`
 4. `%ProgramData%\Mokz\data\`（例: `C:\ProgramData\Mokz\data\`）および `%ProgramData%\Mokz\`
 5. `<user_data_dir>\data\`（既定: `%LOCALAPPDATA%\Mokz\data\`）
+
+#### 環境変数オーバーライドの役割整理
+| 環境変数 | 対象 | 役割 |
+| --- | --- | --- |
+| `MOKZ_CONFIG_PATH` | 共通（`mokz_config` / `mokz_server.exe` / `mokz` CLI） | `config.ini` の配置パスを最優先で上書き（テスト・診断用）。 |
+| `MOKZ_DATA_DIR` | 共通（`mokz_server.exe` / Fcitx5 / IBus） | 辞書・モデルディレクトリの探索先を上書き（`mokz_server.exe` では `--data-dir` の次点）。 |
+| `MOKZ_USER_DATA_DIR` | Linux IBus 専用 | `ibus-engine-mokz` のユーザーデータディレクトリを上書き（Windows `mokz_server.exe` では `--user-data-dir` を使用）。 |
+
+#### `mokz_server.exe` の主なコマンドラインオプションと通知領域トレイアイコン
+- オプション（[win_main.cpp](../frontends/windows/server/src/win_main.cpp)）: `--data-dir` / `--user-data-dir` / `--log-dir` / `--pipe-name` / `--idle-ttl-sec`（既定 `1800`）/ `--history-flush-sec`（既定 `5`）/ `--debug-log`
+- 通知領域トレイアイコン（[tray_icon.cpp](../frontends/windows/server/src/tray_icon.cpp)）:
+  - ダブルクリック: 同一ディレクトリの `mokz_settings.exe` を起動。
+  - 右クリックメニュー: 「設定...」「設定・辞書フォルダを開く」「user_dict.tsv を開く」（誤操作による IME 停止を防ぐため、サーバー終了項目は意図的に非配置）。
+- 設定 UI: 別プロセスの軽量 Win32 GUI `mokz_settings.exe`（TSF DLL 非同梱、スタートメニュー「Mokz 設定」・通知領域アイコン・直接起動対応）。互換・初回ウィザード用途として `configure.bat` / `configure.ps1` および `mokz.exe config` も同梱。
+
+#### ユーザーデータディレクトリ（`%LOCALAPPDATA%\Mokz\`）内の主なファイル
+- `config.ini`（設定正本） / `user_dict.tsv`（手動ユーザー辞書） / `user_history.dat`・`user_history.dat.decay`（学習履歴）/ `logs\mokz_server.log`（JSON Lines ログ）
+
+### 4.2.1 `mokz_bench.exe` による計測
+
+```powershell
+# 既定の探索先は C:\Program Files\Mokz\data、iterations=1000、warmup=20
+.\build\win-x64\frontends\windows\bench\Release\mokz_bench.exe `
+  --data-dir "C:\Program Files\Mokz\data" `
+  --iterations 1000 `
+  --warmup 20
+```
+
+- `--data-dir <path>`: モデルディレクトリを指定（既定 `C:\Program Files\Mokz\data`）。
+- `--iterations <n>`: 計測回数（既定 `1000`、最小 `1`）。
+- `--warmup <n>`: ウォームアップ回数（既定 `20`、最小 `0`）。
+- `--skip-ipc`: 変換エンジン単体のみ計測し、`mokz_server.exe` 経由の Named Pipe E2E 計測を省略する。
 
 サーバー実行ファイル隣接の `data\` へ直接配置する例（PowerShell）:
 
@@ -332,15 +377,19 @@ C:\Windows\SysWOW64\regsvr32.exe /u .\build\win-x86\frontends\windows\tsf\Releas
   - `regsvr32` 登録後に Windows 言語バーへ「Mokz Japanese IME」が表示され、半角/全角・Alt+` で ON/OFF 切替できること。
   - 64bit / 32bit デスクトップアプリ（メモ帳・Chrome/Edge・VS Code・PowerShell 等）でローマ字入力→変換→候補ウィンドウ選択→確定・学習、フォーカス移動確定、サーバー強制終了時のフォールバックが破綻なく動作すること。
 
-### Phase 3: AppContainer 実機検証・Direct2D UI 仕上げ・インストーラー整備（次のマイルストーン）
+### Phase 3: 配布・UI 仕上げ・AppContainer 実機検証（現行状態）
 
-- **詳細タスク**
-  1. **AppContainer / 昇格アプリ実機検証**: Win11 標準メモ帳（MSIX）・検索ボックス・設定（UWP）・Edge（LPAC）・管理者権限 PowerShell での入力・パイプ接続・候補ウィンドウ Z オーダー検証。ログオン時自動起動タスク整備。
-  2. **Direct2D / DirectWrite UI 仕上げ**: Per-Monitor DPI v2 対応、ライト／ダークテーマ追従（`AppsUseLightTheme`）、Win11 角丸（`DWMWA_WINDOW_CORNER_PREFERENCE`）、`D2DERR_RECREATE_TARGET` 復旧。
-  3. **インストーラー整備**: WiX Toolset v4 (`.msi`) による辞書（約 71.5 MB）＋ x64/x86 DLL ＋ サーバー一括導入・`SHUTDOWN_SERVER` 事前停止による安全アップグレード・クリーンアンインストール。
+- **実装済みの項目**:
+  1. **配布・導入基盤**: ZIP（`mokz-v<VERSION>-windows-x64.zip`、`packaging/windows/package.ps1`）＋ `install.bat` / `install.ps1` / `uninstall.bat` / `uninstall.ps1` による導入・更新（サーバー停止・原子差し替え・ロールバック・`regsvr32` x64/x86 登録・`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run` 登録・スタートメニュー「Mokz 設定」作成・`AppContainer` 向け `icacls` RX 権限付与）。
+  2. **設定 UI・トレイアイコン**: 軽量 Win32 GUI `mokz_settings.exe`（TSF DLL 非同梱）と `mokz_server.exe` 通知領域アイコン（`tray_icon.cpp`）、および互換・初回ウィザード用 `configure.bat` / `configure.ps1`・`mokz.exe config`。
+  3. **候補ウィンドウ テーマ・DPI 対応（GDI）**: `candidate_window.cpp` で `AppsUseLightTheme` によるライト／ダーク／ハイコントラスト配色切替および DPI スケーリングを実装済み（Direct2D / DirectWrite 移行は未着手）。
+- **今後の継続検証・検討項目**:
+  1. **AppContainer / 昇格アプリ実機検証**: Win11 標準メモ帳（MSIX）・検索ボックス・設定（UWP）・Edge（LPAC）・管理者権限 PowerShell での入力・パイプ接続・候補ウィンドウ Z オーダー検証。
+  2. **Direct2D / DirectWrite 移行（任意）**: 現行 GDI ダブルバッファから移行する場合に `D2DERR_RECREATE_TARGET` 復旧・角丸（`DWMWA_WINDOW_CORNER_PREFERENCE`）等を検討。
+  3. **WiX `.msi` 化（将来候補・未実装）**: 現行は ZIP + `install.bat` / `install.ps1` 方式を正とする。
 
 - **完了条件（DoD）**
   - 64bit Win32 / 32bit Win32 / Win11 AppContainer（新メモ帳・設定・検索・Edge）/ 管理者権限アプリの 4 カテゴリすべてで日本語入力・候補表示・確定・学習保存が安定動作する。
   - 異 DPI（例: 100% + 175%）混在マルチモニタ環境で候補ウィンドウの位置ズレ・ぼやけ・見切れが発生しない。
-  - `.msi` での新規インストール → 利用 → 上書きアップグレード → アンインストール（残骸なし）が一貫して成功する。
-  - 最終時点で Linux (Fcitx5) のビルド・全テストがグリーンを維持している。
+  - 現行 ZIP + `install.bat` / `uninstall.bat` での新規インストール → 利用 → 上書き更新 → アンインストール（残骸なし）が一貫して成功する。
+  - 最終時点で Linux (Fcitx5 / IBus) のビルド・全テストがグリーンを維持している。

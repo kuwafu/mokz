@@ -17,11 +17,40 @@
 
 ## 1. 設定ファイル仕様（`config.ini`）
 
-### 1.1 配置パス
+### 1.1 配置パス・環境変数オーバーライド
 - **Windows**: `%LOCALAPPDATA%\Mokz\config.ini`
 - **Linux**: `${XDG_CONFIG_HOME:-$HOME/.config}/mokz/config.ini`
 - 辞書ファイル・学習履歴は既存のデータディレクトリ（Windows: `%LOCALAPPDATA%\Mokz\`、Linux: `$HOME/.local/share/fcitx5/mokz`）に配置し、`config.ini` とは関心を分離する。
-- 手動ユーザー辞書は既存データディレクトリ直下の `user_dict.tsv`（Windows: `%LOCALAPPDATA%\Mokz\user_dict.tsv`、Linux: `$HOME/.local/share/fcitx5/mokz/user_dict.tsv`）を使用する（UTF-8 TSV: `読み\t表記\t品詞`、`#` コメント・空行無視、品詞省略時は一般名詞 `1851`、主要カテゴリ→Mozc 品詞 ID の固定マップ）。
+- **学習履歴ファイル名**: データディレクトリ直下の `user_history.dat` / `user_history.dat.decay`（`core/include/mokz/storage/history_manager.hpp`）。
+- **環境変数オーバーライド**:
+  - `MOKZ_CONFIG_PATH`: `config.ini` のパスを最優先で上書きする（`core/src/config/mokz_config.cpp`・`frontends/windows/server/src/win_main.cpp`）。
+  - `MOKZ_DATA_DIR`: 辞書・言語モデルディレクトリの探索先を上書きする（Fcitx5・IBus・Windows `mokz_server.exe`）。Windows `mokz_server.exe` では `--data-dir` の次点。
+  - `MOKZ_USER_DATA_DIR`: Linux IBus（`frontends/ibus/key_translator.cpp`）のユーザーデータディレクトリを上書きする（Windows `mokz_server.exe` は `--user-data-dir` を使用）。
+
+### 1.1.1 手動ユーザー辞書仕様（`user_dict.tsv`）
+- 配置先: 各 OS のユーザーデータディレクトリ直下の `user_dict.tsv`（Windows: `%LOCALAPPDATA%\Mokz\user_dict.tsv`、Linux: `$HOME/.local/share/fcitx5/mokz/user_dict.tsv`）。
+- 形式: **UTF-8（BOM 任意）**、タブ区切り `読み\t表記\t品詞`（`#` コメント行と空行は無視）。
+- 上限（`core/src/storage/user_dict.cpp` / `core/include/mokz/storage/user_dict.hpp`）:
+  - ファイルサイズ上限: **2 MiB**（`kMaxFileBytes = 2u * 1024u * 1024u`）。超過時はファイル全体を読み込まずスキップし警告を出す。
+  - エントリ件数上限: **20,000 件**（`kMaxEntries = 20000u`）。上限到達時点で読み込みを打ち切り警告を出す。
+- スキップ・警告対象（1 行警告を出して継続）:
+  - 非通常ファイル / シンボリックリンク、サイズ検査・オープン・読込失敗
+  - NUL バイトを含む行、不正 UTF-8 を含む行
+  - タブ区切り欠落、4 列以上、読みまたは表記が空／ASCII 空白のみ
+  - 重複エントリ（同一 `読み`・`表記` ペア）
+- 品詞列を省略した場合、または未知・未検証カテゴリ（`副詞`・`感動詞`・`組織` 等）の場合は **`1851`（名詞,一般）へフォールバック**し、未知カテゴリ時は 1 行警告を出す（リポジトリ内で検証済みの Mozc `id.def` 品詞 ID のみ固定マップ）。
+
+| 指定できるカテゴリ名（`user_dict.cpp` 照合済み） | Mozc 品詞 ID |
+| --- | --- |
+| `名詞` / `一般名詞` / `名詞,一般`（省略時の既定） | `1851` |
+| `サ変名詞` / `サ変` / `名詞,サ変接続` | `1841` |
+| `固有名詞` / `名詞,固有名詞,一般` | `1920` |
+| `人名` / `名詞,固有名詞,人名,一般` | `1921` |
+| `名` / `名詞,固有名詞,人名,名` | `1922` |
+| `姓` / `名詞,固有名詞,人名,姓` | `1923` |
+| `地名` / `地域` / `名詞,固有名詞,地域,一般` | `1924` |
+| `接尾人名` / `名詞,接尾,人名` | `1999` |
+| `数` / `数詞` / `名詞,数` | `2044` |
 
 ### 1.2 スキーマ（最小構成）
 
@@ -44,7 +73,7 @@
   - `commit_on_segment_move`: `false`
 - **OFF 時の挙動（ファイル非破壊）**:
   - `user_dict = false`: ユーザー辞書ファイルは削除せず、読み込み・適用をメモリ上でスキップする。
-  - `learning = false`: 既存学習ファイルは削除せず、**読み込み・書き込み（確定時更新）を両方カット**し、素の辞書＋言語モデルのみで動作する。
+  - `learning = false`: 既存学習ファイル（`user_history.dat` / `user_history.dat.decay`）は削除せず、**読み込み・書き込み（確定時更新）・履歴パージをカット**し、素の辞書＋言語モデルのみで動作する。
 - **反映タイミング**: 設定ファイル変更後、再インストールや DLL 再登録なしで反映する（`EngineRuntime::reloadConfigAndUserDictIfChanged()` により、変換ホットパス外で `mtime` / サイズ変化を軽量検知して再読込する。Windows `mokz_server` は保守タイマー／`CreateSession` 時、Linux `fcitx5` は `activate()` 時、Linux `ibus` は初期化／`focus_in()`／`enable()` 時。進行中の未確定入力を壊さないよう、プロファイル切替はアイドル時へ遅延適用する）。
 
 ## 2. CLI / 初回ウィザード / 設定 UI 仕様
@@ -70,10 +99,14 @@
 - **Linux（`.deb` / Arch 等）**:
   - パッケージのインストールスクリプト（`postinst` 等）は完全非対話で既定値を配置する。
   - 導入後メッセージと README で `mokz config` を案内する。
-  - GUI 派向け拡張（任意・後段）として `FCITX_CONFIGURATION` で `fcitx5-configtool` / KDE Plasma 設定から同じ 3 項目を編集可能にする。
+  - `fcitx5-configtool` 連携は `packaging/conf/addon/mokz.conf`（`Configurable=True`・`FCITX_CONFIGURATION`）側が実装済み。`packaging/conf/inputmethod/mokz.conf` は `Configurable=False` のまま（入力メソッドタブへの統合は未着手）。
+  - IBus エンジン定義（`frontends/ibus/mokz.xml.in` / `frontends/ibus/main.cpp`）は `<layout>default</layout>`・`<language>ja</language>` を出力する。
+  - Debian / Ubuntu `.deb` の再生成コマンド（`packaging/deb/build-deb.sh`）:
+    - `./packaging/deb/build-deb.sh --archive /path/to/mokz-v<VERSION>-x86_64.tar.gz`
+    - `./packaging/deb/build-deb.sh --from-build --build-dir ./build --data-dir /usr/share/fcitx5/mokz`
 - **Windows（TSF）**:
-  - 初回ウィザードは既存 `install.ps1` を活かす `PowerShell + WinForms` 1 画面（将来的に Inno Setup / NSIS の 1 ページ）で 3 項目を選んで `mokz config --profile ...` を呼ぶ。
-  - 後からの設定画面も薄いネイティブ画面（WinForms、`csc.exe /target:winexe` 小 EXE、または Win32 `DialogBox` 別 EXE）で 3 項目＋「設定・辞書フォルダを開く」ボタンのみ提供する。TSF DLL には UI を同梱しない。
+  - 設定 UI の正本は別プロセスの軽量 Win32 GUI `mokz_settings.exe`（スタートメニュー「Mokz 設定」・通知領域の `mokz_server.exe` アイコンから起動、TSF DLL 非同梱）。
+  - 初回ウィザード・互換用途として `packaging/windows/configure.ps1` / `configure.bat`（`PowerShell + WinForms`、`install.ps1 -NoWizard` 対応）も同梱する。
 
 ## 3. 状態機械仕様（`MokzSession`）
 
@@ -218,7 +251,7 @@
 `MokzSession` の公開 API は純粋なコマンド結果（副作用命令）のみを返す。
 
 - `commit_text`: アプリへ確定出力する文字列（空でなければ確定＋`learning = true` 時のみ学習記録）。
-- `preedit_segments`: 未確定文節列と各属性（`β` / `γ` ではフォーカス文節を `Highlight`・他文節を `Underline`。`ε` では全セグメントを `Underline` とし、IPC v3 非変更のまま `mode == SEGMENT_EDITING && segIdx == activeSegmentIndex` を編集対象として識別する。Windows TSF は編集対象を点線入力下線 `TF_LS_DOT` / `atomInput_`、左右の非編集文節を細実線 `TF_LS_SOLID` / `atomConverted_` で描画し、Fcitx5 / IBus は非強調の下線で描画する）。
+- `preedit_segments`: 未確定文節列と各属性（`β` / `γ` ではフォーカス文節を `Highlight`・他文節を `Underline`。`ε` では全セグメントを `Underline` とし、IPC v4 でも `ImeMode::SegmentEditing = 3` を維持して `mode == SEGMENT_EDITING && segIdx == activeSegmentIndex` を編集対象として識別する。Windows TSF は編集対象を点線入力下線 `TF_LS_DOT` / `atomInput_`、左右の非編集文節を細実線 `TF_LS_SOLID` / `atomConverted_` で描画し、Fcitx5 / IBus は非強調の下線で描画する）。
 - `caret_pos`: 表示キャレット位置（`α` / `ε` は実編集位置（`ε` の `pending` ローマ字含む）。`β` / `γ` は全フロントエンド統一でコンポジション全体の右端）。
 - `popup_visible`: `state == γ` をそのまま反映。
 - `candidates` / `selected_candidate_index`: `γ` 時のみ有効値、`γ` 以外は空 / `0`。
@@ -229,7 +262,7 @@ TSF / Fcitx5 アダプタは「部分確定時に一部アプリでチラつく�
 
 1. **`mozc` で `ε` 到達不能**: `β` / `γ` の全キー入力で `state != ε`。
 2. **`γ` 通過後の遷移無傷**: `α → Space(β) → Space(γ) → →`（両プロファイル、`commit_on_segment_move = false / true` の全組み合わせ）で残留フラグにより確定や移動が壊れないこと。
-3. **`commit_on_segment_move = true` 片道確定（予約・Phase 5 候補 / 現時点では未接続）**: 先頭・中間文節のそれぞれで候補変更後に `Enter` 無しで `→` を叩き、選択候補が `commit_text` へ吐かれて次文節が `index 0` になること、`←` が no-op であること、`Esc` で確定済み分が消えないこと（Phase 5 着手時に有効化）。
+3. **`commit_on_segment_move = true` 片道確定（実装済み / §3.4）**: 先頭・中間文節で `→` を叩いたとき、`β` および `γ`（`gridCols == 1`）では先頭文節が `commit_text` へ出力されて次文節が `index 0` になり、`←` は no-op となること。`γ`（`gridCols >= 2`）では端列でも誤確定・離脱せずグリッド内列移動を継続すること（`tests/test_phase3_msime_and_user_dict.cpp`・`tests/test_phase4_hot_reload.cpp` で検証）。
 4. **`msime` `ε` 0 文字化（案2）**:
    - `editingSegment` を `BS` で空にしても `ε` に留まり、追加 `BS` で右文節が削れないこと。
    - 空のまま新文字を打てば同位置で再構成・`Space` で再変換できること。
@@ -245,5 +278,5 @@ TSF / Fcitx5 アダプタは「部分確定時に一部アプリでチラつく�
 1. **Phase 1**: `config.ini` パーサー＋`mokz config` CLI＋`tests` のテストハーネス整備。
 2. **Phase 2**: `MokzSession` を `(State, Key) -> Command` テーブル駆動へ刷新し、`mozc` プロファイル（5状態）を先行開通させて `γ` 関連の遷移バグを根治。
 3. **Phase 3**: `msime` プロファイル（`kMsImeTable` 差分・`ε` §3.3 の 0 文字待機脱出。当時の `fixedPrefix` `←` 展開は `8f975ab` で削除済み）、`γ + →/←` の `γ` 維持追従、`user_dict.tsv` ローダーを実装。
-4. **Phase 4（完了）**: 各フロント起動時の `loadAndApplyConfigFile()` / `loadUserDictFile()` 明示接続（`win_main.cpp` / `mokz_addon.cpp` / `ibus_mokz_engine.cpp`）、IPC v3 非変更のまま低頻度 `mtime`/サイズ検知リロード（`EngineRuntime::reloadConfigAndUserDictIfChanged()`・`SessionManager::syncIdleSessionProfiles()`）、全配布スクリプト／CI への `mokz` / `mokz.exe` 同梱、Windows 薄い WinForms 設定 UI（`packaging/windows/configure.ps1` / `configure.bat`・`install.ps1 -NoWizard`）、`README.md` 導線を実装。
-5. **Phase 5（候補・保留）**: 必要性が実機で確認された場合に限り、`commit_on_segment_move = true`（§3.4）、`fcitx5-configtool`（`FCITX_CONFIGURATION`）連携、未検証品詞 ID 拡充を検討・実装する。
+4. **Phase 4（完了）**: 各フロント起動時の `loadAndApplyConfigFile()` / `loadUserDictFile()` 明示接続（`win_main.cpp` / `mokz_addon.cpp` / `ibus_mokz_engine.cpp`）、低頻度 `mtime`/サイズ検知リロード（`EngineRuntime::reloadConfigAndUserDictIfChanged()`・`SessionManager::syncIdleSessionProfiles()`）、全配布スクリプト／CI への `mokz` / `mokz.exe` 同梱、Windows 薄い WinForms 設定 UI（`packaging/windows/configure.ps1` / `configure.bat`・`install.ps1 -NoWizard`）を実装。その後、`commit_on_segment_move = true`（§3.4）、IPC v4（`CandidateList::gridCols`・`UndoCommitRequest` / `canUndoLastCommit`）、Win32 設定 UI `mokz_settings.exe`、および `mokz_server.exe` 通知領域トレイアイコンを追加済み。
+5. **Phase 5（候補・未実装）**: `fcitx5-configtool` の `inputmethod/mokz.conf` タブ統合（`addon/mokz.conf` 側 `FCITX_CONFIGURATION` は実装済み）、未検証品詞 ID 拡充（`副詞`・`感動詞`・`組織` 等は現行 `1851` フォールバック）。
