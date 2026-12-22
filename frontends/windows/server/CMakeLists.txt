@@ -48,6 +48,7 @@ if(MOKZ_BUILD_WIN_SERVER)
 
     add_executable(mokz_server WIN32
         src/win_main.cpp
+        src/tray_icon.cpp
     )
 
     target_link_libraries(mokz_server PRIVATE

@@ -18,6 +18,7 @@
 #include "mokz/server/server_dispatcher.hpp"
 #include "mokz/server/session_manager.hpp"
 #include "mokz/server/structured_logger.hpp"
+#include "tray_icon.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -199,6 +200,7 @@ struct ServerWindowContext {
     mokz::server::SessionManager*   sessions        = nullptr;
     mokz::server::ServerDispatcher* dispatcher      = nullptr;
     mokz::ipc::PipeServer*          pipeServer      = nullptr;
+    mokz::server::TrayIcon*         trayIcon        = nullptr;
     HANDLE                          readyEvent      = nullptr;
     std::chrono::milliseconds       historyDebounce{5000};
     int                             tickCounter     = 0;
@@ -215,6 +217,9 @@ struct ServerWindowContext {
         }
         if (readyEvent != nullptr) {
             ::ResetEvent(readyEvent);
+        }
+        if (trayIcon != nullptr) {
+            trayIcon->remove();
         }
         if (dispatcher != nullptr) {
             dispatcher->markShuttingDown();
@@ -234,12 +239,26 @@ struct ServerWindowContext {
 LRESULT CALLBACK serverWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto* ctx = reinterpret_cast<ServerWindowContext*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 
+    if (ctx != nullptr && ctx->trayIcon != nullptr) {
+        const UINT tbCreated = ctx->trayIcon->taskbarCreatedMessage();
+        if (tbCreated != 0u && msg == tbCreated) {
+            ctx->trayIcon->recreate();
+            return 0;
+        }
+    }
+
     switch (msg) {
     case WM_NCCREATE: {
         const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
         ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
         return TRUE;
     }
+
+    case mokz::server::TrayIcon::kCallbackMessage:
+        if (ctx != nullptr && ctx->trayIcon != nullptr) {
+            ctx->trayIcon->handleCallbackMessage(wParam, lParam);
+        }
+        return 0;
 
     case WM_TIMER: {
         if (ctx != nullptr && wParam == kMaintenanceTimerId) {
@@ -288,6 +307,9 @@ LRESULT CALLBACK serverWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         return 0;
 
     case WM_DESTROY:
+        if (ctx != nullptr && ctx->trayIcon != nullptr) {
+            ctx->trayIcon->remove();
+        }
         ::KillTimer(hwnd, kMaintenanceTimerId);
         ::PostQuitMessage(0);
         return 0;
@@ -542,6 +564,16 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     // 初回パイプ作成 (FILE_FLAG_FIRST_PIPE_INSTANCE) と受付開始が完了した時点で Ready Event を発火
     ::SetEvent(readyEvent.get());
+
+    const std::filesystem::path trayDataDir =
+        !configPath.parent_path().empty() ? configPath.parent_path() : userDataDir;
+    mokz::server::TrayIcon trayIcon;
+    trayIcon.configure(hwnd, trayDataDir, [&logger](std::string_view event, std::string_view detail) {
+        logger.logSimple(mokz::server::LogLevel::Warn, event, detail);
+    });
+    winCtx.trayIcon = &trayIcon;
+    (void)trayIcon.add();
+
     logger.log(mokz::server::LogLevel::Info, "server_ready", {
         {"pipe", mokz::ipc::wideToUtf8(pipeServer.pipeName())},
         {"session_id", std::to_string(identity.sessionId)},
@@ -555,6 +587,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     }
 
     winCtx.beginShutdown("main_exit");
+    trayIcon.remove();
+    winCtx.trayIcon = nullptr;
     ::UnregisterClassW(kServerWindowClass, hInstance);
     logger.log(mokz::server::LogLevel::Info, "server_exited");
     return 0;

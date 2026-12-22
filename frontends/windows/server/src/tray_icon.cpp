@@ -1,0 +1,286 @@
+#include "tray_icon.hpp"
+
+#include <shellapi.h>
+
+#include <fstream>
+#include <string>
+
+namespace mokz::server {
+
+namespace {
+
+constexpr wchar_t kSettingsExeName[] = L"mokz_settings.exe";
+constexpr wchar_t kUserDictName[]    = L"user_dict.tsv";
+constexpr wchar_t kTooltipText[]     = L"Mokz";
+
+constexpr char kUserDictTemplate[] =
+    "# Mokz ユーザー辞書 (UTF-8 TSV: 読み\\t表記\\t品詞)\n"
+    "# 例: もくず\t藻屑\t名詞\n"
+    "# 品詞を省略した場合は「名詞」として登録されます。\n"
+    "# 使用できる品詞: 名詞, サ変名詞, 固有名詞, 人名, 名, 姓, 地名, 接尾人名, 数\n";
+
+std::filesystem::path executableDirectory() {
+    std::wstring buf(32768, L'\0');
+    const DWORD len = ::GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+    if (len == 0 || len >= buf.size()) {
+        return {};
+    }
+    buf.resize(len);
+    return std::filesystem::path(std::move(buf)).parent_path();
+}
+
+bool launchProcess(const std::filesystem::path& exePath,
+                   const std::wstring& args,
+                   const std::filesystem::path& workDir,
+                   DWORD* outWin32Error) noexcept {
+    try {
+        std::wstring cmdLine = L"\"" + exePath.wstring() + L"\"";
+        if (!args.empty()) {
+            cmdLine.push_back(L' ');
+            cmdLine += args;
+        }
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        const BOOL ok = ::CreateProcessW(
+            exePath.c_str(),
+            cmdLine.data(),
+            nullptr,
+            nullptr,
+            FALSE,
+            0,
+            nullptr,
+            workDir.empty() ? nullptr : workDir.c_str(),
+            &si,
+            &pi);
+        if (!ok) {
+            if (outWin32Error != nullptr) {
+                *outWin32Error = ::GetLastError();
+            }
+            return false;
+        }
+        if (pi.hThread != nullptr) ::CloseHandle(pi.hThread);
+        if (pi.hProcess != nullptr) ::CloseHandle(pi.hProcess);
+        return true;
+    } catch (...) {
+        if (outWin32Error != nullptr) {
+            *outWin32Error = ERROR_OUTOFMEMORY;
+        }
+        return false;
+    }
+}
+
+bool ensureDirectory(const std::filesystem::path& dir) noexcept {
+    if (dir.empty()) return false;
+    try {
+        std::error_code ec;
+        if (std::filesystem::is_directory(dir, ec)) {
+            return true;
+        }
+        ec.clear();
+        std::filesystem::create_directories(dir, ec);
+        return !ec && std::filesystem::is_directory(dir, ec);
+    } catch (...) {
+        return false;
+    }
+}
+
+} // namespace
+
+TrayIcon::~TrayIcon() noexcept {
+    remove();
+}
+
+void TrayIcon::configure(HWND hwnd,
+                         std::filesystem::path dataDir,
+                         WarnCallback onWarn) noexcept {
+    hwnd_              = hwnd;
+    dataDir_           = std::move(dataDir);
+    onWarn_            = std::move(onWarn);
+    taskbarCreatedMsg_ = ::RegisterWindowMessageW(L"TaskbarCreated");
+}
+
+bool TrayIcon::add() noexcept {
+    if (hwnd_ == nullptr || added_) {
+        return added_;
+    }
+    NOTIFYICONDATAW nid{};
+    nid.cbSize           = sizeof(nid);
+    nid.hWnd             = hwnd_;
+    nid.uID              = kIconId;
+    nid.uFlags           = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = kCallbackMessage;
+    nid.hIcon            = ::LoadIconW(nullptr, MAKEINTRESOURCEW(32512)); // IDI_APPLICATION
+    ::lstrcpynW(nid.szTip, kTooltipText, static_cast<int>(sizeof(nid.szTip) / sizeof(nid.szTip[0])));
+
+    if (::Shell_NotifyIconW(NIM_ADD, &nid) == FALSE) {
+        warn("tray_icon_add_failed", "Shell_NotifyIconW(NIM_ADD) returned FALSE");
+        return false;
+    }
+    added_ = true;
+    return true;
+}
+
+void TrayIcon::recreate() noexcept {
+    added_ = false;
+    (void)add();
+}
+
+void TrayIcon::remove() noexcept {
+    if (hwnd_ == nullptr || !added_) {
+        return;
+    }
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd   = hwnd_;
+    nid.uID    = kIconId;
+    (void)::Shell_NotifyIconW(NIM_DELETE, &nid);
+    added_ = false;
+}
+
+void TrayIcon::handleCallbackMessage(WPARAM wParam, LPARAM lParam) noexcept {
+    if (static_cast<UINT>(wParam) != kIconId) {
+        return;
+    }
+    const UINT event = LOWORD(static_cast<DWORD_PTR>(lParam));
+    if (event == WM_LBUTTONDBLCLK) {
+        launchSettingsApp();
+    } else if (event == WM_RBUTTONUP || event == WM_CONTEXTMENU) {
+        showContextMenu();
+    }
+}
+
+void TrayIcon::showContextMenu() noexcept {
+    if (hwnd_ == nullptr) {
+        return;
+    }
+    HMENU menu = ::CreatePopupMenu();
+    if (menu == nullptr) {
+        return;
+    }
+
+    // 誤操作による IME 停止を防ぐため、「サーバー終了」項目は配置しない
+    ::AppendMenuW(menu, MF_STRING, kMenuIdSettings, L"設定...");
+    ::AppendMenuW(menu, MF_STRING, kMenuIdOpenDir, L"設定・辞書フォルダを開く");
+    ::AppendMenuW(menu, MF_STRING, kMenuIdOpenDict, L"user_dict.tsv を開く");
+
+    POINT pt{};
+    ::GetCursorPos(&pt);
+
+    // Win32 通知領域メニューの常套処理: SetForegroundWindow -> TrackPopupMenu -> WM_NULL
+    ::SetForegroundWindow(hwnd_);
+    const UINT cmd = static_cast<UINT>(::TrackPopupMenu(
+        menu,
+        TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+        pt.x,
+        pt.y,
+        0,
+        hwnd_,
+        nullptr));
+    ::PostMessageW(hwnd_, WM_NULL, 0, 0);
+    ::DestroyMenu(menu);
+
+    switch (cmd) {
+    case kMenuIdSettings:
+        launchSettingsApp();
+        break;
+    case kMenuIdOpenDir:
+        openDataFolder();
+        break;
+    case kMenuIdOpenDict:
+        openUserDictFile();
+        break;
+    default:
+        break;
+    }
+}
+
+void TrayIcon::launchSettingsApp() noexcept {
+    try {
+        const std::filesystem::path exeDir = executableDirectory();
+        if (exeDir.empty()) {
+            warn("tray_launch_settings_failed", "failed to resolve server executable directory");
+            return;
+        }
+        const std::filesystem::path settingsPath = exeDir / kSettingsExeName;
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(settingsPath, ec)) {
+            warn("tray_launch_settings_missing", "mokz_settings.exe not found next to mokz_server.exe");
+            return;
+        }
+        DWORD err = ERROR_SUCCESS;
+        if (!launchProcess(settingsPath, L"", exeDir, &err)) {
+            warn("tray_launch_settings_failed", "CreateProcessW error " + std::to_string(err));
+        }
+    } catch (...) {
+        warn("tray_launch_settings_failed", "unexpected exception");
+    }
+}
+
+void TrayIcon::openDataFolder() noexcept {
+    if (!ensureDirectory(dataDir_)) {
+        warn("tray_open_dir_failed", "failed to ensure user data directory exists");
+        return;
+    }
+    const INT_PTR rc = reinterpret_cast<INT_PTR>(
+        ::ShellExecuteW(hwnd_, L"open", dataDir_.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+    if (rc <= 32) {
+        warn("tray_open_dir_failed", "ShellExecuteW returned " + std::to_string(static_cast<long long>(rc)));
+    }
+}
+
+void TrayIcon::openUserDictFile() noexcept {
+    try {
+        if (!ensureDirectory(dataDir_)) {
+            warn("tray_open_user_dict_failed", "failed to ensure user data directory exists");
+            return;
+        }
+        const std::filesystem::path dictPath = dataDir_ / kUserDictName;
+        std::error_code ec;
+        if (!std::filesystem::exists(dictPath, ec)) {
+            std::ofstream ofs(dictPath, std::ios::binary | std::ios::trunc);
+            if (!ofs) {
+                warn("tray_open_user_dict_failed", "failed to create user_dict.tsv template");
+                return;
+            }
+            ofs.write(kUserDictTemplate, static_cast<std::streamsize>(sizeof(kUserDictTemplate) - 1u));
+            ofs.flush();
+            if (!ofs.good()) {
+                warn("tray_open_user_dict_failed", "failed to flush user_dict.tsv template");
+                return;
+            }
+        }
+
+        const std::wstring quotedArg = L"\"" + dictPath.wstring() + L"\"";
+        std::wstring notepadBuf(MAX_PATH, L'\0');
+        const DWORD foundLen = ::SearchPathW(
+            nullptr, L"notepad.exe", nullptr, static_cast<DWORD>(notepadBuf.size()),
+            notepadBuf.data(), nullptr);
+        if (foundLen > 0 && foundLen < notepadBuf.size()) {
+            notepadBuf.resize(foundLen);
+            DWORD err = ERROR_SUCCESS;
+            if (launchProcess(std::filesystem::path(notepadBuf), quotedArg, dataDir_, &err)) {
+                return;
+            }
+        }
+
+        const INT_PTR rc = reinterpret_cast<INT_PTR>(
+            ::ShellExecuteW(hwnd_, L"open", dictPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+        if (rc <= 32) {
+            warn("tray_open_user_dict_failed", "ShellExecuteW returned " + std::to_string(static_cast<long long>(rc)));
+        }
+    } catch (...) {
+        warn("tray_open_user_dict_failed", "unexpected exception");
+    }
+}
+
+void TrayIcon::warn(std::string_view event, std::string_view detail) const noexcept {
+    if (!onWarn_) {
+        return;
+    }
+    try {
+        onWarn_(event, detail);
+    } catch (...) {}
+}
+
+} // namespace mokz::server
