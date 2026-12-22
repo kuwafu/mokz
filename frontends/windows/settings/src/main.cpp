@@ -357,6 +357,97 @@ EnsureUserDictResult createUserDictTemplateIfMissing(const std::filesystem::path
     return EnsureUserDictResult::Created;
 }
 
+std::filesystem::path resolveSystemDirectory(DWORD* outWin32Error) noexcept {
+    if (outWin32Error != nullptr) {
+        *outWin32Error = ERROR_SUCCESS;
+    }
+    try {
+        std::wstring buf(MAX_PATH, L'\0');
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            const UINT len = ::GetSystemDirectoryW(buf.data(), static_cast<UINT>(buf.size()));
+            if (len == 0u) {
+                if (outWin32Error != nullptr) {
+                    *outWin32Error = ::GetLastError();
+                }
+                return {};
+            }
+            if (len < buf.size()) {
+                buf.resize(len);
+                return std::filesystem::path(std::move(buf));
+            }
+            if (len > 32768u) {
+                if (outWin32Error != nullptr) {
+                    *outWin32Error = ERROR_FILENAME_EXCED_RANGE;
+                }
+                return {};
+            }
+            buf.resize(static_cast<std::size_t>(len) + 1u);
+        }
+        if (outWin32Error != nullptr) {
+            *outWin32Error = ERROR_INSUFFICIENT_BUFFER;
+        }
+        return {};
+    } catch (...) {
+        if (outWin32Error != nullptr) {
+            *outWin32Error = ERROR_OUTOFMEMORY;
+        }
+        return {};
+    }
+}
+
+bool launchSystemNotepad(const std::filesystem::path& filePath, DWORD* outWin32Error) noexcept {
+    if (outWin32Error != nullptr) {
+        *outWin32Error = ERROR_SUCCESS;
+    }
+    try {
+        DWORD sysDirErr = ERROR_SUCCESS;
+        const std::filesystem::path sysDir = resolveSystemDirectory(&sysDirErr);
+        if (sysDir.empty()) {
+            if (outWin32Error != nullptr) {
+                *outWin32Error = (sysDirErr != ERROR_SUCCESS) ? sysDirErr : ERROR_PATH_NOT_FOUND;
+            }
+            return false;
+        }
+
+        const std::filesystem::path notepadPath = sysDir / L"notepad.exe";
+        std::wstring cmdLine =
+            L"\"" + notepadPath.wstring() + L"\" \"" + filePath.wstring() + L"\"";
+
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        const BOOL ok = ::CreateProcessW(
+            notepadPath.c_str(),
+            cmdLine.data(),
+            nullptr,
+            nullptr,
+            FALSE,
+            0,
+            nullptr,
+            sysDir.c_str(),
+            &si,
+            &pi);
+        if (ok == FALSE) {
+            if (outWin32Error != nullptr) {
+                *outWin32Error = ::GetLastError();
+            }
+            return false;
+        }
+        if (pi.hThread != nullptr) {
+            ::CloseHandle(pi.hThread);
+        }
+        if (pi.hProcess != nullptr) {
+            ::CloseHandle(pi.hProcess);
+        }
+        return true;
+    } catch (...) {
+        if (outWin32Error != nullptr) {
+            *outWin32Error = ERROR_OUTOFMEMORY;
+        }
+        return false;
+    }
+}
+
 void openUserDictFile(HWND hwnd, const SettingsState& st) {
     if (!ensureDirectoryExists(hwnd, st.dataDir)) {
         return;
@@ -401,16 +492,11 @@ void openUserDictFile(HWND hwnd, const SettingsState& st) {
         return;
     }
 
-    std::wstring quotedArg = L"\"" + st.userDictPath.wstring() + L"\"";
-    INT_PTR rc = reinterpret_cast<INT_PTR>(
-        ::ShellExecuteW(hwnd, L"open", L"notepad.exe", quotedArg.c_str(), nullptr, SW_SHOWNORMAL));
-    if (rc <= 32) {
-        rc = reinterpret_cast<INT_PTR>(
-            ::ShellExecuteW(hwnd, L"open", st.userDictPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
-    }
-    if (rc <= 32) {
+    DWORD launchErr = ERROR_SUCCESS;
+    if (!launchSystemNotepad(st.userDictPath, &launchErr)) {
         std::wstring msg = L"user_dict.tsv を開けませんでした。\n";
         msg += st.userDictPath.wstring();
+        msg += L"\nWin32 error: " + std::to_wstring(launchErr);
         ::MessageBoxW(hwnd, msg.c_str(), kAppTitle, MB_OK | MB_ICONWARNING);
     }
 }

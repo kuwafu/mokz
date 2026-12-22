@@ -84,6 +84,69 @@ bool ensureDirectory(const std::filesystem::path& dir) noexcept {
     }
 }
 
+std::filesystem::path resolveSystemDirectory(DWORD* outWin32Error) noexcept {
+    if (outWin32Error != nullptr) {
+        *outWin32Error = ERROR_SUCCESS;
+    }
+    try {
+        std::wstring buf(MAX_PATH, L'\0');
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            const UINT len = ::GetSystemDirectoryW(buf.data(), static_cast<UINT>(buf.size()));
+            if (len == 0u) {
+                if (outWin32Error != nullptr) {
+                    *outWin32Error = ::GetLastError();
+                }
+                return {};
+            }
+            if (len < buf.size()) {
+                buf.resize(len);
+                return std::filesystem::path(std::move(buf));
+            }
+            if (len > 32768u) {
+                if (outWin32Error != nullptr) {
+                    *outWin32Error = ERROR_FILENAME_EXCED_RANGE;
+                }
+                return {};
+            }
+            buf.resize(static_cast<std::size_t>(len) + 1u);
+        }
+        if (outWin32Error != nullptr) {
+            *outWin32Error = ERROR_INSUFFICIENT_BUFFER;
+        }
+        return {};
+    } catch (...) {
+        if (outWin32Error != nullptr) {
+            *outWin32Error = ERROR_OUTOFMEMORY;
+        }
+        return {};
+    }
+}
+
+bool launchSystemNotepad(const std::filesystem::path& filePath, DWORD* outWin32Error) noexcept {
+    if (outWin32Error != nullptr) {
+        *outWin32Error = ERROR_SUCCESS;
+    }
+    try {
+        DWORD sysDirErr = ERROR_SUCCESS;
+        const std::filesystem::path sysDir = resolveSystemDirectory(&sysDirErr);
+        if (sysDir.empty()) {
+            if (outWin32Error != nullptr) {
+                *outWin32Error = (sysDirErr != ERROR_SUCCESS) ? sysDirErr : ERROR_PATH_NOT_FOUND;
+            }
+            return false;
+        }
+
+        const std::filesystem::path notepadPath = sysDir / L"notepad.exe";
+        const std::wstring quotedArg = L"\"" + filePath.wstring() + L"\"";
+        return launchProcess(notepadPath, quotedArg, sysDir, outWin32Error);
+    } catch (...) {
+        if (outWin32Error != nullptr) {
+            *outWin32Error = ERROR_OUTOFMEMORY;
+        }
+        return false;
+    }
+}
+
 enum class EnsureUserDictResult {
     Created,
     AlreadyExists,
@@ -319,23 +382,10 @@ void TrayIcon::openUserDictFile() noexcept {
             return;
         }
 
-        const std::wstring quotedArg = L"\"" + dictPath.wstring() + L"\"";
-        std::wstring notepadBuf(MAX_PATH, L'\0');
-        const DWORD foundLen = ::SearchPathW(
-            nullptr, L"notepad.exe", nullptr, static_cast<DWORD>(notepadBuf.size()),
-            notepadBuf.data(), nullptr);
-        if (foundLen > 0 && foundLen < notepadBuf.size()) {
-            notepadBuf.resize(foundLen);
-            DWORD err = ERROR_SUCCESS;
-            if (launchProcess(std::filesystem::path(notepadBuf), quotedArg, dataDir_, &err)) {
-                return;
-            }
-        }
-
-        const INT_PTR rc = reinterpret_cast<INT_PTR>(
-            ::ShellExecuteW(hwnd_, L"open", dictPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
-        if (rc <= 32) {
-            warn("tray_open_user_dict_failed", "ShellExecuteW returned " + std::to_string(static_cast<long long>(rc)));
+        DWORD launchErr = ERROR_SUCCESS;
+        if (!launchSystemNotepad(dictPath, &launchErr)) {
+            warn("tray_open_user_dict_failed",
+                 "failed to launch System32 notepad.exe (error " + std::to_string(launchErr) + ")");
         }
     } catch (...) {
         warn("tray_open_user_dict_failed", "unexpected exception");
