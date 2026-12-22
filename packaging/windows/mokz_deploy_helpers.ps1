@@ -238,7 +238,8 @@ function Stop-MokzServerSafely {
                     Stop-Process -Id $p.Id -Force -ErrorAction Stop
                 } catch {
                     try {
-                        & taskkill.exe /F /PID $p.Id 2>$null | Out-Null
+                        $taskkillExe = Join-Path $env:SystemRoot "System32\taskkill.exe"
+                        & $taskkillExe /F /PID $p.Id 2>$null | Out-Null
                     } catch {
                     }
                 }
@@ -254,7 +255,8 @@ function Stop-MokzServerSafely {
             if ($null -eq $ForceStopInvoker) {
                 foreach ($p in $remaining) {
                     try {
-                        & taskkill.exe /F /PID $p.Id 2>$null | Out-Null
+                        $taskkillExe = Join-Path $env:SystemRoot "System32\taskkill.exe"
+                        & $taskkillExe /F /PID $p.Id 2>$null | Out-Null
                     } catch {
                     }
                 }

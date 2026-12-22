@@ -153,9 +153,10 @@ try {
     Get-ChildItem -LiteralPath $InstallDir -Recurse -File -ErrorAction SilentlyContinue |
         Unblock-File -ErrorAction SilentlyContinue
 
-    # AppContainer (UWP / 新メモ帳 / Edge 等) から DLL を読み込めるよう RX 権限を付与
-    & icacls.exe $InstallDir /grant "*S-1-15-2-1:(OI)(CI)(RX)" /T /C /Q 2>$null | Out-Null
-    & icacls.exe $InstallDir /grant "*S-1-15-2-2:(OI)(CI)(RX)" /T /C /Q 2>$null | Out-Null
+    # AppContainer (UWP / 新メモ帳 / Edge 等) から DLL を読み込めるよう RX 権限を付与（/L でリンク非追従）
+    $icaclsExe = Join-Path $env:SystemRoot "System32\icacls.exe"
+    & $icaclsExe $InstallDir /grant "*S-1-15-2-1:(OI)(CI)(RX)" /T /C /Q /L 2>$null | Out-Null
+    & $icaclsExe $InstallDir /grant "*S-1-15-2-2:(OI)(CI)(RX)" /T /C /Q /L 2>$null | Out-Null
 
     Write-Host "[4/7] レジストリ設定および自動起動を登録しています..."
     $serverExe = Join-Path $InstallDir "mokz_server.exe"
@@ -212,7 +213,8 @@ try {
     $started = $false
     try {
         # explorer.exe 経由でユーザーの通常権限 (Medium IL) セッションとして起動を試行
-        Start-Process -FilePath "explorer.exe" -ArgumentList "`"$serverExe`"" | Out-Null
+        $explorerExe = Join-Path $env:SystemRoot "explorer.exe"
+        Start-Process -FilePath $explorerExe -ArgumentList "`"$serverExe`"" | Out-Null
         for ($i = 0; $i -lt $script:MokzServerStartPingRetries; $i++) {
             Start-Sleep -Milliseconds $script:MokzServerStartPingIntervalMs
             $pingRc = Invoke-MokzCliWithTimeout -CliPath $cliExe -Arguments "--ping --no-autostart" -TimeoutMs $script:MokzGracefulCliTimeoutMs
@@ -265,7 +267,8 @@ try {
         (Test-Path -LiteralPath $configureScript) -and
         (Test-Path -LiteralPath $mokzConfigExe)) {
         try {
-            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $configureScript -MokzExe $mokzConfigExe -WizardMode | Out-Null
+            $powershellExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+            & $powershellExe -NoProfile -ExecutionPolicy Bypass -File $configureScript -MokzExe $mokzConfigExe -WizardMode | Out-Null
         } catch {
             Write-Host "  [警告] 初期設定ダイアログをスキップしました: $($_.Exception.Message)" -ForegroundColor Yellow
         }

@@ -7,10 +7,10 @@ if not exist "%MOKZ_SCRIPT%" (
     pause
     exit /b 1
 )
-net session >nul 2>&1
+"%SystemRoot%\System32\net.exe" session >nul 2>&1
 if %errorlevel% neq 0 (
-    powershell -NoProfile -ExecutionPolicy Bypass -Command "$s = $env:MOKZ_SCRIPT; Start-Process -FilePath 'powershell.exe' -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File \"' + $s + '\" -PauseOnExit') -Verb RunAs"
+    "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "$s = $env:MOKZ_SCRIPT; $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'; Start-Process -FilePath $psExe -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File \"' + $s + '\" -PauseOnExit') -Verb RunAs"
     exit /b %errorlevel%
 )
-powershell -NoProfile -ExecutionPolicy Bypass -File "%MOKZ_SCRIPT%" -PauseOnExit
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%MOKZ_SCRIPT%" -PauseOnExit
 exit /b %errorlevel%

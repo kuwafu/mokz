@@ -5,15 +5,6 @@
 
 $ErrorActionPreference = "Stop"
 
-$helperPath = Join-Path $PSScriptRoot "mokz_deploy_helpers.ps1"
-if (-not (Test-Path -LiteralPath $helperPath)) {
-    $helperPath = Join-Path $InstallDir "mokz_deploy_helpers.ps1"
-}
-if (-not (Test-Path -LiteralPath $helperPath)) {
-    throw "必須ヘルパースクリプトが見つかりません: mokz_deploy_helpers.ps1"
-}
-. $helperPath
-
 function Wait-ExitPause {
     if ($PauseOnExit) {
         Write-Host ""
@@ -21,20 +12,192 @@ function Wait-ExitPause {
     }
 }
 
+function Get-MokzRegisteredInstallDir {
+    try {
+        $regVal = Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Mokz" -Name "ServerPath" -ErrorAction SilentlyContinue
+        if ($null -ne $regVal -and $regVal.ServerPath) {
+            $serverFull = [System.IO.Path]::GetFullPath([string]$regVal.ServerPath)
+            $serverDir  = [System.IO.Path]::GetDirectoryName($serverFull)
+            if ($serverDir) {
+                return $serverDir.TrimEnd('\')
+            }
+        }
+    } catch {
+    }
+    return ""
+}
+
+function Assert-MokzSafeInstallDir {
+    param(
+        [string]$InstallDir = ""
+    )
+
+    if ([string]::IsNullOrWhiteSpace($InstallDir)) {
+        throw "インストール先パスが空です。"
+    }
+    if ($InstallDir -match '[\x00-\x1F\x7F]') {
+        throw "インストール先パスに制御文字が含まれています。"
+    }
+    if (-not [System.IO.Path]::IsPathRooted($InstallDir) -or $InstallDir -match '^[A-Za-z]:(?![\\/])') {
+        throw "インストール先パスは絶対パスで指定してください: $InstallDir"
+    }
+
+    $normalized = ""
+    try {
+        $normalized = [System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
+    } catch {
+        throw "インストール先パスを正規化できません: $InstallDir ($($_.Exception.Message))"
+    }
+
+    if ([string]::IsNullOrEmpty($normalized) -or $normalized -match '^[A-Za-z]:$') {
+        throw "ドライブルートはアンインストール対象に指定できません: $InstallDir"
+    }
+
+    $protectedDirs = @(
+        $env:ProgramFiles,
+        ${env:ProgramFiles(x86)},
+        $env:SystemRoot,
+        $env:LOCALAPPDATA,
+        $env:APPDATA,
+        $env:USERPROFILE,
+        $env:ProgramData
+    )
+    foreach ($rawProtected in $protectedDirs) {
+        if ([string]::IsNullOrWhiteSpace($rawProtected)) {
+            continue
+        }
+        $protected = [System.IO.Path]::GetFullPath($rawProtected).TrimEnd('\')
+        if ($normalized -ieq $protected) {
+            throw "システムまたはユーザー保護ディレクトリはアンインストール対象に指定できません: $normalized"
+        }
+        if ($protected.StartsWith($normalized + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "保護ディレクトリの親ディレクトリはアンインストール対象に指定できません: $normalized"
+        }
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        $userDataDir = [System.IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA "Mokz")).TrimEnd('\')
+        if (($normalized -ieq $userDataDir) -or
+            $normalized.StartsWith($userDataDir + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "ユーザーデータディレクトリ (%LOCALAPPDATA%\Mokz) はアンインストール対象に指定できません: $normalized"
+        }
+    }
+
+    $leaf = [System.IO.Path]::GetFileName($normalized)
+    if ($leaf -ine "Mokz") {
+        throw "インストール先の末尾ディレクトリ名が 'Mokz' ではないため中止しました: $normalized"
+    }
+
+    $regDir = Get-MokzRegisteredInstallDir
+    $matchesRegistry = ($regDir -and ($normalized -ieq $regDir))
+    $defaultInstallDir = ""
+    if (-not [string]::IsNullOrWhiteSpace($env:ProgramFiles)) {
+        $defaultInstallDir = [System.IO.Path]::GetFullPath((Join-Path $env:ProgramFiles "Mokz")).TrimEnd('\')
+    }
+
+    if ([System.IO.Directory]::Exists($normalized) -or [System.IO.File]::Exists($normalized)) {
+        $rootInfo = Get-Item -LiteralPath $normalized -Force -ErrorAction Stop
+        if (($rootInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "インストール先自体がリパースポイント（シンボリックリンク／ジャンクション）のため中止しました: $normalized"
+        }
+        if (-not $rootInfo.PSIsContainer) {
+            throw "インストール先がディレクトリではないため中止しました: $normalized"
+        }
+
+        $markers = @(
+            "mokz_server.exe",
+            "mokz_tsf_x64.dll",
+            "mokz_tsf_x86.dll",
+            "mokz_settings.exe",
+            "mokz_ipc_cli.exe",
+            "mokz.exe",
+            "uninstall.ps1",
+            "mokz_deploy_helpers.ps1"
+        )
+        $hasMarker = $false
+        foreach ($m in $markers) {
+            $mp = Join-Path $normalized $m
+            if (Test-Path -LiteralPath $mp -PathType Leaf) {
+                $hasMarker = $true
+                break
+            }
+        }
+        if (-not $matchesRegistry -and -not $hasMarker) {
+            throw "指定パスは既知の Mokz インストール先（レジストリまたは構成ファイル）と一致しないため中止しました: $normalized"
+        }
+    } elseif (-not $matchesRegistry -and (-not $defaultInstallDir -or $normalized -ine $defaultInstallDir)) {
+        throw "指定パスが存在せず、レジストリ登録とも一致しないため中止しました: $normalized"
+    }
+
+    return $normalized
+}
+
+function Assert-MokzNoReparsePoints {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$RootPath
+    )
+
+    if (-not [System.IO.Directory]::Exists($RootPath)) {
+        return
+    }
+
+    $rootInfo = New-Object System.IO.DirectoryInfo($RootPath)
+    if (($rootInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "リパースポイント（シンボリックリンク／ジャンクション）を検出したため削除を中止しました: $($rootInfo.FullName)"
+    }
+
+    $stack = New-Object 'System.Collections.Generic.Stack[string]'
+    $stack.Push($rootInfo.FullName)
+
+    while ($stack.Count -gt 0) {
+        $currentDir = $stack.Pop()
+        $dirInfo = New-Object System.IO.DirectoryInfo($currentDir)
+        $entries = $dirInfo.EnumerateFileSystemInfos()
+        foreach ($entry in $entries) {
+            if (($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "リパースポイント（シンボリックリンク／ジャンクション）を検出したため削除を中止しました: $($entry.FullName)"
+            }
+            if ($entry -is [System.IO.DirectoryInfo]) {
+                $stack.Push($entry.FullName)
+            }
+        }
+    }
+}
+
 $exitCode = 0
 try {
+    $InstallDir = Assert-MokzSafeInstallDir -InstallDir $InstallDir
+    Assert-MokzNoReparsePoints -RootPath $InstallDir
+
+    # 管理者保護下のインストール先ヘルパーを優先読込し、旧版未配置時のみ同梱版へフォールバック
+    $installedHelper = Join-Path $InstallDir "mokz_deploy_helpers.ps1"
+    $bundledHelper   = Join-Path $PSScriptRoot "mokz_deploy_helpers.ps1"
+    $helperPath = ""
+    if (Test-Path -LiteralPath $installedHelper -PathType Leaf) {
+        $helperPath = $installedHelper
+    } elseif (Test-Path -LiteralPath $bundledHelper -PathType Leaf) {
+        $bundledItem = Get-Item -LiteralPath $bundledHelper -Force -ErrorAction Stop
+        if (($bundledItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "同梱ヘルパースクリプトがリパースポイントのため読み込みを中止しました: $bundledHelper"
+        }
+        Write-Host "  [警告] インストール先に mokz_deploy_helpers.ps1 がないため同梱版を使用します（旧版互換）。" -ForegroundColor Yellow
+        $helperPath = $bundledHelper
+    } else {
+        throw "必須ヘルパースクリプトが見つかりません: mokz_deploy_helpers.ps1"
+    }
+    . $helperPath
+
     if (-not (Test-MokzIsAdministrator)) {
         throw "管理者権限が必要です（対象: $InstallDir）。uninstall.bat を実行するか、管理者として起動した PowerShell から実行してください。"
     }
 
-    $srcBinDir = $PSScriptRoot
     Write-Host "=== Mokz Japanese IME for Windows アンインストール ===" -ForegroundColor Cyan
 
     Write-Host "[1/4] 稼働中の変換サーバーを停止しています..."
     $stopResult = Stop-MokzServerSafely `
         -CliCandidates @(
-            (Join-Path $InstallDir "mokz_ipc_cli.exe"),
-            (Join-Path $srcBinDir "mokz_ipc_cli.exe")
+            (Join-Path $InstallDir "mokz_ipc_cli.exe")
         ) `
         -InstallDir $InstallDir
     if (-not $stopResult.Success) {
@@ -44,19 +207,13 @@ try {
     Write-Host "[2/4] TSF TIP DLL (x64 / x86) の登録を解除しています..."
     $regsvr64 = Join-Path $env:SystemRoot "System32\regsvr32.exe"
     $dll64 = Join-Path $InstallDir "mokz_tsf_x64.dll"
-    if (-not (Test-Path -LiteralPath $dll64)) {
-        $dll64 = Join-Path $srcBinDir "mokz_tsf_x64.dll"
-    }
-    if (Test-Path -LiteralPath $dll64) {
+    if (Test-Path -LiteralPath $dll64 -PathType Leaf) {
         Start-Process -FilePath $regsvr64 -ArgumentList @("/u", "/s", "`"$dll64`"") -Wait | Out-Null
     }
 
     $regsvr32 = Join-Path $env:SystemRoot "SysWOW64\regsvr32.exe"
     $dll32 = Join-Path $InstallDir "mokz_tsf_x86.dll"
-    if (-not (Test-Path -LiteralPath $dll32)) {
-        $dll32 = Join-Path $srcBinDir "mokz_tsf_x86.dll"
-    }
-    if ((Test-Path -LiteralPath $regsvr32) -and (Test-Path -LiteralPath $dll32)) {
+    if ((Test-Path -LiteralPath $regsvr32 -PathType Leaf) -and (Test-Path -LiteralPath $dll32 -PathType Leaf)) {
         Start-Process -FilePath $regsvr32 -ArgumentList @("/u", "/s", "`"$dll32`"") -Wait | Out-Null
     }
 
@@ -84,6 +241,7 @@ try {
     Write-Host "[4/4] インストール済みファイルを削除しています..."
     $needsReboot = $false
     if (Test-Path -LiteralPath $InstallDir) {
+        Assert-MokzNoReparsePoints -RootPath $InstallDir
         try {
             Remove-Item -LiteralPath $InstallDir -Recurse -Force -ErrorAction Stop
         } catch {

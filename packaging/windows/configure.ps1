@@ -195,7 +195,8 @@ $btnOpenDir.Add_Click({
         if (-not (Test-Path -LiteralPath $dataFolder)) {
             New-Item -ItemType Directory -Path $dataFolder -Force | Out-Null
         }
-        Start-Process -FilePath "explorer.exe" -ArgumentList "`"$dataFolder`"" | Out-Null
+        $explorerExe = Join-Path $env:SystemRoot "explorer.exe"
+        Start-Process -FilePath $explorerExe -ArgumentList "`"$dataFolder`"" | Out-Null
     } catch {
         [System.Windows.Forms.MessageBox]::Show(
             "フォルダを開けませんでした:`n$dataFolder`n$($_.Exception.Message)",
