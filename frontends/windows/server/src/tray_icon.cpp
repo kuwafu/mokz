@@ -1,5 +1,6 @@
 #include "tray_icon.hpp"
 
+#include <objbase.h>
 #include <shellapi.h>
 
 #include <string>
@@ -263,22 +264,36 @@ void TrayIcon::recreate() noexcept {
     (void)add();
 }
 
+void TrayIcon::joinOpenFolderThread() noexcept {
+    std::thread toJoin;
+    {
+        std::lock_guard<std::mutex> lock(threadMutex_);
+        if (openFolderThread_.joinable()) {
+            toJoin = std::move(openFolderThread_);
+        }
+    }
+    if (toJoin.joinable()) {
+        toJoin.join();
+    }
+}
+
 void TrayIcon::beginShutdown() noexcept {
-    shuttingDown_ = true;
+    shuttingDown_.store(true, std::memory_order_release);
     remove();
+    joinOpenFolderThread();
 }
 
 void TrayIcon::remove() noexcept {
-    shuttingDown_ = true;
-    if (hwnd_ == nullptr || !added_) {
-        return;
+    shuttingDown_.store(true, std::memory_order_release);
+    if (hwnd_ != nullptr && added_) {
+        NOTIFYICONDATAW nid{};
+        nid.cbSize = sizeof(nid);
+        nid.hWnd   = hwnd_;
+        nid.uID    = kIconId;
+        (void)::Shell_NotifyIconW(NIM_DELETE, &nid);
+        added_ = false;
     }
-    NOTIFYICONDATAW nid{};
-    nid.cbSize = sizeof(nid);
-    nid.hWnd   = hwnd_;
-    nid.uID    = kIconId;
-    (void)::Shell_NotifyIconW(NIM_DELETE, &nid);
-    added_ = false;
+    joinOpenFolderThread();
 }
 
 void TrayIcon::handleCallbackMessage(WPARAM wParam, LPARAM lParam) noexcept {
@@ -364,14 +379,42 @@ void TrayIcon::launchSettingsApp() noexcept {
 }
 
 void TrayIcon::openDataFolder() noexcept {
-    if (!ensureDirectory(dataDir_)) {
-        warn("tray_open_dir_failed", "failed to ensure user data directory exists");
+    if (shuttingDown_.load(std::memory_order_acquire)) {
         return;
     }
-    const INT_PTR rc = reinterpret_cast<INT_PTR>(
-        ::ShellExecuteW(hwnd_, L"open", dataDir_.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
-    if (rc <= 32) {
-        warn("tray_open_dir_failed", "ShellExecuteW returned " + std::to_string(static_cast<long long>(rc)));
+    if (openFolderRunning_.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    // 完了済みの前回スレッドを回収してから非同期起動（UI / 保守タイマースレッドをブロックしない）
+    joinOpenFolderThread();
+    const std::filesystem::path targetDir = dataDir_;
+    try {
+        std::lock_guard<std::mutex> lock(threadMutex_);
+        openFolderThread_ = std::thread([this, targetDir]() noexcept {
+            const HRESULT hr = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            const bool needUninit = SUCCEEDED(hr);
+            try {
+                if (!ensureDirectory(targetDir)) {
+                    warn("tray_open_dir_failed", "failed to ensure user data directory exists");
+                } else {
+                    const INT_PTR rc = reinterpret_cast<INT_PTR>(
+                        ::ShellExecuteW(nullptr, L"open", targetDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+                    if (rc <= 32) {
+                        warn("tray_open_dir_failed",
+                             "ShellExecuteW returned " + std::to_string(static_cast<long long>(rc)));
+                    }
+                }
+            } catch (...) {
+                warn("tray_open_dir_failed", "unexpected exception");
+            }
+            if (needUninit) {
+                ::CoUninitialize();
+            }
+            openFolderRunning_.store(false, std::memory_order_release);
+        });
+    } catch (...) {
+        openFolderRunning_.store(false, std::memory_order_release);
+        warn("tray_open_dir_failed", "failed to spawn background thread");
     }
 }
 
@@ -405,7 +448,7 @@ void TrayIcon::openUserDictFile() noexcept {
 }
 
 void TrayIcon::warn(std::string_view event, std::string_view detail) const noexcept {
-    if (!onWarn_) {
+    if (shuttingDown_.load(std::memory_order_acquire) || !onWarn_) {
         return;
     }
     try {

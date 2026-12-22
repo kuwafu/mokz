@@ -127,6 +127,7 @@ bool ServerDispatcher::reloadConfigIfChanged() noexcept {
         // ロック順序: configSyncMutex_ -> EngineRuntime::configMutex_ / SessionManager::mutex_ / execMutex
         // （逆順取得は存在しないためデッドロックフリー）。
         std::lock_guard lock(configSyncMutex_);
+        lastReloadCheck_ = Clock::now();
         const auto res = runtime_.reloadConfigAndUserDictIfChanged();
         const bool shouldSync = res.configChanged || res.userDictChanged ||
                                 deferredProfileSync_ || syncedProfile_ != res.activeProfile;
@@ -149,10 +150,27 @@ bool ServerDispatcher::reloadConfigIfChanged() noexcept {
                 {"warnings", std::to_string(res.warnings.size())},
             });
             for (const auto& w : res.warnings) {
-                logger_->log(LogLevel::Warn, "config_reload_warning", {{"message", w}});
+                logger_->logRateLimited(LogLevel::Warn, "config_reload_warning",
+                                        std::chrono::seconds(10), {{"message", w}});
             }
         }
         return res.configChanged || res.userDictChanged;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool ServerDispatcher::reloadConfigIfChangedThrottled() noexcept {
+    try {
+        {
+            std::lock_guard lock(configSyncMutex_);
+            const auto now = Clock::now();
+            if (lastReloadCheck_ != Clock::time_point{} &&
+                (now - lastReloadCheck_) < kCreateSessionReloadMinInterval) {
+                return false;
+            }
+        }
+        return reloadConfigIfChanged();
     } catch (...) {
         return false;
     }
@@ -168,7 +186,7 @@ void ServerDispatcher::onConnectionOpened(std::uint64_t connectionId,
         std::lock_guard lock(clientsMutex_);
         verifiedClients_[connectionId] = client;
     }
-    sessions_.registerConnection(connectionId);
+    sessions_.registerConnection(connectionId, client);
 }
 
 void ServerDispatcher::onConnectionClosed(std::uint64_t connectionId) {
@@ -365,12 +383,19 @@ std::vector<std::uint8_t> ServerDispatcher::handleMessage(std::uint64_t connecti
             return buildErrorFrame(header.requestId, ipc::Status::MalformedRequest);
         }
         try {
-            (void)reloadConfigIfChanged();
+            (void)reloadConfigIfChangedThrottled();
             std::uint64_t       newSessionId = 0;
             mokz::SessionOutput initialOut;
             bool                imeOpen = true;
             const ipc::Status st = sessions_.createSession(connectionId, req, newSessionId, initialOut, &imeOpen);
             if (st != ipc::Status::Ok) {
+                if (logger_ != nullptr && st == ipc::Status::SessionLimitExceeded) {
+                    logger_->logRateLimited(LogLevel::Warn, "session_limit_exceeded",
+                                            std::chrono::seconds(10), {
+                                                {"conn_id", std::to_string(connectionId)},
+                                                {"client_pid", std::to_string(req.clientPid)},
+                                            });
+                }
                 return buildErrorFrame(header.requestId, st);
             }
             if (logger_ != nullptr) {

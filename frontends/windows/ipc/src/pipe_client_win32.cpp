@@ -278,8 +278,15 @@ bool PipeClient::tryAutoStartServerLocked() {
         const std::wstring readyName = identity_.serverReadyEventNameW();
         const auto waitEnd = SteadyClock::now() + std::chrono::milliseconds(config_.autoStartReadyWaitMs);
         while (SteadyClock::now() < waitEnd) {
-            HANDLE hReady = ::OpenEventW(SYNCHRONIZE, FALSE, readyName.c_str());
+            HANDLE hReady = ::OpenEventW(READ_CONTROL | SYNCHRONIZE, FALSE, readyName.c_str());
             if (hReady != nullptr) {
+                std::uint32_t evIl = 0;
+                std::uint32_t evErr = ERROR_SUCCESS;
+                if (!verifyKernelObjectOwnerAndIntegrity(
+                        hReady, identity_, SECURITY_MANDATORY_MEDIUM_RID, &evIl, &evErr)) {
+                    ::CloseHandle(hReady);
+                    return false;
+                }
                 const DWORD rem = detail::remainingTimeoutMs(waitEnd);
                 const DWORD res = ::WaitForSingleObject(hReady, rem);
                 ::CloseHandle(hReady);

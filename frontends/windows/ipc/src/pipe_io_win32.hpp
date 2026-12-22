@@ -50,7 +50,8 @@ PipeIoStatus overlappedReadExact(HANDLE pipe,
                                  DWORD firstByteTimeoutMs,
                                  DWORD frameTimeoutMs,
                                  SteadyClock::time_point* outDeadline = nullptr,
-                                 DWORD* outWinError = nullptr) noexcept;
+                                 DWORD* outWinError = nullptr,
+                                 bool* outPartialFrame = nullptr) noexcept;
 
 // 既存の絶対期限 deadline を使って厳密に len バイト読み取る
 PipeIoStatus overlappedReadExactUntil(HANDLE pipe,
@@ -90,6 +91,7 @@ PipeIoStatus readFrame(HANDLE pipe,
                        FrameHeader& outHeader,
                        std::vector<std::uint8_t>& outPayload,
                        HeaderError* outHeaderError = nullptr,
-                       DWORD* outWinError = nullptr);
+                       DWORD* outWinError = nullptr,
+                       bool* outPartialFrame = nullptr);
 
 } // namespace mokz::ipc::detail

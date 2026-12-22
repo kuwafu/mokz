@@ -505,9 +505,17 @@ bool verifyKernelObjectOwnerAndIntegrity(HANDLE objectHandle,
         if (hdr->AceType != SYSTEM_MANDATORY_LABEL_ACE_TYPE) {
             continue;
         }
+        const DWORD sidOffset = static_cast<DWORD>(FIELD_OFFSET(SYSTEM_MANDATORY_LABEL_ACE, SidStart));
+        if (hdr->AceSize < sidOffset + ::GetSidLengthRequired(1)) {
+            continue;
+        }
         const auto* mlAce = reinterpret_cast<const SYSTEM_MANDATORY_LABEL_ACE*>(acePtr);
         PSID labelSid = const_cast<PSID>(reinterpret_cast<const void*>(&mlAce->SidStart));
         if (!::IsValidSid(labelSid)) {
+            continue;
+        }
+        const DWORD sidLen = ::GetLengthSid(labelSid);
+        if (sidLen == 0 || sidOffset + sidLen > hdr->AceSize) {
             continue;
         }
         const PUCHAR countPtr = ::GetSidSubAuthorityCount(labelSid);

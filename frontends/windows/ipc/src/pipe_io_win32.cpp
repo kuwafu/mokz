@@ -84,8 +84,10 @@ PipeIoStatus overlappedReadExact(HANDLE pipe,
                                  DWORD firstByteTimeoutMs,
                                  DWORD frameTimeoutMs,
                                  SteadyClock::time_point* outDeadline,
-                                 DWORD* outWinError) noexcept {
+                                 DWORD* outWinError,
+                                 bool* outPartialFrame) noexcept {
     if (outWinError) *outWinError = ERROR_SUCCESS;
+    if (outPartialFrame) *outPartialFrame = false;
     if (len == 0) {
         if (outDeadline) *outDeadline = SteadyClock::now() + std::chrono::milliseconds(frameTimeoutMs);
         return PipeIoStatus::Ok;
@@ -156,6 +158,7 @@ PipeIoStatus overlappedReadExact(HANDLE pipe,
             deadline        = SteadyClock::now() + std::chrono::milliseconds(frameTimeoutMs);
         }
         done += got;
+        if (outPartialFrame && done > 0) *outPartialFrame = true;
     }
 
     if (outDeadline) *outDeadline = deadline;
@@ -310,20 +313,23 @@ PipeIoStatus readFrame(HANDLE pipe,
                        FrameHeader& outHeader,
                        std::vector<std::uint8_t>& outPayload,
                        HeaderError* outHeaderError,
-                       DWORD* outWinError) {
+                       DWORD* outWinError,
+                       bool* outPartialFrame) {
     outHeader = FrameHeader{};
     outPayload.clear();
     if (outHeaderError) *outHeaderError = HeaderError::None;
     if (outWinError) *outWinError = ERROR_SUCCESS;
+    if (outPartialFrame) *outPartialFrame = false;
 
     std::uint8_t            hdrBuf[kFrameHeaderSize] = {};
     SteadyClock::time_point deadline{};
     const PipeIoStatus hdrSt = overlappedReadExact(
         pipe, ioEvent, stopEvent, hdrBuf, kFrameHeaderSize,
-        firstByteTimeoutMs, frameTimeoutMs, &deadline, outWinError);
+        firstByteTimeoutMs, frameTimeoutMs, &deadline, outWinError, outPartialFrame);
     if (hdrSt != PipeIoStatus::Ok) {
         return hdrSt;
     }
+    if (outPartialFrame) *outPartialFrame = true;
 
     return readPayloadForHeader(
         pipe, ioEvent, stopEvent, hdrBuf, deadline,

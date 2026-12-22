@@ -26,9 +26,12 @@ namespace mokz::ipc {
 inline constexpr std::uint32_t kDefaultMaxConnections             = 64u;
 inline constexpr std::uint32_t kDefaultMaxConnectionsPerPid       = 16u;
 inline constexpr std::uint32_t kDefaultMaxUnprivilegedConnections = 32u;
+inline constexpr std::uint32_t kDefaultMaxPendingConnections      = 16u;
+inline constexpr std::uint32_t kDefaultMaxUnknownPidConnections   = 4u;
 inline constexpr std::uint32_t kDefaultInitialAuthTimeoutMs       = 5000u;
 inline constexpr std::uint32_t kDefaultFrameTimeoutMs             = 2000u;
 inline constexpr std::uint32_t kDefaultSessionlessIdleTimeoutMs   = 30000u;
+inline constexpr std::uint32_t kDefaultActiveSessionPollMs        = 60000u;
 inline constexpr std::uint32_t kDefaultPipeBufferSize             = 64u * 1024u;
 inline constexpr std::uint32_t kDefaultPipeWaitTimeoutMs          = 100u;
 inline constexpr std::uint32_t kDefaultAcceptErrorBackoffMs       = 50u;
@@ -38,6 +41,7 @@ enum class AdmissionResult : std::uint8_t {
     TotalLimitExceeded,
     PerPidLimitExceeded,
     UnprivilegedQuotaExceeded,
+    PendingLimitExceeded,
 };
 
 inline constexpr std::string_view admissionResultName(AdmissionResult r) noexcept {
@@ -46,6 +50,7 @@ inline constexpr std::string_view admissionResultName(AdmissionResult r) noexcep
     case AdmissionResult::TotalLimitExceeded:        return "total_limit_exceeded";
     case AdmissionResult::PerPidLimitExceeded:       return "per_pid_limit_exceeded";
     case AdmissionResult::UnprivilegedQuotaExceeded: return "unprivileged_quota_exceeded";
+    case AdmissionResult::PendingLimitExceeded:      return "pending_limit_exceeded";
     }
     return "unknown";
 }
@@ -54,6 +59,8 @@ struct ConnectionAdmissionLimits {
     std::uint32_t maxConnections             = kDefaultMaxConnections;
     std::uint32_t maxConnectionsPerPid       = kDefaultMaxConnectionsPerPid;
     std::uint32_t maxUnprivilegedConnections = kDefaultMaxUnprivilegedConnections;
+    std::uint32_t maxPendingConnections      = kDefaultMaxPendingConnections;
+    std::uint32_t maxUnknownPidConnections   = kDefaultMaxUnknownPidConnections;
 };
 
 // 接続総数・PID 別上限・AppContainer/Low IL クォータを原子的かつ OS 非依存に管理する。
@@ -69,14 +76,19 @@ public:
         connections_.clear();
         pidCounts_.clear();
         unprivilegedCount_ = 0;
+        pendingCount_      = 0;
+        unknownPidCount_   = 0;
         totalConnections_.store(0, std::memory_order_release);
     }
 
-    // 受付直後（ワーカースレッド生成前）の接続スロット確保（総数 + PID 上限）
+    // 受付直後（ワーカースレッド生成前）の接続スロット確保（総数 + pending 上限 + PID 上限）
     AdmissionResult tryAcquireOnAccept(std::uint64_t connectionId, std::uint32_t clientPid) {
         std::lock_guard lock(mutex_);
         if (connections_.size() >= limits_.maxConnections) {
             return AdmissionResult::TotalLimitExceeded;
+        }
+        if (limits_.maxPendingConnections == 0 || pendingCount_ >= limits_.maxPendingConnections) {
+            return AdmissionResult::PendingLimitExceeded;
         }
         if (clientPid != 0) {
             const auto pit = pidCounts_.find(clientPid);
@@ -84,12 +96,21 @@ public:
             if (limits_.maxConnectionsPerPid == 0 || currentPidCount >= limits_.maxConnectionsPerPid) {
                 return AdmissionResult::PerPidLimitExceeded;
             }
+        } else {
+            // L11: PID 未取得接続を無制限に許可しない（最小バケットで制限）
+            if (limits_.maxUnknownPidConnections == 0 ||
+                unknownPidCount_ >= limits_.maxUnknownPidConnections) {
+                return AdmissionResult::PerPidLimitExceeded;
+            }
         }
 
-        connections_.emplace(connectionId, ConnectionRecord{clientPid, false});
+        connections_.emplace(connectionId, ConnectionRecord{clientPid, false, false});
         if (clientPid != 0) {
             ++pidCounts_[clientPid];
+        } else {
+            ++unknownPidCount_;
         }
+        ++pendingCount_;
         totalConnections_.store(static_cast<std::uint32_t>(connections_.size()), std::memory_order_release);
         return AdmissionResult::Allowed;
     }
@@ -122,12 +143,17 @@ public:
         }
 
         if (needPidAssign) {
+            if (unknownPidCount_ > 0) --unknownPidCount_;
             rec.clientPid = client.clientPid;
             ++pidCounts_[client.clientPid];
         }
         if (unprivileged && !rec.isUnprivileged) {
             rec.isUnprivileged = true;
             ++unprivilegedCount_;
+        }
+        if (!rec.isAuthenticated) {
+            rec.isAuthenticated = true;
+            if (pendingCount_ > 0) --pendingCount_;
         }
         return AdmissionResult::Allowed;
     }
@@ -151,9 +177,14 @@ public:
                     --pit->second;
                 }
             }
+        } else if (unknownPidCount_ > 0) {
+            --unknownPidCount_;
         }
         if (rec.isUnprivileged && unprivilegedCount_ > 0) {
             --unprivilegedCount_;
+        }
+        if (!rec.isAuthenticated && pendingCount_ > 0) {
+            --pendingCount_;
         }
         totalConnections_.store(static_cast<std::uint32_t>(connections_.size()), std::memory_order_release);
     }
@@ -164,6 +195,7 @@ public:
 
     std::uint32_t pidConnectionCount(std::uint32_t pid) const {
         std::lock_guard lock(mutex_);
+        if (pid == 0) return unknownPidCount_;
         auto it = pidCounts_.find(pid);
         return it != pidCounts_.end() ? it->second : 0u;
     }
@@ -173,10 +205,16 @@ public:
         return unprivilegedCount_;
     }
 
+    std::uint32_t pendingConnections() const {
+        std::lock_guard lock(mutex_);
+        return pendingCount_;
+    }
+
 private:
     struct ConnectionRecord {
-        std::uint32_t clientPid      = 0;
-        bool          isUnprivileged = false;
+        std::uint32_t clientPid       = 0;
+        bool          isUnprivileged  = false;
+        bool          isAuthenticated = false;
     };
 
     mutable std::mutex                               mutex_;
@@ -184,6 +222,8 @@ private:
     std::unordered_map<std::uint64_t, ConnectionRecord> connections_;
     std::unordered_map<std::uint32_t, std::uint32_t> pidCounts_;
     std::uint32_t                                    unprivilegedCount_ = 0;
+    std::uint32_t                                    pendingCount_      = 0;
+    std::uint32_t                                    unknownPidCount_   = 0;
     std::atomic<std::uint32_t>                       totalConnections_{0};
 };
 
@@ -227,6 +267,8 @@ struct PipeServerConfig {
     std::uint32_t maxConnections             = kDefaultMaxConnections;
     std::uint32_t maxConnectionsPerPid       = kDefaultMaxConnectionsPerPid;
     std::uint32_t maxUnprivilegedConnections = kDefaultMaxUnprivilegedConnections;
+    std::uint32_t maxPendingConnections      = kDefaultMaxPendingConnections;
+    std::uint32_t maxUnknownPidConnections   = kDefaultMaxUnknownPidConnections;
     std::uint32_t initialAuthTimeoutMs       = kDefaultInitialAuthTimeoutMs;
     std::uint32_t frameTimeoutMs             = kDefaultFrameTimeoutMs;
     std::uint32_t sessionlessIdleTimeoutMs   = kDefaultSessionlessIdleTimeoutMs;

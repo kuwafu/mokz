@@ -21,10 +21,12 @@
 #include "tray_icon.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cwchar>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -49,9 +51,13 @@ struct ServerCliOptions {
 
 std::uint32_t parseUint32Or(const wchar_t* s, std::uint32_t fallback) noexcept {
     if (s == nullptr || *s == L'\0') return fallback;
+    errno = 0;
     wchar_t* end = nullptr;
     const unsigned long v = std::wcstoul(s, &end, 10);
-    if (end == s || *end != L'\0') return fallback;
+    if (errno == ERANGE || end == s || *end != L'\0' ||
+        v > (std::numeric_limits<std::uint32_t>::max)()) {
+        return fallback;
+    }
     return static_cast<std::uint32_t>(v);
 }
 
@@ -409,10 +415,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             });
             return 0;
         }
-        logger.log(mokz::server::LogLevel::Warn, "mutex_squatting_detected", {
+        logger.log(mokz::server::LogLevel::Error, "mutex_squatting_detected", {
             {"mutex", mokz::ipc::wideToUtf8(mutexName)},
             {"integrity_rid", std::to_string(mutexIl)},
             {"win32_error", std::to_string(mutexErr)},
+            {"action", "continuing_with_first_pipe_instance_guard"},
         });
     }
 
@@ -431,6 +438,19 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             {"win32_error", std::to_string(::GetLastError())},
         });
         return 1;
+    }
+    if (::GetLastError() == ERROR_ALREADY_EXISTS) {
+        std::uint32_t evIl = 0;
+        std::uint32_t evErr = ERROR_SUCCESS;
+        if (!mokz::ipc::verifyKernelObjectOwnerAndIntegrity(
+                readyEvent.get(), identity, SECURITY_MANDATORY_MEDIUM_RID, &evIl, &evErr)) {
+            logger.log(mokz::server::LogLevel::Error, "ready_event_squatting_detected", {
+                {"event", mokz::ipc::wideToUtf8(readyName)},
+                {"integrity_rid", std::to_string(evIl)},
+                {"win32_error", std::to_string(evErr)},
+            });
+            return 1;
+        }
     }
     ::ResetEvent(readyEvent.get());
 
@@ -504,12 +524,27 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     wc.lpfnWndProc   = &serverWindowProc;
     wc.hInstance     = hInstance;
     wc.lpszClassName = kServerWindowClass;
-    if (::RegisterClassExW(&wc) == 0 && ::GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
-        logger.log(mokz::server::LogLevel::Error, "window_class_register_failed", {
-            {"win32_error", std::to_string(::GetLastError())},
-        });
-        return 1;
+    bool registeredClass = false;
+    if (::RegisterClassExW(&wc) == 0) {
+        if (::GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+            logger.log(mokz::server::LogLevel::Error, "window_class_register_failed", {
+                {"win32_error", std::to_string(::GetLastError())},
+            });
+            return 1;
+        }
+    } else {
+        registeredClass = true;
     }
+
+    struct WindowClassGuard {
+        HINSTANCE hInst;
+        bool      active;
+        ~WindowClassGuard() noexcept {
+            if (active) {
+                ::UnregisterClassW(kServerWindowClass, hInst);
+            }
+        }
+    } classGuard{hInstance, registeredClass};
 
     ServerWindowContext winCtx;
     winCtx.logger          = &logger;
@@ -543,7 +578,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         ::PostMessageW(hwnd, kMsgAppShutdown, 0, 0);
     };
     pipeCfg.logCallback = [&logger](int level, std::string_view event, std::string_view detail) {
-        logger.logSimple(static_cast<mokz::server::LogLevel>(level), event, detail);
+        const auto lvl = static_cast<mokz::server::LogLevel>(level);
+        if (lvl == mokz::server::LogLevel::Warn) {
+            logger.logSimpleRateLimited(lvl, event, detail, std::chrono::seconds(10));
+        } else {
+            logger.logSimple(lvl, event, detail);
+        }
     };
 
     mokz::ipc::PipeServer pipeServer(std::move(pipeCfg));
@@ -588,7 +628,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     winCtx.beginShutdown("main_exit");
     trayIcon.remove();
     winCtx.trayIcon = nullptr;
-    ::UnregisterClassW(kServerWindowClass, hInstance);
     logger.log(mokz::server::LogLevel::Info, "server_exited");
     return 0;
 }

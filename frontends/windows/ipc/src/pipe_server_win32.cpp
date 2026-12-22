@@ -97,6 +97,8 @@ bool PipeServer::start(IPipeRequestHandler& handler, std::uint32_t* outWinError)
         config_.maxConnections,
         config_.maxConnectionsPerPid,
         config_.maxUnprivilegedConnections,
+        config_.maxPendingConnections,
+        config_.maxUnknownPidConnections,
     });
     stopping_.store(false, std::memory_order_release);
     running_.store(true, std::memory_order_release);
@@ -385,23 +387,37 @@ void PipeServer::workerLoop(std::uint64_t connectionId, HANDLE pipeHandle) {
                 firstHdrBuf, firstDeadline,
                 hdr, payload, &hdrErr, &ioErr);
         } else {
-            // I-3: アクティブセッション保持中の接続は stopEvent_ 割込可能な無期限待機とし、
-            // セッション未保持接続は sessionlessIdleTimeoutMs でアイドル切断してスロット枯渇を防ぐ。
-            bool hasSession = false;
-            try {
-                hasSession = handler_->hasActiveSession(connectionId);
-            } catch (...) {
-                hasSession = false;
+            // H5: アクティブセッション保持中は 60 秒周期でセッション有無を再確認しつつ待機を継続し
+            // （長時間放置した通常のメモ帳等を誤切断しない）、TTL 回収後は sessionlessIdleTimeoutMs で
+            // 接続スロットを回収する。1 バイト以上受信後のフレーム途切れは frameTimeoutMs (2 秒) で切断する。
+            bool partialFrame = false;
+            bool gotFrame = false;
+            while (!stopping_.load(std::memory_order_acquire)) {
+                bool hasSession = false;
+                try {
+                    hasSession = handler_->hasActiveSession(connectionId);
+                } catch (...) {
+                    hasSession = false;
+                }
+                const DWORD firstByteTimeoutMs = hasSession
+                    ? static_cast<DWORD>(kDefaultActiveSessionPollMs)
+                    : (config_.sessionlessIdleTimeoutMs == 0
+                           ? INFINITE
+                           : static_cast<DWORD>(config_.sessionlessIdleTimeoutMs));
+                readSt = detail::readFrame(
+                    pipeHandle, ioEvent, stopEvent_,
+                    firstByteTimeoutMs,
+                    config_.frameTimeoutMs,
+                    hdr, payload, &hdrErr, &ioErr, &partialFrame);
+                if (readSt == detail::PipeIoStatus::Timeout && !partialFrame && hasSession) {
+                    continue;
+                }
+                gotFrame = (readSt == detail::PipeIoStatus::Ok);
+                break;
             }
-            const DWORD firstByteTimeoutMs =
-                (hasSession || config_.sessionlessIdleTimeoutMs == 0)
-                    ? INFINITE
-                    : static_cast<DWORD>(config_.sessionlessIdleTimeoutMs);
-            readSt = detail::readFrame(
-                pipeHandle, ioEvent, stopEvent_,
-                firstByteTimeoutMs,
-                config_.frameTimeoutMs,
-                hdr, payload, &hdrErr, &ioErr);
+            if (!gotFrame && readSt == detail::PipeIoStatus::Ok) {
+                break;
+            }
         }
 
         if (readSt != detail::PipeIoStatus::Ok) {

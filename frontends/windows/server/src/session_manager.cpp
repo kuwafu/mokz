@@ -194,6 +194,29 @@ void SessionManager::registerConnection(std::uint64_t connectionId) {
     (void)getOrCreateConnectionLocked(connectionId);
 }
 
+void SessionManager::registerConnection(std::uint64_t connectionId,
+                                        const ipc::VerifiedClientInfo& client) {
+    std::lock_guard lock(mutex_);
+    auto slot = getOrCreateConnectionLocked(connectionId);
+    slot->isUnprivileged = client.isUnprivileged();
+    slot->verifiedPid    = client.clientPid;
+}
+
+void SessionManager::releaseUnprivilegedQuotaLocked(const SessionEntry& entry) noexcept {
+    if (!entry.isUnprivileged) return;
+    if (unprivilegedSessionCount_ > 0) {
+        --unprivilegedSessionCount_;
+    }
+    auto pit = unprivilegedPidSessions_.find(entry.quotaPid);
+    if (pit != unprivilegedPidSessions_.end()) {
+        if (pit->second <= 1u) {
+            unprivilegedPidSessions_.erase(pit);
+        } else {
+            --pit->second;
+        }
+    }
+}
+
 std::size_t SessionManager::destroyConnectionSessions(std::uint64_t connectionId) {
     std::shared_ptr<ConnectionSlot>                connSlot;
     std::vector<std::shared_ptr<SessionEntry>>     removed;
@@ -208,6 +231,7 @@ std::size_t SessionManager::destroyConnectionSessions(std::uint64_t connectionId
 
         for (auto it = sessions_.begin(); it != sessions_.end();) {
             if (it->second->connectionId == connectionId) {
+                releaseUnprivilegedQuotaLocked(*it->second);
                 removed.push_back(std::move(it->second));
                 it = sessions_.erase(it);
             } else {
@@ -251,22 +275,43 @@ ipc::Status SessionManager::createSession(std::uint64_t connectionId,
             return ipc::Status::SessionLimitExceeded;
         }
 
-        auto entry          = std::make_shared<SessionEntry>();
-        entry->sessionId    = generateSessionIdLocked();
-        entry->connectionId = connectionId;
-        entry->clientPid    = req.clientPid;
-        entry->clientArch   = req.clientArch;
-        entry->clientName   = req.clientName;
-        entry->owner        = connSlot;
-        entry->session      = std::make_unique<mokz::MokzSession>(
+        const bool unprivileged = connSlot->isUnprivileged;
+        const std::uint32_t quotaPid = (connSlot->verifiedPid != 0) ? connSlot->verifiedPid : req.clientPid;
+        if (unprivileged) {
+            if (config_.maxUnprivilegedTotalSessions == 0 ||
+                unprivilegedSessionCount_ >= config_.maxUnprivilegedTotalSessions) {
+                return ipc::Status::SessionLimitExceeded;
+            }
+            const auto pit = unprivilegedPidSessions_.find(quotaPid);
+            const std::size_t pidCount = (pit != unprivilegedPidSessions_.end()) ? pit->second : 0u;
+            if (config_.maxUnprivilegedSessionsPerPid == 0 ||
+                pidCount >= config_.maxUnprivilegedSessionsPerPid) {
+                return ipc::Status::SessionLimitExceeded;
+            }
+        }
+
+        auto entry            = std::make_shared<SessionEntry>();
+        entry->sessionId      = generateSessionIdLocked();
+        entry->connectionId   = connectionId;
+        entry->clientPid      = req.clientPid;
+        entry->quotaPid       = quotaPid;
+        entry->isUnprivileged = unprivileged;
+        entry->clientArch     = req.clientArch;
+        entry->clientName     = req.clientName;
+        entry->owner          = connSlot;
+        entry->session        = std::make_unique<mokz::MokzSession>(
             runtime_, connSlot->workspace, mokz::FrontendCapabilities::windowsTsfGrid());
-        entry->lastActive   = Clock::now();
+        entry->lastActive     = Clock::now();
 
         outSessionId       = entry->sessionId;
         outInitialSnapshot = entry->session->snapshot(false);
 
         sessions_.emplace(entry->sessionId, std::move(entry));
         ++connSlot->sessionCount;
+        if (unprivileged) {
+            ++unprivilegedSessionCount_;
+            ++unprivilegedPidSessions_[quotaPid];
+        }
     }
 
     return ipc::Status::Ok;
@@ -282,6 +327,7 @@ ipc::Status SessionManager::destroySession(std::uint64_t connectionId, std::uint
         }
         entry = std::move(it->second);
         sessions_.erase(it);
+        releaseUnprivilegedQuotaLocked(*entry);
         if (entry->owner && entry->owner->sessionCount > 0) {
             --entry->owner->sessionCount;
         }
@@ -513,6 +559,7 @@ std::size_t SessionManager::reapIdleSessions(Clock::time_point now) {
         for (auto it = sessions_.begin(); it != sessions_.end();) {
             auto& entry = it->second;
             if (entry->inFlight == 0 && (now - entry->lastActive) >= config_.idleTtl) {
+                releaseUnprivilegedQuotaLocked(*entry);
                 if (entry->owner && entry->owner->sessionCount > 0) {
                     --entry->owner->sessionCount;
                 }
@@ -537,6 +584,8 @@ void SessionManager::clearAll() {
         std::lock_guard lock(mutex_);
         oldSessions.swap(sessions_);
         oldConns.swap(connections_);
+        unprivilegedPidSessions_.clear();
+        unprivilegedSessionCount_ = 0;
     }
     // 必ずセッションを先に破棄し、その後接続ワークスペースを破棄する
     oldSessions.clear();
@@ -551,6 +600,17 @@ std::uint32_t SessionManager::activeSessionCount() const noexcept {
 std::uint32_t SessionManager::activeConnectionCount() const noexcept {
     std::lock_guard lock(mutex_);
     return static_cast<std::uint32_t>(connections_.size());
+}
+
+std::uint32_t SessionManager::unprivilegedSessionCount() const noexcept {
+    std::lock_guard lock(mutex_);
+    return static_cast<std::uint32_t>(unprivilegedSessionCount_);
+}
+
+std::uint32_t SessionManager::unprivilegedPidSessionCount(std::uint32_t pid) const {
+    std::lock_guard lock(mutex_);
+    auto it = unprivilegedPidSessions_.find(pid);
+    return it != unprivilegedPidSessions_.end() ? static_cast<std::uint32_t>(it->second) : 0u;
 }
 
 bool SessionManager::hasActiveSessionForConnection(std::uint64_t connectionId) const noexcept {

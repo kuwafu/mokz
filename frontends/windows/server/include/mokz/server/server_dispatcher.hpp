@@ -59,7 +59,9 @@ public:
 
     // 低頻度タイミング（保守タイマー・CreateSession 等）で config.ini / user_dict.tsv の更新を検知して再読込し、
     // アイドル状態のセッションへプロファイル変更を反映する。キー処理ホットパスからは呼ばないこと。
+    static constexpr std::chrono::milliseconds kCreateSessionReloadMinInterval{1000};
     bool reloadConfigIfChanged() noexcept;
+    bool reloadConfigIfChangedThrottled() noexcept;
 
     // 履歴デバウンス保存・即時フラッシュ
     void markHistoryDirty() noexcept;
@@ -86,6 +88,7 @@ private:
     std::atomic<bool> shuttingDown_{false};
 
     std::mutex          configSyncMutex_;
+    Clock::time_point   lastReloadCheck_{};
     mokz::KeymapProfile syncedProfile_       = mokz::KeymapProfile::Mozc;
     bool                deferredProfileSync_ = false;
 

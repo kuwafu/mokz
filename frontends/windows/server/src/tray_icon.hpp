@@ -8,9 +8,12 @@
 #endif
 #include <windows.h>
 
+#include <atomic>
 #include <filesystem>
 #include <functional>
+#include <mutex>
 #include <string_view>
+#include <thread>
 
 namespace mokz::server {
 
@@ -40,7 +43,7 @@ public:
 
     UINT taskbarCreatedMessage() const noexcept { return taskbarCreatedMsg_; }
     bool isAdded() const noexcept { return added_; }
-    bool isShuttingDown() const noexcept { return shuttingDown_; }
+    bool isShuttingDown() const noexcept { return shuttingDown_.load(std::memory_order_acquire); }
 
     void handleCallbackMessage(WPARAM wParam, LPARAM lParam) noexcept;
 
@@ -49,6 +52,7 @@ private:
     void launchSettingsApp() noexcept;
     void openDataFolder() noexcept;
     void openUserDictFile() noexcept;
+    void joinOpenFolderThread() noexcept;
     void warn(std::string_view event, std::string_view detail) const noexcept;
 
     static constexpr UINT kIconId            = 1;
@@ -61,7 +65,10 @@ private:
     WarnCallback          onWarn_;
     UINT                  taskbarCreatedMsg_ = 0;
     bool                  added_             = false;
-    bool                  shuttingDown_      = false;
+    std::atomic<bool>     shuttingDown_{false};
+    std::atomic<bool>     openFolderRunning_{false};
+    std::mutex            threadMutex_;
+    std::thread           openFolderThread_;
 };
 
 } // namespace mokz::server

@@ -9,6 +9,7 @@
 
 #include "mokz/engine_runtime.hpp"
 #include "mokz/ipc/messages.hpp"
+#include "mokz/ipc/pipe_security.hpp"
 #include "mokz/nlp/engine_workspace.hpp"
 #include "mokz/session/mokz_session.hpp"
 
@@ -26,9 +27,11 @@
 namespace mokz::server {
 
 struct SessionManagerConfig {
-    std::size_t          maxSessionsPerConnection = 64;
-    std::size_t          maxTotalSessions         = 1024;
+    std::size_t          maxSessionsPerConnection      = 64;
+    std::size_t          maxTotalSessions              = 1024;
     std::chrono::seconds idleTtl{1800}; // 既定 30 分
+    std::size_t          maxUnprivilegedTotalSessions  = 256; // H5: Medium+ IL 向けに 768 枠を予約
+    std::size_t          maxUnprivilegedSessionsPerPid = 32;  // H5: 単一 AppContainer/Low IL PID の占有防止
 };
 
 class SessionManager {
@@ -43,6 +46,7 @@ public:
 
     // 接続の初期登録（任意。createSession 時に未登録なら遅延作成される）
     void registerConnection(std::uint64_t connectionId);
+    void registerConnection(std::uint64_t connectionId, const ipc::VerifiedClientInfo& client);
 
     // パイプ切断時に呼び出し、該当接続が所有する全セッションと EngineWorkspace を即時破棄する
     std::size_t destroyConnectionSessions(std::uint64_t connectionId);
@@ -101,6 +105,8 @@ public:
 
     std::uint32_t activeSessionCount() const noexcept;
     std::uint32_t activeConnectionCount() const noexcept;
+    std::uint32_t unprivilegedSessionCount() const noexcept;
+    std::uint32_t unprivilegedPidSessionCount(std::uint32_t pid) const;
     bool          hasActiveSessionForConnection(std::uint64_t connectionId) const noexcept;
 
 private:
@@ -108,13 +114,17 @@ private:
         std::uint64_t         connectionId = 0;
         std::mutex            execMutex; // この接続専用 EngineWorkspace の排他（他接続とは無競合）
         mokz::EngineWorkspace workspace;
-        std::size_t           sessionCount = 0; // SessionManager::mutex_ 保護下
+        std::size_t           sessionCount   = 0;     // SessionManager::mutex_ 保護下
+        bool                  isUnprivileged = false; // SessionManager::mutex_ 保護下
+        std::uint32_t         verifiedPid    = 0;     // SessionManager::mutex_ 保護下
     };
 
     struct SessionEntry {
         std::uint64_t                      sessionId    = 0;
         std::uint64_t                      connectionId = 0;
         std::uint32_t                      clientPid    = 0;
+        std::uint32_t                      quotaPid     = 0;     // H5: 検証済み PID（未特権クォータ計上用）
+        bool                               isUnprivileged = false; // H5: 未特権セッション計上フラグ
         ipc::ClientArch                    clientArch   = ipc::ClientArch::Unknown;
         std::string                        clientName;
         // 重要: owner は session より先に宣言する。これにより ~SessionEntry() で
@@ -130,6 +140,7 @@ private:
 
     std::shared_ptr<ConnectionSlot> getOrCreateConnectionLocked(std::uint64_t connectionId);
     std::uint64_t                   generateSessionIdLocked();
+    void                            releaseUnprivilegedQuotaLocked(const SessionEntry& entry) noexcept;
 
     template <class Fn>
     ipc::Status withSession(std::uint64_t connectionId, std::uint64_t sessionId, Fn&& fn);
@@ -140,6 +151,8 @@ private:
     mutable std::mutex mutex_;
     std::unordered_map<std::uint64_t, std::shared_ptr<ConnectionSlot>> connections_;
     std::unordered_map<std::uint64_t, std::shared_ptr<SessionEntry>>   sessions_;
+    std::unordered_map<std::uint32_t, std::size_t>                     unprivilegedPidSessions_;
+    std::size_t                                                        unprivilegedSessionCount_ = 0;
     std::mt19937_64 fallbackRng_;
 };
 
