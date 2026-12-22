@@ -226,10 +226,24 @@ void centerWindowOnWorkArea(HWND hwnd, int winW, int winH) noexcept {
     ::SetWindowPos(hwnd, nullptr, x, y, winW, winH, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
+void syncRadioTabStop(const SettingsState& st, bool isMsIme) noexcept {
+    auto setTabStop = [](HWND ctrl, bool enable) noexcept {
+        if (ctrl == nullptr) return;
+        const LONG_PTR style = ::GetWindowLongPtrW(ctrl, GWL_STYLE);
+        const LONG_PTR next  = enable ? (style | WS_TABSTOP) : (style & ~static_cast<LONG_PTR>(WS_TABSTOP));
+        if (next != style) {
+            ::SetWindowLongPtrW(ctrl, GWL_STYLE, next);
+        }
+    };
+    setTabStop(st.radMozc, !isMsIme);
+    setTabStop(st.radMsIme, isMsIme);
+}
+
 void applyConfigToControls(const SettingsState& st, const mokz::MokzConfig& cfg) noexcept {
     const bool isMsIme = (cfg.profile == mokz::KeymapProfile::MsIme);
     ::SendMessageW(st.radMozc, BM_SETCHECK, isMsIme ? BST_UNCHECKED : BST_CHECKED, 0);
     ::SendMessageW(st.radMsIme, BM_SETCHECK, isMsIme ? BST_CHECKED : BST_UNCHECKED, 0);
+    syncRadioTabStop(st, isMsIme);
     ::SendMessageW(st.chkUserDict, BM_SETCHECK, cfg.userDict ? BST_CHECKED : BST_UNCHECKED, 0);
     ::SendMessageW(st.chkLearning, BM_SETCHECK, cfg.learning ? BST_CHECKED : BST_UNCHECKED, 0);
 }
@@ -362,7 +376,7 @@ bool createAllControls(HWND hwnd, SettingsState& st, HINSTANCE hInst) noexcept {
         hwnd, L"BUTTON", L"MS-IME 互換", BS_AUTORADIOBUTTON, kIdRadMsIme, hInst);
 
     st.grpFeatures = createCtrl(
-        hwnd, L"BUTTON", L"機能設定", BS_GROUPBOX, kIdGroupFeatures, hInst);
+        hwnd, L"BUTTON", L"機能設定", BS_GROUPBOX | WS_GROUP, kIdGroupFeatures, hInst);
     st.chkUserDict = createCtrl(
         hwnd, L"BUTTON", L"ユーザー辞書を有効にする (user_dict.tsv)",
         BS_AUTOCHECKBOX | WS_TABSTOP, kIdChkUserDict, hInst);
@@ -408,7 +422,7 @@ LRESULT CALLBACK settingsWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     case WM_NCCREATE: {
         const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
         ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
-        return TRUE;
+        return ::DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 
     case WM_CREATE: {
@@ -467,6 +481,12 @@ LRESULT CALLBACK settingsWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             return 0;
         }
         switch (id) {
+        case kIdRadMozc:
+            syncRadioTabStop(*st, false);
+            return 0;
+        case kIdRadMsIme:
+            syncRadioTabStop(*st, true);
+            return 0;
         case kIdBtnOpenDir:
             openDataFolder(hwnd, *st);
             return 0;
