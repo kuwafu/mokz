@@ -19,7 +19,7 @@ C++20 製の完全ローカル日本語 IME です（**非 LLM・`llama.cpp` 不
 | v2 追加アセット合計 | **743,936 B（726.5 KiB）**（`en_dict.bin` + `bio_tagger.bin` + `reranker_v2.bin`、リポジトリ同梱） |
 | Windows x64 生成物サイズ | `mokz_server.exe` 1,219,072 B / `mokz_tsf_x64.dll` 305,152 B / `mokz.exe` 297,472 B（ローカル MSVC x64 Release 実測、静的 CRT） |
 | 対応 OS / フロントエンド | Windows 10/11（TSF x64/x86 + 常駐サーバー）/ Linux（Fcitx5・IBus） |
-| GUI フレームワーク依存 | ゼロ（Electron / Qt 非依存）。設定 UI は別プロセスの標準 PowerShell + WinForms（TSF DLL 非同梱） |
+| GUI フレームワーク依存 | ゼロ（Electron / Qt 非依存）。設定 UI は別プロセスの軽量 Win32 GUI `mokz_settings.exe`（通知領域の `mokz_server.exe` アイコンから起動可、初回ウィザード・互換用 PowerShell + WinForms 同梱、TSF DLL 非同梱） |
 | CI 検証マトリクス | Ubuntu 22.04 / 24.04・Fedora・Arch Linux・Windows MSVC x64 / x86（[ci.yml](.github/workflows/ci.yml)） |
 
 ※ ベース辞書 3 点（`dict.bin` / `kenlm.binary` / `reranker.bin`）は本リポジトリ未同梱で、CI では `v1.0.1` リリースアーカイブから取得します。常駐メモリ（RSS）と変換レイテンシの最新実測ログはリポジトリ内にないため、上記表には記載していません（[ベンチマーク](#ベンチマーク) 参照）。
@@ -34,9 +34,9 @@ C++20 製の完全ローカル日本語 IME です（**非 LLM・`llama.cpp` 不
   - `marisa-trie` は静的リンク。外部 ML ランタイム不要。
   - SIMD 対応: 既定の `RerankerV2Engine`（`CnnGbdtV2`）はコンパイル時 SSE4.1 / AVX2（`_mm_madd_epi16` 4 チャネルタイリング）＋ スカラフォールバック。フォールバックの `RerankerEngine`（`GruV1`）は起動時 CPUID / `xgetbv(0)` 判定による TU 分離ディスパッチ（AVX-512 / AVX2+FMA / Scalar）。
 - **1 コア × 3 フロントエンド共通化**
-  - Windows はホストアプリにロードされる薄い TSF TIP DLL（`mokz_tsf_x64.dll` / `mokz_tsf_x86.dll`、`mokz_core` 非リンク、`/MT`・`/guard:cf`、`DllMain` Loader Lock 回避）と、64bit 常駐変換サーバー `mokz_server.exe` を Named Pipe IPC v3 で分離。
+  - Windows はホストアプリにロードされる薄い TSF TIP DLL（`mokz_tsf_x64.dll` / `mokz_tsf_x86.dll`、`mokz_core` 非リンク、`/MT`・`/guard:cf`、`DllMain` Loader Lock 回避）と、64bit 常駐変換サーバー `mokz_server.exe` を Named Pipe IPC v4 で分離。
   - Linux は Fcitx5 アドオン（`libmokz.so`）と IBus エンジン（`ibus-engine-mokz`）が同じ `mokz_core` を使用。
-  - IPC v3（[protocol.hpp](frontends/windows/ipc/include/mokz/ipc/protocol.hpp)）は固定 24 バイトヘッダ + 明示 LE シリアライズ。`protocol_version` 不一致（旧 v1/v2 混在）時は `HeaderError::VersionMismatch` で安全に切断。AppContainer / LPAC 向け SDDL と二段トークン認証（`TokenUser` / `TokenSessionId` 一致検証）を実装。
+  - IPC v4（[protocol.hpp](frontends/windows/ipc/include/mokz/ipc/protocol.hpp)）は固定 24 バイトヘッダ + 明示 LE シリアライズ。`protocol_version` 不一致（旧 v1〜v3 混在）時は `HeaderError::VersionMismatch` で安全に切断。AppContainer / LPAC 向け SDDL と二段トークン認証（`TokenUser` / `TokenSessionId` 一致検証）を実装。
 - **GUI フレームワークゼロ・設定正本 `config.ini` 1 枚**
   - `profile` / `user_dict` / `learning` の 3 項目のみを公開し、CLI（`mokz config`、C++20 標準ライブラリのみ）で対話・非対話の双方から更新可能。
   - Windows の設定画面は別プロセスの軽量 Win32 GUI `mokz_settings.exe`（スタートメニュー「Mokz 設定」、通知領域の `mokz_server.exe` アイコンのダブルクリック／右クリックから起動。TSF DLL に UI を混在させません）。初回ウィザード・互換用途として PowerShell + WinForms（`configure.bat` / `configure.ps1`、`ps2exe` 不使用）も同梱します。
@@ -166,7 +166,7 @@ sudo ./install.sh
 | `Escape` | `ε` | （到達不能） | 編集開始前の `β` / `γ` へロールバック |
 | `Shift + Escape` | `β` / `γ` / `ε` | 読みへ全戻し → `α` | 読みへ全戻し → `α` |
 | `Ctrl + Z` | `α` / `β` / `γ` | 消去（`α`）または読みへ全戻し（`β`/`γ`） | アプリへ透過 |
-| `BackSpace` | `β` | 読みへ全戻し → `α` | 文節末尾 1 文字削除 → `ε` |
+| `BackSpace` | `β` | 読みへ全戻し → `α` | 確定前全文を漢字混じりのまま `α` へ展開し末尾 1 文字削除（B2 フラット編集・学習非汚染） |
 | `BackSpace` | `γ` | 読みへ全戻し → `α` | 候補窓を閉じる（選択保持）→ `β` |
 | `Delete` | `β` | 読みへ全戻し → `α` | 全読み展開して先頭 1 文字削除 → `ε` |
 | `Delete` | `γ` | 読みへ全戻し → `α` | 候補窓を閉じる（選択保持）→ `β` |
@@ -279,8 +279,9 @@ mokz/
 │   ├── fcitx5/                 # Linux Fcitx5 アドオン (libmokz.so)
 │   ├── ibus/                   # Linux IBus エンジン (ibus-engine-mokz + mokz.xml)
 │   └── windows/                # Windows Out-of-Process 構成
-│       ├── ipc/                #   Named Pipe IPC v3（SDDL / 二段認証 / Overlapped / サーキットブレーカー）
+│       ├── ipc/                #   Named Pipe IPC v4（SDDL / 二段認証 / Overlapped / サーキットブレーカー）
 │       ├── server/             #   常駐サーバー mokz_server.exe (x64, 接続別 EngineWorkspace)
+│       ├── settings/           #   軽量 Win32 設定 UI mokz_settings.exe (x64)
 │       ├── tsf/                #   薄い TSF TIP DLL (mokz_tsf_x64.dll / mokz_tsf_x86.dll, コア非リンク)
 │       ├── cli/                #   IPC 診断・E2E・負荷テスト CLI (mokz_ipc_cli.exe)
 │       └── bench/              #   ロード・変換・IPC レイテンシ計測 CLI (mokz_bench.exe)
@@ -352,8 +353,7 @@ ctest --preset win-x86-tsf-release --output-on-failure
 
 以下は現行実装に**含まれていない予約・検討項目**です。
 
-- **`commit_on_segment_move = true`（パターン B / Phase 5 候補）**: `config.ini` でのパース・保持のみ実装済みで、`MokzSession` の `→` 部分確定オーバーライドおよび複数列グリッド衝突回避は未接続。
-- **`fcitx5-configtool`（`FCITX_CONFIGURATION`）連携**: `packaging/conf/inputmethod/mokz.conf` は `Configurable=False` のまま。Linux は `mokz config` を使用。
+- **`fcitx5-configtool` の `inputmethod/` タブ統合**: `addon/mokz.conf`（`Configurable=True`・`FCITX_CONFIGURATION`）側は実装済み。`packaging/conf/inputmethod/mokz.conf` は `Configurable=False` のまま（入力メソッドタブへの一本化は未着手）。
 - **未検証の品詞カテゴリ ID 拡充**: `副詞`・`感動詞`・`組織` 等は推測 ID を使わず `1851` へフォールバック。
 - **`Revert` / `Undo` コマンド**: `mokz_session.cpp` 上で予約枠（非消費）のまま。
 - **Windows `install.ps1` / WiX `.msi` 化**: 現行は ZIP + `install.bat` / `install.ps1` 方式。
