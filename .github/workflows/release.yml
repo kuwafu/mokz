@@ -12,7 +12,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   # ベース辞書・言語モデルデータ（160万語 MARISA-trie / KenLM / GRU Reranker）の不変アーカイブ
@@ -20,8 +20,45 @@ env:
   MODEL_ARCHIVE_SHA256: "b29fc0959126e2d9a16c435a9a8e5798058eaaf6086925ad3948cbd04d43dc3c"
 
 jobs:
+  prepare:
+    name: Validate release tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Resolve and validate release tag and version
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, sys
+
+          event = os.environ.get("EVENT_NAME", "")
+          tag = os.environ.get("INPUT_TAG", "") if event == "workflow_dispatch" else os.environ.get("REF_NAME", "")
+          if not re.fullmatch(r"\Av[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?\Z", tag):
+              print(f"Error: invalid release tag: {tag!r}", file=sys.stderr)
+              sys.exit(1)
+
+          version = tag[1:]
+          prerelease = "true" if "-" in tag else "false"
+          out_path = os.environ["GITHUB_OUTPUT"]
+          with open(out_path, "a", encoding="utf-8", newline="\n") as f:
+              f.write(f"tag={tag}\n")
+              f.write(f"version={version}\n")
+              f.write(f"prerelease={prerelease}\n")
+          print(f"Validated release tag={tag} version={version} prerelease={prerelease}")
+          PY
+
   build-linux:
     name: Build Linux Release Assets (Fcitx5 + IBus x86_64 tar.gz / source tar.gz / amd64 .deb)
+    needs: [prepare]
     runs-on: ubuntu-latest
     container:
       image: ubuntu:22.04
@@ -53,20 +90,8 @@ jobs:
 
       - name: Checkout repository
         uses: actions/checkout@v7
-
-      - name: Resolve release tag and version
-        id: meta
-        run: |
-          set -euo pipefail
-          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
-          else
-            TAG="${GITHUB_REF_NAME}"
-          fi
-          VERSION="${TAG#v}"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "Building Linux release assets for ${TAG} (version ${VERSION})"
+        with:
+          ref: refs/tags/${{ needs.prepare.outputs.tag }}
 
       - name: Fetch dictionary & language model data
         run: |
@@ -85,9 +110,10 @@ jobs:
           ls -lh /tmp/mokz-data/
 
       - name: Build x86_64 tarball, source tarball, and amd64 .deb
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          VERSION="${{ steps.meta.outputs.version }}"
           chmod +x package.sh packaging/install.sh packaging/uninstall.sh packaging/build_and_install.sh packaging/deb/build-deb.sh
 
           VERSION="${VERSION}" DATA_DIR="/tmp/mokz-data" ./package.sh
@@ -150,21 +176,14 @@ jobs:
 
   build-windows:
     name: Build Windows x64 Release ZIP (TSF x64/x86 + Server + v2 Assets)
+    needs: [prepare]
     runs-on: windows-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
-
-      - name: Resolve release tag and version
-        id: meta
-        shell: pwsh
-        run: |
-          $tag = if ($env:GITHUB_EVENT_NAME -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { $env:GITHUB_REF_NAME }
-          $ver = $tag -replace '^v', ''
-          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Write-Host "Building Windows release asset for $tag (version $ver)"
+        with:
+          ref: refs/tags/${{ needs.prepare.outputs.tag }}
 
       - name: Configure, build, and test (MSVC x64 Release)
         shell: pwsh
@@ -219,13 +238,15 @@ jobs:
 
       - name: Package Windows x64 ZIP
         shell: pwsh
+        env:
+          PKG_VERSION: ${{ needs.prepare.outputs.version }}
+          DATA_DIR: ${{ steps.models.outputs.data_dir }}
         run: |
-          $ver = "${{ steps.meta.outputs.version }}"
           & .\packaging\windows\package.ps1 `
-            -Version $ver `
+            -Version $env:PKG_VERSION `
             -X64BuildDir "build-win64" `
             -X86BuildDir "build-win32" `
-            -DataDir "${{ steps.models.outputs.data_dir }}" `
+            -DataDir $env:DATA_DIR `
             -OutputDir "dist"
 
       - name: Upload Windows release artifact
@@ -237,31 +258,15 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [build-linux, build-windows]
+    needs: [prepare, build-linux, build-windows]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     defaults:
       run:
         shell: bash
 
     steps:
-      - name: Resolve release tag and version
-        id: meta
-        run: |
-          set -euo pipefail
-          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
-          else
-            TAG="${GITHUB_REF_NAME}"
-          fi
-          VERSION="${TAG#v}"
-          IS_PRERELEASE="false"
-          if [[ "$TAG" == *-* ]]; then
-            IS_PRERELEASE="true"
-          fi
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
-
       - name: Download Linux release artifacts
         uses: actions/download-artifact@v8
         with:
@@ -275,9 +280,10 @@ jobs:
           path: release-assets
 
       - name: Verify all release assets and generate SHA256SUMS.txt
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          VERSION="${{ steps.meta.outputs.version }}"
           ls -lh release-assets/
           test -f "release-assets/mokz-v${VERSION}-windows-x64.zip"
           test -f "release-assets/mokz-v${VERSION}-source.tar.gz"
@@ -298,11 +304,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
         run: |
           set -euo pipefail
-          TAG="${{ steps.meta.outputs.tag }}"
-          VERSION="${{ steps.meta.outputs.version }}"
-          IS_PRERELEASE="${{ steps.meta.outputs.prerelease }}"
 
           cat > release-notes.md <<'EOF'
           ### ダウンロード一覧 (__TAG__)
@@ -375,7 +381,15 @@ jobs:
           mokz config
           ```
           EOF
-          sed -i "s/__VERSION__/${VERSION}/g; s/__TAG__/${TAG}/g" release-notes.md
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          p = pathlib.Path("release-notes.md")
+          text = p.read_text(encoding="utf-8")
+          repl = {"__VERSION__": os.environ["VERSION"], "__TAG__": os.environ["TAG"]}
+          text = re.sub(r"__VERSION__|__TAG__", lambda m: repl[m.group(0)], text)
+          p.write_text(text, encoding="utf-8", newline="\n")
+          PY
 
           ASSETS=(
             "release-assets/mokz-v${VERSION}-windows-x64.zip"

@@ -7,6 +7,9 @@ on:
     branches: [main, feat/windows-tsf-port, rebuild/v2-stage1-clean]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 defaults:
   run:
     shell: bash
@@ -277,6 +280,8 @@ jobs:
 
       - name: Package Windows x64 installable bundle
         shell: pwsh
+        env:
+          DATA_DIR: ${{ steps.models.outputs.data_dir }}
         run: |
           $ErrorActionPreference = "Stop"
           $shortSha = $env:GITHUB_SHA.Substring(0, 7)
@@ -284,7 +289,7 @@ jobs:
             -Version "ci-$shortSha" `
             -X64BuildDir "build-win64" `
             -X86BuildDir "build-win32" `
-            -DataDir "${{ steps.models.outputs.data_dir }}" `
+            -DataDir $env:DATA_DIR `
             -OutputDir "dist-win"
           $zip = Get-ChildItem -Path "dist-win" -Filter "mokz-v*-windows-x64.zip" | Select-Object -First 1
           if (-not $zip) { throw "packaged zip not found" }
