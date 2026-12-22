@@ -426,6 +426,16 @@ public:
         FCITX_ERROR() << "[MokzAddon] Unknown exception caught in reloadConfig firewall.";
     }
 
+    const fcitx::Configuration* getConfigForInputMethod(
+        const fcitx::InputMethodEntry&) const override {
+        return getConfig();
+    }
+
+    void setConfigForInputMethod(
+        const fcitx::InputMethodEntry&, const fcitx::RawConfig& raw) override {
+        setConfig(raw);
+    }
+
     std::vector<fcitx::InputMethodEntry> listInputMethods() override {
         std::vector<fcitx::InputMethodEntry> entries;
         entries.emplace_back("mokz", "Mokz", "ja", "mokz")

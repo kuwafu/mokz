@@ -99,7 +99,7 @@
 - **Linux（`.deb` / Arch 等）**:
   - パッケージのインストールスクリプト（`postinst` 等）は完全非対話で既定値を配置する。
   - 導入後メッセージと README で `mokz config` を案内する。
-  - `fcitx5-configtool` 連携は `packaging/conf/addon/mokz.conf`（`Configurable=True`・`FCITX_CONFIGURATION`）側が実装済み。`packaging/conf/inputmethod/mokz.conf` は `Configurable=False` のまま（入力メソッドタブへの統合は未着手）。
+  - `fcitx5-configtool` 連携は `packaging/conf/inputmethod/mokz.conf`（`Configurable=True`・`getConfigForInputMethod()` / `setConfigForInputMethod()` → `getConfig()` / `setConfig()` 委譲）の入力メソッドタブへ一本化済み（`packaging/conf/addon/mokz.conf` は `Configurable=False`）。
   - IBus エンジン定義（`frontends/ibus/mokz.xml.in` / `frontends/ibus/main.cpp`）は `<layout>default</layout>`・`<language>ja</language>` を出力する。
   - Debian / Ubuntu `.deb` の再生成コマンド（`packaging/deb/build-deb.sh`）:
     - `./packaging/deb/build-deb.sh --archive /path/to/mokz-v<VERSION>-x86_64.tar.gz`
@@ -279,4 +279,4 @@ TSF / Fcitx5 アダプタは「部分確定時に一部アプリでチラつく�
 2. **Phase 2**: `MokzSession` を `(State, Key) -> Command` テーブル駆動へ刷新し、`mozc` プロファイル（5状態）を先行開通させて `γ` 関連の遷移バグを根治。
 3. **Phase 3**: `msime` プロファイル（`kMsImeTable` 差分・`ε` §3.3 の 0 文字待機脱出。当時の `fixedPrefix` `←` 展開は `8f975ab` で削除済み）、`γ + →/←` の `γ` 維持追従、`user_dict.tsv` ローダーを実装。
 4. **Phase 4（完了）**: 各フロント起動時の `loadAndApplyConfigFile()` / `loadUserDictFile()` 明示接続（`win_main.cpp` / `mokz_addon.cpp` / `ibus_mokz_engine.cpp`）、低頻度 `mtime`/サイズ検知リロード（`EngineRuntime::reloadConfigAndUserDictIfChanged()`・`SessionManager::syncIdleSessionProfiles()`）、全配布スクリプト／CI への `mokz` / `mokz.exe` 同梱、Windows 薄い WinForms 設定 UI（`packaging/windows/configure.ps1` / `configure.bat`・`install.ps1 -NoWizard`）を実装。その後、`commit_on_segment_move = true`（§3.4）、IPC v4（`CandidateList::gridCols`・`UndoCommitRequest` / `canUndoLastCommit`）、Win32 設定 UI `mokz_settings.exe`、および `mokz_server.exe` 通知領域トレイアイコンを追加済み。
-5. **Phase 5（候補・未実装）**: `fcitx5-configtool` の `inputmethod/mokz.conf` タブ統合（`addon/mokz.conf` 側 `FCITX_CONFIGURATION` は実装済み）、未検証品詞 ID 拡充（`副詞`・`感動詞`・`組織` 等は現行 `1851` フォールバック）。
+5. **Phase 5（候補・未実装）**: 未検証品詞 ID 拡充（`副詞`・`感動詞`・`組織` 等は現行 `1851` フォールバック）。（`fcitx5-configtool` の `inputmethod/mokz.conf` タブ一本化は実装済み。）
