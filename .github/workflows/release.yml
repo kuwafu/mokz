@@ -325,6 +325,15 @@ jobs:
 
           ---
 
+          ### 主な変更点（__TAG__）
+
+          - **コア・IPC・サーバー硬化**: `user_history.dat` の上限・コンパクションと `.decay` 書き込みバッチ化、`config.ini` / `user_dict.tsv` 読込失敗時の直前スナップショット維持、リパースポイント保護・アトミック保存強化、未特権接続・セッション枠の分離（Medium+ IL 予約枠確保）、ロガーハンドル常時保持・反復警告レート制限、ファイルロック有限タイムアウト、チャンク読込バッファの 4 KiB 化（`-Wstack-usage=8192` 対応）を実施しました。
+          - **Windows 配布スクリプト硬化**: `Add-Type` コンパイルを廃止してレジストリ `PendingFileRenameOperations` へ直接追記する方式へ置換し、配布ファイル群の管理者専用一時ディレクトリ退避、`explorer.exe` 起動失敗時の High-IL フォールバック廃止、ウィザード起動時の同一対話ユーザー判定、終了コード検査・`$Version` 検証の強化を実施しました。
+          - **Linux Fcitx5 設定導線の整理**: `fcitx5-configtool` の設定導線を「入力メソッド」タブ（`inputmethod/mokz.conf`）へ一本化し、`addon/mokz.conf` 側を `Configurable=False` に変更しました（`getConfigForInputMethod` / `setConfigForInputMethod` 経由で既存 `config.ini` 正本ロジックへ委譲。デスクトップ GUI での実機確認は別途実施推奨）。
+          - **ドキュメント・CI 整備**: `docs/` の現行仕様同期と `README.md` のスリム化、GitHub Actions の 40 桁コミット SHA 固定・`persist-credentials: false`・コンテナイメージ digest 固定・ワークフロー重複設定の整理を行いました。
+
+          ---
+
           ### 概要（__TAG__）
 
           - **完全ローカル・非 LLM 設計**: `llama.cpp` 不要・GPU 不要・外部通信ゼロ。文章生成は行わず、**辞書 + 4-gram KenLM + 品詞連接行列 + 厳選英語辞書 + OOV 限定 BIO Tagger** で候補を生成し、**`CnnGbdtV2`（Bi-CNN + GBDT、126 木 / 69 特徴量）** で並び替えます（`reranker_v2.bin` 不在時は 2 層 INT8 GRU `GruV1` へフォールバック）。
