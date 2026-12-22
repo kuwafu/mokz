@@ -254,6 +254,7 @@ std::vector<std::uint8_t> ServerDispatcher::buildStateResponseFrame(std::uint64_
         if (resp.snapshot.candidates.items.empty()) {
             resp.snapshot.candidates.visible       = false;
             resp.snapshot.candidates.selectedIndex = 0;
+            resp.snapshot.candidates.gridCols      = 0;
             resp.snapshot.candidates.itemKinds.clear();
             resp.snapshot.singleKanjiExpanded      = false;
         } else if (resp.snapshot.candidates.selectedIndex >= newSize) {

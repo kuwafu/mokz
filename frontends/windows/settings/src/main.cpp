@@ -736,7 +736,21 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                       MB_OK | MB_ICONERROR);
         return 1;
     }
-    state.dataDir      = state.configPath.parent_path();
+    std::error_code absEc;
+    const std::filesystem::path absConfigPath = std::filesystem::absolute(state.configPath, absEc);
+    if (!absEc && !absConfigPath.empty()) {
+        state.configPath = absConfigPath.lexically_normal();
+    } else if (state.configPath.parent_path().empty()) {
+        ::MessageBoxW(nullptr, L"config.ini のフォルダパスを解決できませんでした。", kAppTitle,
+                      MB_OK | MB_ICONERROR);
+        return 1;
+    }
+    state.dataDir = state.configPath.parent_path();
+    if (state.dataDir.empty()) {
+        ::MessageBoxW(nullptr, L"config.ini のフォルダパスを解決できませんでした。", kAppTitle,
+                      MB_OK | MB_ICONERROR);
+        return 1;
+    }
     state.userDictPath = state.dataDir / L"user_dict.tsv";
 
     const mokz::ConfigLoadResult loaded = mokz::loadConfigFile(state.configPath);

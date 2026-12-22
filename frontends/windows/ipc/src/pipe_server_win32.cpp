@@ -431,7 +431,19 @@ void PipeServer::workerLoop(std::uint64_t connectionId, HANDLE pipeHandle) {
             break;
         }
 
+        auto notifyShutdown = [&]() {
+            log(1, "pipe_shutdown_requested", "conn=" + std::to_string(connectionId));
+            if (config_.onShutdownRequested) {
+                try {
+                    config_.onShutdownRequested();
+                } catch (...) {}
+            }
+        };
+
         if (response.empty()) {
+            if (requestShutdown) {
+                notifyShutdown();
+            }
             break;
         }
 
@@ -442,16 +454,14 @@ void PipeServer::workerLoop(std::uint64_t connectionId, HANDLE pipeHandle) {
         if (writeSt != detail::PipeIoStatus::Ok) {
             log(2, "pipe_frame_write_failed",
                 "conn=" + std::to_string(connectionId) + " win32=" + std::to_string(ioErr));
-            break;
         }
 
         if (requestShutdown) {
-            log(1, "pipe_shutdown_requested", "conn=" + std::to_string(connectionId));
-            if (config_.onShutdownRequested) {
-                try {
-                    config_.onShutdownRequested();
-                } catch (...) {}
-            }
+            notifyShutdown();
+            break;
+        }
+
+        if (writeSt != detail::PipeIoStatus::Ok) {
             break;
         }
     }

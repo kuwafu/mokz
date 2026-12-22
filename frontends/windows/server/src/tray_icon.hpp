@@ -35,10 +35,12 @@ public:
 
     bool add() noexcept;
     void recreate() noexcept;
+    void beginShutdown() noexcept;
     void remove() noexcept;
 
     UINT taskbarCreatedMessage() const noexcept { return taskbarCreatedMsg_; }
     bool isAdded() const noexcept { return added_; }
+    bool isShuttingDown() const noexcept { return shuttingDown_; }
 
     void handleCallbackMessage(WPARAM wParam, LPARAM lParam) noexcept;
 
@@ -59,6 +61,7 @@ private:
     WarnCallback          onWarn_;
     UINT                  taskbarCreatedMsg_ = 0;
     bool                  added_             = false;
+    bool                  shuttingDown_      = false;
 };
 
 } // namespace mokz::server

@@ -235,7 +235,7 @@ void TrayIcon::configure(HWND hwnd,
 }
 
 bool TrayIcon::add() noexcept {
-    if (hwnd_ == nullptr || added_) {
+    if (hwnd_ == nullptr || added_ || shuttingDown_) {
         return added_;
     }
     NOTIFYICONDATAW nid{};
@@ -256,11 +256,20 @@ bool TrayIcon::add() noexcept {
 }
 
 void TrayIcon::recreate() noexcept {
+    if (shuttingDown_) {
+        return;
+    }
     added_ = false;
     (void)add();
 }
 
+void TrayIcon::beginShutdown() noexcept {
+    shuttingDown_ = true;
+    remove();
+}
+
 void TrayIcon::remove() noexcept {
+    shuttingDown_ = true;
     if (hwnd_ == nullptr || !added_) {
         return;
     }
@@ -273,7 +282,7 @@ void TrayIcon::remove() noexcept {
 }
 
 void TrayIcon::handleCallbackMessage(WPARAM wParam, LPARAM lParam) noexcept {
-    if (static_cast<UINT>(wParam) != kIconId) {
+    if (shuttingDown_ || static_cast<UINT>(wParam) != kIconId) {
         return;
     }
     const UINT event = LOWORD(static_cast<DWORD_PTR>(lParam));
@@ -285,7 +294,7 @@ void TrayIcon::handleCallbackMessage(WPARAM wParam, LPARAM lParam) noexcept {
 }
 
 void TrayIcon::showContextMenu() noexcept {
-    if (hwnd_ == nullptr) {
+    if (hwnd_ == nullptr || shuttingDown_) {
         return;
     }
     HMENU menu = ::CreatePopupMenu();
@@ -311,8 +320,11 @@ void TrayIcon::showContextMenu() noexcept {
         0,
         hwnd_,
         nullptr));
-    ::PostMessageW(hwnd_, WM_NULL, 0, 0);
     ::DestroyMenu(menu);
+    if (shuttingDown_) {
+        return;
+    }
+    ::PostMessageW(hwnd_, WM_NULL, 0, 0);
 
     switch (cmd) {
     case kMenuIdSettings:

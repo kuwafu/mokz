@@ -219,7 +219,7 @@ struct ServerWindowContext {
             ::ResetEvent(readyEvent);
         }
         if (trayIcon != nullptr) {
-            trayIcon->remove();
+            trayIcon->beginShutdown();
         }
         if (dispatcher != nullptr) {
             dispatcher->markShuttingDown();
@@ -565,8 +565,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     // 初回パイプ作成 (FILE_FLAG_FIRST_PIPE_INSTANCE) と受付開始が完了した時点で Ready Event を発火
     ::SetEvent(readyEvent.get());
 
-    const std::filesystem::path trayDataDir =
-        !configPath.parent_path().empty() ? configPath.parent_path() : userDataDir;
+    const std::filesystem::path trayDataDir = userDataDir;
     mokz::server::TrayIcon trayIcon;
     trayIcon.configure(hwnd, trayDataDir, [&logger](std::string_view event, std::string_view detail) {
         logger.logSimple(mokz::server::LogLevel::Warn, event, detail);
