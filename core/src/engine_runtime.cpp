@@ -139,9 +139,14 @@ std::vector<std::string> EngineRuntime::loadAndApplyConfigFile(
         configPath.empty() ? resolveDefaultConfigPath() : configPath;
     configuredConfigPath_ = target;
     configWatching_       = true;
-    lastConfigStamp_      = probeFileStamp(target);
 
     ConfigLoadResult loaded = loadConfigFile(target);
+    if (loaded.readFailed) {
+        // 読込失敗時は stamp を進めず既定値を維持して次回再試行する
+        lastConfigStamp_ = {};
+        return std::move(loaded.warnings);
+    }
+    lastConfigStamp_ = probeFileStamp(target);
     config_ = loaded.config;
     profileAtomic_.store(static_cast<uint8_t>(config_.profile), std::memory_order_release);
     userDictEnabled_.store(config_.userDict, std::memory_order_release);
@@ -168,35 +173,41 @@ EngineRuntime::ConfigReloadResult EngineRuntime::reloadConfigAndUserDictIfChange
 
     if (cfgStamp.valid && cfgStamp != lastConfigStamp_) {
         ConfigLoadResult loaded = loadConfigFile(cfgTarget);
-        lastConfigStamp_ = cfgStamp;
-        config_          = loaded.config;
-        profileAtomic_.store(static_cast<uint8_t>(config_.profile), std::memory_order_release);
-        userDictEnabled_.store(config_.userDict, std::memory_order_release);
-        history_.setLearningEnabled(config_.learning);
-
-        if (!config_.userDict) {
-            userDict_.setEnabledNoLoad(false);
-            lastUserDictStamp_ = {};
-            if (prevUserDict) {
-                res.userDictChanged = true;
-            }
-        } else if (!prevUserDict) {
-            userDict_.setEnabledNoLoad(true);
-            const std::filesystem::path udTarget = resolveUserDictPathLocked();
-            if (!udTarget.empty()) {
-                auto udWarnings = userDict_.loadFromFile(udTarget);
-                lastUserDictStamp_ = probeFileStamp(udTarget);
-                res.warnings.insert(res.warnings.end(),
-                                    std::make_move_iterator(udWarnings.begin()),
-                                    std::make_move_iterator(udWarnings.end()));
-            }
-            res.userDictChanged = true;
-        }
-
         res.warnings.insert(res.warnings.end(),
                             std::make_move_iterator(loaded.warnings.begin()),
                             std::make_move_iterator(loaded.warnings.end()));
-        res.configChanged = true;
+        if (!loaded.readFailed) {
+            lastConfigStamp_ = cfgStamp;
+            config_          = loaded.config;
+            profileAtomic_.store(static_cast<uint8_t>(config_.profile), std::memory_order_release);
+            userDictEnabled_.store(config_.userDict, std::memory_order_release);
+            history_.setLearningEnabled(config_.learning);
+
+            if (!config_.userDict) {
+                userDict_.setEnabledNoLoad(false);
+                lastUserDictStamp_ = {};
+                if (prevUserDict) {
+                    res.userDictChanged = true;
+                }
+            } else if (!prevUserDict) {
+                userDict_.setEnabledNoLoad(true);
+                const std::filesystem::path udTarget = resolveUserDictPathLocked();
+                if (!udTarget.empty()) {
+                    const FileStamp udStamp = probeFileStamp(udTarget);
+                    auto udWarnings = userDict_.loadFromFile(udTarget);
+                    if (userDict_.lastLoadSucceeded()) {
+                        lastUserDictStamp_ = udStamp;
+                    } else {
+                        lastUserDictStamp_ = {};
+                    }
+                    res.warnings.insert(res.warnings.end(),
+                                        std::make_move_iterator(udWarnings.begin()),
+                                        std::make_move_iterator(udWarnings.end()));
+                }
+                res.userDictChanged = true;
+            }
+            res.configChanged = true;
+        }
     }
 
     if (config_.userDict && !res.userDictChanged) {
@@ -205,11 +216,13 @@ EngineRuntime::ConfigReloadResult EngineRuntime::reloadConfigAndUserDictIfChange
             const FileStamp udStamp = probeFileStamp(udTarget);
             if (udStamp.valid && udStamp != lastUserDictStamp_) {
                 auto udWarnings = userDict_.loadFromFile(udTarget);
-                lastUserDictStamp_ = udStamp;
+                if (userDict_.lastLoadSucceeded()) {
+                    lastUserDictStamp_ = udStamp;
+                    res.userDictChanged = true;
+                }
                 res.warnings.insert(res.warnings.end(),
                                     std::make_move_iterator(udWarnings.begin()),
                                     std::make_move_iterator(udWarnings.end()));
-                res.userDictChanged = true;
             }
         }
     }
@@ -251,7 +264,11 @@ std::vector<std::string> EngineRuntime::loadUserDictFile(
         return {};
     }
     auto warnings = userDict_.loadFromFile(target);
-    lastUserDictStamp_ = probeFileStamp(target);
+    if (userDict_.lastLoadSucceeded()) {
+        lastUserDictStamp_ = probeFileStamp(target);
+    } else {
+        lastUserDictStamp_ = {};
+    }
     return warnings;
 }
 

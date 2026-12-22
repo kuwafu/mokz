@@ -44,6 +44,7 @@ struct ConfigLoadResult {
     MokzConfig               config;
     std::filesystem::path    path;
     bool                     fileExists = false;
+    bool                     readFailed = false;
     std::vector<std::string> warnings;
 };
 

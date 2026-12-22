@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <random>
 #include <sstream>
 
 #if defined(_WIN32)
@@ -22,6 +23,7 @@
 #include <shlobj.h>
 #else
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -30,9 +32,84 @@ namespace mokz {
 
 namespace {
 
-constexpr std::size_t kMaxConfigFileBytes = 1024u * 1024u; // 1 MiB ガード
+constexpr std::size_t kMaxConfigFileBytes   = 1024u * 1024u; // 1 MiB ガード
+constexpr std::size_t kMaxConfigWarnings    = 64u;
+constexpr int         kMaxAtomicRetryCount  = 10;
+constexpr int         kMaxTempCreateTries   = 16;
 
 std::atomic<std::uint64_t> gTempCounter{0};
+
+void addBoundedWarning(std::vector<std::string>& warnings,
+                       std::size_t& suppressedCount,
+                       std::string message) {
+    if (warnings.size() < kMaxConfigWarnings) {
+        warnings.push_back(std::move(message));
+    } else {
+        ++suppressedCount;
+    }
+}
+
+void finalizeWarnings(std::vector<std::string>& warnings, std::size_t suppressedCount) {
+    if (suppressedCount > 0u) {
+        warnings.push_back("config.ini: ... and " + std::to_string(suppressedCount) +
+                           " more warning(s) suppressed");
+    }
+}
+
+bool isValidUtf8Strict(std::string_view s) noexcept {
+    for (std::size_t i = 0; i < s.size();) {
+        const unsigned char c0 = static_cast<unsigned char>(s[i]);
+        if (c0 < 0x80u) {
+            ++i;
+            continue;
+        }
+        if (c0 >= 0xC2u && c0 <= 0xDFu) {
+            if (i + 1u >= s.size()) return false;
+            const unsigned char c1 = static_cast<unsigned char>(s[i + 1u]);
+            if ((c1 & 0xC0u) != 0x80u) return false;
+            i += 2u;
+            continue;
+        }
+        if (c0 >= 0xE0u && c0 <= 0xEFu) {
+            if (i + 2u >= s.size()) return false;
+            const unsigned char c1 = static_cast<unsigned char>(s[i + 1u]);
+            const unsigned char c2 = static_cast<unsigned char>(s[i + 2u]);
+            if ((c1 & 0xC0u) != 0x80u || (c2 & 0xC0u) != 0x80u) return false;
+            const std::uint32_t cp = ((static_cast<std::uint32_t>(c0) & 0x0Fu) << 12) |
+                                     ((static_cast<std::uint32_t>(c1) & 0x3Fu) << 6) |
+                                     (static_cast<std::uint32_t>(c2) & 0x3Fu);
+            if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) return false;
+            i += 3u;
+            continue;
+        }
+        if (c0 >= 0xF0u && c0 <= 0xF4u) {
+            if (i + 3u >= s.size()) return false;
+            const unsigned char c1 = static_cast<unsigned char>(s[i + 1u]);
+            const unsigned char c2 = static_cast<unsigned char>(s[i + 2u]);
+            const unsigned char c3 = static_cast<unsigned char>(s[i + 3u]);
+            if ((c1 & 0xC0u) != 0x80u || (c2 & 0xC0u) != 0x80u || (c3 & 0xC0u) != 0x80u) return false;
+            const std::uint32_t cp = ((static_cast<std::uint32_t>(c0) & 0x07u) << 18) |
+                                     ((static_cast<std::uint32_t>(c1) & 0x3Fu) << 12) |
+                                     ((static_cast<std::uint32_t>(c2) & 0x3Fu) << 6) |
+                                     (static_cast<std::uint32_t>(c3) & 0x3Fu);
+            if (cp < 0x10000u || cp > 0x10FFFFu) return false;
+            i += 4u;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+bool hasDisallowedControlChars(std::string_view s) noexcept {
+    for (char c : s) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if ((uc < 0x20u && uc != '\t') || uc == 0x7Fu) {
+            return true;
+        }
+    }
+    return false;
+}
 
 std::string_view trimAscii(std::string_view sv) noexcept {
     while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) {
@@ -110,20 +187,238 @@ void setError(std::string* outError, std::string message) noexcept {
 
 std::filesystem::path makeTempSiblingPath(const std::filesystem::path& targetPath) {
     const std::uint64_t seq = gTempCounter.fetch_add(1u, std::memory_order_relaxed);
+    std::uint64_t rnd = 0;
+    try {
+        std::random_device rd;
+        rnd = (static_cast<std::uint64_t>(rd()) << 32) ^ static_cast<std::uint64_t>(rd());
+    } catch (...) {
+        rnd = seq * 0x9e3779b97f4a7c15ULL;
+    }
 #if defined(_WIN32)
     const unsigned long pid = static_cast<unsigned long>(::GetCurrentProcessId());
-    std::wstring suffix = L".tmp." + std::to_wstring(pid) + L"." + std::to_wstring(seq);
+    const unsigned long long tick = static_cast<unsigned long long>(::GetTickCount64());
+    std::wstring suffix = L".tmp." + std::to_wstring(pid) + L"." + std::to_wstring(tick) +
+                          L"." + std::to_wstring(seq) + L"." + std::to_wstring(rnd);
     std::filesystem::path tmp = targetPath;
     tmp += suffix;
     return tmp;
 #else
     const unsigned long pid = static_cast<unsigned long>(::getpid());
-    std::string suffix = ".tmp." + std::to_string(pid) + "." + std::to_string(seq);
+    std::string suffix = ".tmp." + std::to_string(pid) + "." + std::to_string(seq) +
+                         "." + std::to_string(rnd);
     std::filesystem::path tmp = targetPath;
     tmp += suffix;
     return tmp;
 #endif
 }
+
+class LocalConfigFileLock {
+public:
+    explicit LocalConfigFileLock(const std::filesystem::path& lockPath) noexcept {
+        if (lockPath.empty()) return;
+#if defined(_WIN32)
+        HANDLE h = ::CreateFileW(
+            lockPath.c_str(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            nullptr);
+        if (h == INVALID_HANDLE_VALUE) return;
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!::GetFileInformationByHandle(h, &info) ||
+            (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+            ::CloseHandle(h);
+            return;
+        }
+        OVERLAPPED ov{};
+        DWORD delayMs = 10;
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            if (::LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                             0, MAXDWORD, MAXDWORD, &ov) != 0) {
+                handle_ = h;
+                locked_ = true;
+                return;
+            }
+            const DWORD err = ::GetLastError();
+            if (err != ERROR_LOCK_VIOLATION) {
+                break;
+            }
+            ::Sleep(delayMs);
+            if (delayMs < 50) delayMs += 10;
+        }
+        ::CloseHandle(h);
+#else
+        const int fd = ::open(lockPath.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd < 0) return;
+        struct stat st {};
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            ::close(fd);
+            return;
+        }
+        int res = 0;
+        do {
+            res = ::flock(fd, LOCK_EX);
+        } while (res != 0 && errno == EINTR);
+        if (res == 0) {
+            fd_ = fd;
+            locked_ = true;
+        } else {
+            ::close(fd);
+        }
+#endif
+    }
+
+    ~LocalConfigFileLock() noexcept {
+        if (!locked_) return;
+#if defined(_WIN32)
+        if (handle_ != nullptr) {
+            OVERLAPPED ov{};
+            ::UnlockFileEx(static_cast<HANDLE>(handle_), 0, MAXDWORD, MAXDWORD, &ov);
+            ::CloseHandle(static_cast<HANDLE>(handle_));
+            handle_ = nullptr;
+        }
+#else
+        if (fd_ >= 0) {
+            ::flock(fd_, LOCK_UN);
+            ::close(fd_);
+            fd_ = -1;
+        }
+#endif
+    }
+
+    LocalConfigFileLock(const LocalConfigFileLock&) = delete;
+    LocalConfigFileLock& operator=(const LocalConfigFileLock&) = delete;
+
+    bool isLocked() const noexcept { return locked_; }
+
+private:
+#if defined(_WIN32)
+    void* handle_ = nullptr;
+#else
+    int fd_ = -1;
+#endif
+    bool locked_ = false;
+};
+
+#if defined(_WIN32)
+bool writeAllHandle(HANDLE h, const char* data, std::size_t size) noexcept {
+    std::size_t writtenTotal = 0;
+    while (writtenTotal < size) {
+        const std::size_t remaining = size - writtenTotal;
+        const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(remaining, 64u * 1024u));
+        DWORD written = 0;
+        if (!::WriteFile(h, data + writtenTotal, chunk, &written, nullptr) || written == 0) {
+            return false;
+        }
+        writtenTotal += static_cast<std::size_t>(written);
+    }
+    return true;
+}
+
+bool readBoundedFileWin32(const std::filesystem::path& path,
+                          std::size_t maxBytes,
+                          std::string& outContent,
+                          bool& outExists,
+                          std::string& outWarning) {
+    outContent.clear();
+    outExists = false;
+    HANDLE h = ::CreateFileW(
+        path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        const DWORD err = ::GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+            return true;
+        }
+        outExists = true;
+        outWarning = "config.ini: failed to open for reading (win32 error " + std::to_string(err) + ")";
+        return false;
+    }
+
+    outExists = true;
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!::GetFileInformationByHandle(h, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+        ::CloseHandle(h);
+        outWarning = "config.ini: target path is a reparse point or not a regular file";
+        return false;
+    }
+
+    char buf[16384];
+    while (true) {
+        DWORD readBytes = 0;
+        if (!::ReadFile(h, buf, static_cast<DWORD>(sizeof(buf)), &readBytes, nullptr)) {
+            const DWORD err = ::GetLastError();
+            ::CloseHandle(h);
+            outWarning = "config.ini: failed to read content (win32 error " + std::to_string(err) + ")";
+            return false;
+        }
+        if (readBytes == 0) break;
+        if (outContent.size() + static_cast<std::size_t>(readBytes) > maxBytes) {
+            ::CloseHandle(h);
+            outWarning = "config.ini: file size exceeds limit (1 MiB)";
+            return false;
+        }
+        outContent.append(buf, static_cast<std::size_t>(readBytes));
+    }
+    ::CloseHandle(h);
+    return true;
+}
+#else
+bool readBoundedFilePosix(const std::filesystem::path& path,
+                          std::size_t maxBytes,
+                          std::string& outContent,
+                          bool& outExists,
+                          std::string& outWarning) {
+    outContent.clear();
+    outExists = false;
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+        if (errno == ENOENT) {
+            return true;
+        }
+        outExists = true;
+        outWarning = "config.ini: failed to open for reading (errno " + std::to_string(errno) + ")";
+        return false;
+    }
+
+    outExists = true;
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        outWarning = "config.ini: target path is not a regular file";
+        return false;
+    }
+
+    char buf[16384];
+    while (true) {
+        const ssize_t n = ::read(fd, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            const int err = errno;
+            ::close(fd);
+            outWarning = "config.ini: failed to read content (errno " + std::to_string(err) + ")";
+            return false;
+        }
+        if (n == 0) break;
+        if (outContent.size() + static_cast<std::size_t>(n) > maxBytes) {
+            ::close(fd);
+            outWarning = "config.ini: file size exceeds limit (1 MiB)";
+            return false;
+        }
+        outContent.append(buf, static_cast<std::size_t>(n));
+    }
+    ::close(fd);
+    return true;
+}
+#endif
 
 #if !defined(_WIN32)
 bool writeAllFd(int fd, const char* data, std::size_t size) noexcept {
@@ -295,16 +590,37 @@ ConfigLoadResult parseConfigText(std::string_view text,
     const auto lines = splitLines(cleanText, hasCrlf);
     (void)hasCrlf;
 
+    std::size_t suppressedWarnings = 0u;
     const MokzConfig defaults{};
     for (std::size_t i = 0; i < lines.size(); ++i) {
         const std::size_t lineNo = i + 1u;
+        if (lines[i].find('\0') != std::string::npos) {
+            addBoundedWarning(result.warnings, suppressedWarnings,
+                              "config.ini line " + std::to_string(lineNo) +
+                              ": contains NUL byte (ignored)");
+            continue;
+        }
+        if (!isValidUtf8Strict(lines[i])) {
+            addBoundedWarning(result.warnings, suppressedWarnings,
+                              "config.ini line " + std::to_string(lineNo) +
+                              ": contains invalid UTF-8 (ignored)");
+            continue;
+        }
+        if (hasDisallowedControlChars(lines[i])) {
+            addBoundedWarning(result.warnings, suppressedWarnings,
+                              "config.ini line " + std::to_string(lineNo) +
+                              ": contains control character (ignored)");
+            continue;
+        }
+
         const std::string_view body = trimAscii(stripComment(lines[i]));
         if (body.empty()) continue;
 
         const std::size_t eqPos = body.find('=');
         if (eqPos == std::string_view::npos) {
-            result.warnings.push_back(
-                "config.ini line " + std::to_string(lineNo) + ": missing '=' (ignored)");
+            addBoundedWarning(result.warnings, suppressedWarnings,
+                              "config.ini line " + std::to_string(lineNo) +
+                              ": missing '=' (ignored)");
             continue;
         }
 
@@ -317,10 +633,10 @@ ConfigLoadResult parseConfigText(std::string_view text,
                 result.config.profile = *parsed;
             } else {
                 result.config.profile = defaults.profile;
-                result.warnings.push_back(
-                    "config.ini line " + std::to_string(lineNo) +
-                    ": invalid profile '" + val + "', falling back to '" +
-                    std::string(toString(defaults.profile)) + "'");
+                addBoundedWarning(result.warnings, suppressedWarnings,
+                                  "config.ini line " + std::to_string(lineNo) +
+                                  ": invalid profile '" + val + "', falling back to '" +
+                                  std::string(toString(defaults.profile)) + "'");
             }
         } else if (key == "user_dict") {
             const auto parsed = parseIniBoolValue(val);
@@ -328,10 +644,10 @@ ConfigLoadResult parseConfigText(std::string_view text,
                 result.config.userDict = *parsed;
             } else {
                 result.config.userDict = defaults.userDict;
-                result.warnings.push_back(
-                    "config.ini line " + std::to_string(lineNo) +
-                    ": invalid user_dict '" + val + "', falling back to '" +
-                    std::string(toBoolString(defaults.userDict)) + "'");
+                addBoundedWarning(result.warnings, suppressedWarnings,
+                                  "config.ini line " + std::to_string(lineNo) +
+                                  ": invalid user_dict '" + val + "', falling back to '" +
+                                  std::string(toBoolString(defaults.userDict)) + "'");
             }
         } else if (key == "learning") {
             const auto parsed = parseIniBoolValue(val);
@@ -339,10 +655,10 @@ ConfigLoadResult parseConfigText(std::string_view text,
                 result.config.learning = *parsed;
             } else {
                 result.config.learning = defaults.learning;
-                result.warnings.push_back(
-                    "config.ini line " + std::to_string(lineNo) +
-                    ": invalid learning '" + val + "', falling back to '" +
-                    std::string(toBoolString(defaults.learning)) + "'");
+                addBoundedWarning(result.warnings, suppressedWarnings,
+                                  "config.ini line " + std::to_string(lineNo) +
+                                  ": invalid learning '" + val + "', falling back to '" +
+                                  std::string(toBoolString(defaults.learning)) + "'");
             }
         } else if (key == "commit_on_segment_move") {
             const auto parsed = parseIniBoolValue(val);
@@ -350,19 +666,22 @@ ConfigLoadResult parseConfigText(std::string_view text,
                 result.config.commitOnSegmentMove = *parsed;
             } else {
                 result.config.commitOnSegmentMove = defaults.commitOnSegmentMove;
-                result.warnings.push_back(
-                    "config.ini line " + std::to_string(lineNo) +
-                    ": invalid commit_on_segment_move '" + val + "', falling back to '" +
-                    std::string(toBoolString(defaults.commitOnSegmentMove)) + "'");
+                addBoundedWarning(result.warnings, suppressedWarnings,
+                                  "config.ini line " + std::to_string(lineNo) +
+                                  ": invalid commit_on_segment_move '" + val + "', falling back to '" +
+                                  std::string(toBoolString(defaults.commitOnSegmentMove)) + "'");
             }
         } else if (key.empty()) {
-            result.warnings.push_back(
-                "config.ini line " + std::to_string(lineNo) + ": empty key name (ignored)");
+            addBoundedWarning(result.warnings, suppressedWarnings,
+                              "config.ini line " + std::to_string(lineNo) +
+                              ": empty key name (ignored)");
         } else {
-            result.warnings.push_back(
-                "config.ini line " + std::to_string(lineNo) + ": unknown key '" + key + "' (ignored)");
+            addBoundedWarning(result.warnings, suppressedWarnings,
+                              "config.ini line " + std::to_string(lineNo) +
+                              ": unknown key '" + key + "' (ignored)");
         }
     }
+    finalizeWarnings(result.warnings, suppressedWarnings);
 
     return result;
 }
@@ -375,38 +694,23 @@ ConfigLoadResult loadConfigFile(const std::filesystem::path& path) {
         return result;
     }
 
-    std::error_code ec;
-    const bool exists = std::filesystem::exists(path, ec);
-    if (ec) {
-        result.warnings.push_back("config.ini: failed to stat config file, using defaults");
+    std::string content;
+    bool exists = false;
+    std::string warnMsg;
+#if defined(_WIN32)
+    const bool ok = readBoundedFileWin32(path, kMaxConfigFileBytes, content, exists, warnMsg);
+#else
+    const bool ok = readBoundedFilePosix(path, kMaxConfigFileBytes, content, exists, warnMsg);
+#endif
+    result.fileExists = exists;
+    if (!ok) {
+        result.readFailed = true;
+        if (!warnMsg.empty()) {
+            result.warnings.push_back(std::move(warnMsg));
+        }
         return result;
     }
     if (!exists) {
-        return result;
-    }
-
-    result.fileExists = true;
-    if (!std::filesystem::is_regular_file(path, ec) || ec) {
-        result.warnings.push_back("config.ini: target path is not a regular file, using defaults");
-        return result;
-    }
-
-    const auto fileSize = std::filesystem::file_size(path, ec);
-    if (ec || fileSize > kMaxConfigFileBytes) {
-        result.warnings.push_back("config.ini: file size exceeds limit or unreadable, using defaults");
-        return result;
-    }
-
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs) {
-        result.warnings.push_back("config.ini: failed to open for reading, using defaults");
-        return result;
-    }
-
-    std::string content;
-    content.resize(static_cast<std::size_t>(fileSize));
-    if (fileSize > 0 && !ifs.read(content.data(), static_cast<std::streamsize>(fileSize))) {
-        result.warnings.push_back("config.ini: failed to read content, using defaults");
         return result;
     }
 
@@ -423,48 +727,88 @@ bool writeTextFileAtomically(const std::filesystem::path& targetPath,
 
     try {
         std::error_code ec;
-        if (targetPath.has_parent_path() && !targetPath.parent_path().empty()) {
-            std::filesystem::create_directories(targetPath.parent_path(), ec);
+        const std::filesystem::path parent = targetPath.parent_path();
+        if (!parent.empty()) {
+            std::filesystem::create_directories(parent, ec);
             if (ec) {
                 setError(outError, "failed to create config directory: " + ec.message());
                 return false;
             }
         }
 
-        const std::filesystem::path tmpPath = makeTempSiblingPath(targetPath);
-
 #if defined(_WIN32)
-        {
-            std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
-            if (!ofs) {
+        const DWORD targetAttrs = ::GetFileAttributesW(targetPath.c_str());
+        if (targetAttrs != INVALID_FILE_ATTRIBUTES &&
+            (targetAttrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+            setError(outError, "target config path is a reparse point or directory");
+            return false;
+        }
+
+        std::filesystem::path tmpPath;
+        HANDLE h = INVALID_HANDLE_VALUE;
+        for (int attempt = 0; attempt < kMaxTempCreateTries; ++attempt) {
+            tmpPath = makeTempSiblingPath(targetPath);
+            h = ::CreateFileW(tmpPath.c_str(),
+                              GENERIC_WRITE,
+                              0,
+                              nullptr,
+                              CREATE_NEW,
+                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                              nullptr);
+            if (h != INVALID_HANDLE_VALUE) break;
+            if (::GetLastError() != ERROR_FILE_EXISTS) {
+                setError(outError, "failed to create temporary config file (win32 error " +
+                                       std::to_string(::GetLastError()) + ")");
+                return false;
+            }
+        }
+        if (h == INVALID_HANDLE_VALUE) {
+            setError(outError, "failed to allocate unique temporary config file");
+            return false;
+        }
+
+        const bool wroteOk = content.empty() || writeAllHandle(h, content.data(), content.size());
+        const bool flushedOk = wroteOk && (::FlushFileBuffers(h) != 0);
+        ::CloseHandle(h);
+        if (!wroteOk || !flushedOk) {
+            ::DeleteFileW(tmpPath.c_str());
+            setError(outError, "failed to write or flush temporary config file");
+            return false;
+        }
+
+        DWORD lastErr = ERROR_SUCCESS;
+        DWORD delayMs = 10;
+        for (int attempt = 0; attempt < kMaxAtomicRetryCount; ++attempt) {
+            if (::MoveFileExW(tmpPath.c_str(), targetPath.c_str(),
+                              MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
+                return true;
+            }
+            lastErr = ::GetLastError();
+            if (lastErr != ERROR_SHARING_VIOLATION && lastErr != ERROR_ACCESS_DENIED) {
+                break;
+            }
+            ::Sleep(delayMs);
+            if (delayMs < 50) delayMs += 10;
+        }
+        ::DeleteFileW(tmpPath.c_str());
+        setError(outError, "atomic rename failed (win32 error " + std::to_string(lastErr) + ")");
+        return false;
+#else
+        std::filesystem::path tmpPath;
+        int fd = -1;
+        for (int attempt = 0; attempt < kMaxTempCreateTries; ++attempt) {
+            tmpPath = makeTempSiblingPath(targetPath);
+            fd = ::open(tmpPath.c_str(),
+                        O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+                        0600);
+            if (fd >= 0) break;
+            if (errno != EEXIST) {
                 setError(outError, "failed to open temporary config file for write");
                 return false;
             }
-            if (!content.empty()) {
-                ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
-            }
-            ofs.flush();
-            if (!ofs.good()) {
-                ofs.close();
-                std::filesystem::remove(tmpPath, ec);
-                setError(outError, "failed to flush temporary config file");
-                return false;
-            }
         }
-        if (::MoveFileExW(tmpPath.c_str(), targetPath.c_str(),
-                          MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
-            const DWORD err = ::GetLastError();
-            std::filesystem::remove(tmpPath, ec);
-            setError(outError, "atomic rename failed (win32 error " + std::to_string(err) + ")");
-            return false;
-        }
-        return true;
-#else
-        const int fd = ::open(tmpPath.c_str(),
-                              O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW,
-                              0600);
         if (fd < 0) {
-            setError(outError, "failed to open temporary config file for write");
+            setError(outError, "failed to allocate unique temporary config file");
             return false;
         }
         struct stat st {};
@@ -530,9 +874,32 @@ bool updateConfigFileAtomically(const std::filesystem::path& targetPath,
 
     try {
         std::error_code ec;
-        const bool exists = std::filesystem::exists(targetPath, ec);
-        if (ec) {
-            setError(outError, "failed to stat existing config file: " + ec.message());
+        if (targetPath.has_parent_path() && !targetPath.parent_path().empty()) {
+            std::filesystem::create_directories(targetPath.parent_path(), ec);
+            if (ec) {
+                setError(outError, "failed to create config directory: " + ec.message());
+                return false;
+            }
+        }
+
+        std::filesystem::path lockPath = targetPath;
+        lockPath += ".lock";
+        LocalConfigFileLock fileLock(lockPath);
+        if (!fileLock.isLocked()) {
+            setError(outError, "failed to acquire config file lock");
+            return false;
+        }
+
+        std::string raw;
+        bool exists = false;
+        std::string readWarn;
+#if defined(_WIN32)
+        const bool readOk = readBoundedFileWin32(targetPath, kMaxConfigFileBytes, raw, exists, readWarn);
+#else
+        const bool readOk = readBoundedFilePosix(targetPath, kMaxConfigFileBytes, raw, exists, readWarn);
+#endif
+        if (!readOk) {
+            setError(outError, readWarn.empty() ? "failed to read existing config file" : readWarn);
             return false;
         }
 
@@ -544,30 +911,6 @@ bool updateConfigFileAtomically(const std::filesystem::path& targetPath,
             if (patch.commitOnSegmentMove.has_value()) cfg.commitOnSegmentMove = *patch.commitOnSegmentMove;
             return writeConfigFileAtomically(targetPath, cfg, outError);
         }
-
-        if (!std::filesystem::is_regular_file(targetPath, ec) || ec) {
-            setError(outError, "config path is not a regular file");
-            return false;
-        }
-
-        const auto fileSize = std::filesystem::file_size(targetPath, ec);
-        if (ec || fileSize > kMaxConfigFileBytes) {
-            setError(outError, "existing config file size exceeds limit or is unreadable");
-            return false;
-        }
-
-        std::ifstream ifs(targetPath, std::ios::binary);
-        if (!ifs) {
-            setError(outError, "failed to open existing config file for reading");
-            return false;
-        }
-        std::string raw;
-        raw.resize(static_cast<std::size_t>(fileSize));
-        if (fileSize > 0 && !ifs.read(raw.data(), static_cast<std::streamsize>(fileSize))) {
-            setError(outError, "failed to read existing config file");
-            return false;
-        }
-        ifs.close();
 
         const bool hadBom = (raw.size() >= 3u &&
                              static_cast<unsigned char>(raw[0]) == 0xEFu &&

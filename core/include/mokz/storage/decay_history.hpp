@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mokz/input/kana_utils.hpp"
 #include "mokz/platform/storage_paths.hpp"
 #include <algorithm>
 #include <cstdint>
@@ -10,6 +11,21 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace mokz {
 
@@ -38,6 +54,15 @@ public:
         if (yomi.empty() || word.empty()) return false;
         if (yomi.size() > MAX_WORD_YOMI_BYTES || word.size() >= sizeof(HistoryRecord::word)) return false;
         if (word.find("。") != std::string_view::npos || word.find("、") != std::string_view::npos) return false;
+        if (!KanaUtils::isValidUtf8(yomi) || !KanaUtils::isValidUtf8(word)) return false;
+        for (char c : yomi) {
+            const unsigned char uc = static_cast<unsigned char>(c);
+            if (uc < 0x20u || uc == 0x7Fu) return false;
+        }
+        for (char c : word) {
+            const unsigned char uc = static_cast<unsigned char>(c);
+            if (uc < 0x20u || uc == 0x7Fu) return false;
+        }
         return true;
     }
 
@@ -157,41 +182,112 @@ public:
 
     void load(const std::filesystem::path& path) {
         try {
+            constexpr size_t kHeaderBytes = sizeof(uint32_t) * 3u;
+            constexpr size_t kMaxFileBytes = kHeaderBytes + MAX_CAPACITY * sizeof(HistoryRecord);
+
             std::error_code ec;
-            if (!std::filesystem::exists(path, ec)) return;
-            records_.clear();
-            std::ifstream ifs(path, std::ios::binary);
-            if (!ifs) return;
-            uint32_t magic = 0;
-            if (!ifs.read(reinterpret_cast<char*>(&magic), sizeof(magic)) || magic != FILE_MAGIC) {
+            const auto st = std::filesystem::symlink_status(path, ec);
+            if (ec || st.type() == std::filesystem::file_type::not_found) return;
+            if (std::filesystem::is_symlink(st) || !std::filesystem::is_regular_file(st)) return;
+
+            std::string raw;
+#if defined(_WIN32)
+            HANDLE h = ::CreateFileW(
+                path.c_str(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                nullptr);
+            if (h == INVALID_HANDLE_VALUE) return;
+            BY_HANDLE_FILE_INFORMATION info{};
+            if (!::GetFileInformationByHandle(h, &info) ||
+                (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+                ::CloseHandle(h);
                 return;
             }
-            if (!ifs.read(reinterpret_cast<char*>(&currentTick_), sizeof(currentTick_))) return;
-            uint32_t count = 0;
-            if (!ifs.read(reinterpret_cast<char*>(&count), sizeof(count))) return;
-            if (count > MAX_CAPACITY) count = static_cast<uint32_t>(MAX_CAPACITY);
-            std::vector<HistoryRecord> temp(count);
-            if (count > 0 && !ifs.read(reinterpret_cast<char*>(temp.data()),
-                                       static_cast<std::streamsize>(count * sizeof(HistoryRecord)))) {
+            char buf[8192];
+            while (true) {
+                DWORD readBytes = 0;
+                if (!::ReadFile(h, buf, static_cast<DWORD>(sizeof(buf)), &readBytes, nullptr)) {
+                    ::CloseHandle(h);
+                    return;
+                }
+                if (readBytes == 0) break;
+                if (raw.size() + static_cast<size_t>(readBytes) > kMaxFileBytes) {
+                    ::CloseHandle(h);
+                    return;
+                }
+                raw.append(buf, static_cast<size_t>(readBytes));
+            }
+            ::CloseHandle(h);
+#else
+            const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+            if (fd < 0) return;
+            struct stat fst {};
+            if (::fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode)) {
+                ::close(fd);
                 return;
+            }
+            char buf[8192];
+            while (true) {
+                const ssize_t n = ::read(fd, buf, sizeof(buf));
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    ::close(fd);
+                    return;
+                }
+                if (n == 0) break;
+                if (raw.size() + static_cast<size_t>(n) > kMaxFileBytes) {
+                    ::close(fd);
+                    return;
+                }
+                raw.append(buf, static_cast<size_t>(n));
+            }
+            ::close(fd);
+#endif
+            if (raw.size() < kHeaderBytes) return;
+
+            uint32_t magic = 0;
+            uint32_t loadedTick = 0;
+            uint32_t count = 0;
+            size_t pos = 0;
+            std::memcpy(&magic, raw.data() + pos, sizeof(magic));
+            pos += sizeof(magic);
+            if (magic != FILE_MAGIC) return;
+            std::memcpy(&loadedTick, raw.data() + pos, sizeof(loadedTick));
+            pos += sizeof(loadedTick);
+            std::memcpy(&count, raw.data() + pos, sizeof(count));
+            pos += sizeof(count);
+
+            if (count > MAX_CAPACITY) count = static_cast<uint32_t>(MAX_CAPACITY);
+            const size_t expectedRecBytes = static_cast<size_t>(count) * sizeof(HistoryRecord);
+            if (raw.size() - pos < expectedRecBytes) return;
+
+            std::vector<HistoryRecord> temp(count);
+            if (expectedRecBytes > 0) {
+                std::memcpy(temp.data(), raw.data() + pos, expectedRecBytes);
             }
 
+            std::vector<HistoryRecord> parsed;
+            parsed.reserve(count);
             bool purged = false;
             for (auto& r : temp) {
                 r.yomi[sizeof(r.yomi) - 1] = '\0';
                 r.word[sizeof(r.word) - 1] = '\0';
                 if (isLearnableWord(r.yomi, r.word)) {
-                    records_.push_back(r);
+                    parsed.push_back(r);
                 } else {
                     purged = true;
                 }
             }
-            ifs.close();
+            currentTick_ = loadedTick;
+            records_.swap(parsed);
             if (purged) {
                 save(path);
             }
         } catch (...) {
-            records_.clear();
         }
     }
 

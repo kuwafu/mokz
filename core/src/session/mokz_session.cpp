@@ -3730,6 +3730,13 @@ SessionOutput MokzSession::handleSegmentEditingKey(const KeyEvent& ev, const Res
         }
         const int editChars = static_cast<int>(KanaUtils::countUtf8Chars(segEdit_.editPreedit));
         if (!romajiConverter_.pending().empty()) {
+            const std::string& pending = romajiConverter_.pending();
+            if (segEdit_.editRawInput.size() >= pending.size() &&
+                segEdit_.editRawInput.compare(segEdit_.editRawInput.size() - pending.size(),
+                                              pending.size(),
+                                              pending) == 0) {
+                segEdit_.editRawInput.resize(segEdit_.editRawInput.size() - pending.size());
+            }
             romajiConverter_.clear();
         } else if (segEdit_.cursorInSeg < editChars) {
             const int editDelIdx = segEdit_.cursorInSeg;

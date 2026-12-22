@@ -48,6 +48,7 @@ class UserDict {
 public:
     static constexpr size_t   kMaxFileBytes = 2u * 1024u * 1024u; // 2 MiB
     static constexpr size_t   kMaxEntries   = 20000u;
+    static constexpr size_t   kMaxWarnings  = 64u;
     static constexpr uint16_t kDefaultPosId = 1851u; // 名詞,一般
     static constexpr int16_t  kDefaultCost  = 1500;
 
@@ -65,7 +66,9 @@ public:
     const std::filesystem::path& configuredPath() const noexcept;
 
     // TSV を読み込んで不変スナップショットを差し替える。1 行警告メッセージ列を返す。
+    // 読込失敗時は直前の有効スナップショットを維持し、lastLoadSucceeded() が false を返す。
     std::vector<std::string> loadFromFile(const std::filesystem::path& path);
+    bool lastLoadSucceeded() const noexcept;
     void clear();
 
     std::shared_ptr<const UserDictSnapshot> snapshot() const noexcept;
@@ -78,6 +81,7 @@ private:
 
     mutable std::mutex                      mutex_;
     bool                                    enabled_ = true;
+    bool                                    lastLoadSucceeded_ = true;
     std::filesystem::path                   configuredPath_;
     std::shared_ptr<const UserDictSnapshot> activeSnapshot_;
 };

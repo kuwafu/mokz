@@ -6,9 +6,147 @@
 #include <fstream>
 #include <unordered_set>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 namespace mokz {
 
 namespace {
+
+void addDictWarning(std::vector<std::string>& warnings,
+                    size_t& suppressedCount,
+                    std::string message) {
+    if (warnings.size() < UserDict::kMaxWarnings) {
+        warnings.push_back(std::move(message));
+    } else {
+        ++suppressedCount;
+    }
+}
+
+void finalizeDictWarnings(std::vector<std::string>& warnings, size_t suppressedCount) {
+    if (suppressedCount > 0u) {
+        warnings.push_back("user_dict.tsv: ... and " + std::to_string(suppressedCount) +
+                           " more warning(s) suppressed");
+    }
+}
+
+bool hasAsciiControlChar(std::string_view sv) noexcept {
+    for (char c : sv) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (uc < 0x20u || uc == 0x7Fu) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool readUserDictBounded(const std::filesystem::path& path,
+                         size_t maxBytes,
+                         std::string& outContent,
+                         bool& outExists,
+                         std::string& outWarning) {
+    outContent.clear();
+    outExists = false;
+#if defined(_WIN32)
+    HANDLE h = ::CreateFileW(
+        path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        const DWORD err = ::GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+            return true;
+        }
+        outExists = true;
+        outWarning = "user_dict.tsv: failed to open file (win32 error " + std::to_string(err) + ")";
+        return false;
+    }
+
+    outExists = true;
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!::GetFileInformationByHandle(h, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+        ::CloseHandle(h);
+        outWarning = "user_dict.tsv: skipped non-regular file or reparse point";
+        return false;
+    }
+
+    char buf[16384];
+    while (true) {
+        DWORD readBytes = 0;
+        if (!::ReadFile(h, buf, static_cast<DWORD>(sizeof(buf)), &readBytes, nullptr)) {
+            const DWORD err = ::GetLastError();
+            ::CloseHandle(h);
+            outWarning = "user_dict.tsv: failed to read file contents (win32 error " + std::to_string(err) + ")";
+            return false;
+        }
+        if (readBytes == 0) break;
+        if (outContent.size() + static_cast<size_t>(readBytes) > maxBytes) {
+            ::CloseHandle(h);
+            outWarning = "user_dict.tsv: file exceeds max size limit (2 MiB), skipped";
+            return false;
+        }
+        outContent.append(buf, static_cast<size_t>(readBytes));
+    }
+    ::CloseHandle(h);
+    return true;
+#else
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+        if (errno == ENOENT) {
+            return true;
+        }
+        outExists = true;
+        outWarning = "user_dict.tsv: failed to open file (errno " + std::to_string(errno) + ")";
+        return false;
+    }
+
+    outExists = true;
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        outWarning = "user_dict.tsv: skipped non-regular file or symlink";
+        return false;
+    }
+
+    char buf[16384];
+    while (true) {
+        const ssize_t n = ::read(fd, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            const int err = errno;
+            ::close(fd);
+            outWarning = "user_dict.tsv: failed to read file contents (errno " + std::to_string(err) + ")";
+            return false;
+        }
+        if (n == 0) break;
+        if (outContent.size() + static_cast<size_t>(n) > maxBytes) {
+            ::close(fd);
+            outWarning = "user_dict.tsv: file exceeds max size limit (2 MiB), skipped";
+            return false;
+        }
+        outContent.append(buf, static_cast<size_t>(n));
+    }
+    ::close(fd);
+    return true;
+#endif
+}
 
 std::string_view trimAscii(std::string_view sv) noexcept {
     while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r')) {
@@ -182,9 +320,15 @@ std::vector<std::string> UserDict::loadFromFile(const std::filesystem::path& pat
     configuredPath_ = path;
     if (!enabled_) {
         activeSnapshot_.reset();
+        lastLoadSucceeded_ = true;
         return {};
     }
     return loadFromFileLocked(path);
+}
+
+bool UserDict::lastLoadSucceeded() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return lastLoadSucceeded_;
 }
 
 void UserDict::clear() {
@@ -216,41 +360,28 @@ size_t UserDict::size() const noexcept {
 
 std::vector<std::string> UserDict::loadFromFileLocked(const std::filesystem::path& path) {
     std::vector<std::string> warnings;
-    activeSnapshot_.reset();
-    if (path.empty()) return warnings;
-
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec) || ec) {
-        return warnings;
-    }
-    if (std::filesystem::is_symlink(path, ec) || !std::filesystem::is_regular_file(path, ec) || ec) {
-        warnings.push_back("user_dict.tsv: skipped non-regular file or symlink");
+    size_t suppressedWarnings = 0u;
+    if (path.empty()) {
+        activeSnapshot_.reset();
+        lastLoadSucceeded_ = true;
         return warnings;
     }
 
-    const auto fsize = std::filesystem::file_size(path, ec);
-    if (ec) {
-        warnings.push_back("user_dict.tsv: failed to inspect file size");
-        return warnings;
-    }
-    if (fsize > kMaxFileBytes) {
-        warnings.push_back("user_dict.tsv: file exceeds max size limit (2 MiB), skipped");
-        return warnings;
-    }
-
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs) {
-        warnings.push_back("user_dict.tsv: failed to open file");
-        return warnings;
-    }
-
-    std::string content(static_cast<size_t>(fsize), '\0');
-    if (fsize > 0u) {
-        ifs.read(content.data(), static_cast<std::streamsize>(fsize));
-        if (!ifs) {
-            warnings.push_back("user_dict.tsv: failed to read file contents");
-            return warnings;
+    std::string content;
+    bool exists = false;
+    std::string readWarn;
+    if (!readUserDictBounded(path, kMaxFileBytes, content, exists, readWarn)) {
+        // 読込失敗時は直前の有効スナップショットを維持する
+        lastLoadSucceeded_ = false;
+        if (!readWarn.empty()) {
+            warnings.push_back(std::move(readWarn));
         }
+        return warnings;
+    }
+    if (!exists) {
+        activeSnapshot_.reset();
+        lastLoadSucceeded_ = true;
+        return warnings;
     }
 
     std::string_view view(content);
@@ -279,8 +410,9 @@ std::vector<std::string> UserDict::loadFromFileLocked(const std::filesystem::pat
             line.remove_suffix(1u);
         }
         if (line.find('\0') != std::string_view::npos) {
-            warnings.push_back("user_dict.tsv: line " + std::to_string(lineNo) +
-                               " contains NUL byte, skipped");
+            addDictWarning(warnings, suppressedWarnings,
+                           "user_dict.tsv: line " + std::to_string(lineNo) +
+                           " contains NUL byte, skipped");
             continue;
         }
         if (isWhitespaceOnlyAscii(line)) {
@@ -297,21 +429,24 @@ std::vector<std::string> UserDict::loadFromFileLocked(const std::filesystem::pat
             }
         }
         if (!KanaUtils::isValidUtf8(line)) {
-            warnings.push_back("user_dict.tsv: line " + std::to_string(lineNo) +
-                               " contains invalid UTF-8, skipped");
+            addDictWarning(warnings, suppressedWarnings,
+                           "user_dict.tsv: line " + std::to_string(lineNo) +
+                           " contains invalid UTF-8, skipped");
             continue;
         }
 
         const size_t tab1 = line.find('\t');
         if (tab1 == std::string_view::npos) {
-            warnings.push_back("user_dict.tsv: line " + std::to_string(lineNo) +
-                               " missing tab delimiter, skipped");
+            addDictWarning(warnings, suppressedWarnings,
+                           "user_dict.tsv: line " + std::to_string(lineNo) +
+                           " missing tab delimiter, skipped");
             continue;
         }
         const size_t tab2 = line.find('\t', tab1 + 1u);
         if (tab2 != std::string_view::npos && line.find('\t', tab2 + 1u) != std::string_view::npos) {
-            warnings.push_back("user_dict.tsv: line " + std::to_string(lineNo) +
-                               " has more than 3 columns, skipped");
+            addDictWarning(warnings, suppressedWarnings,
+                           "user_dict.tsv: line " + std::to_string(lineNo) +
+                           " has more than 3 columns, skipped");
             continue;
         }
 
@@ -325,18 +460,27 @@ std::vector<std::string> UserDict::loadFromFileLocked(const std::filesystem::pat
 
         if (yomi.empty() || isWhitespaceOnlyAscii(yomi) ||
             surface.empty() || isWhitespaceOnlyAscii(surface)) {
-            warnings.push_back("user_dict.tsv: line " + std::to_string(lineNo) +
-                               " has empty reading or surface, skipped");
+            addDictWarning(warnings, suppressedWarnings,
+                           "user_dict.tsv: line " + std::to_string(lineNo) +
+                           " has empty reading or surface, skipped");
+            continue;
+        }
+        if (hasAsciiControlChar(yomi) || hasAsciiControlChar(surface) || hasAsciiControlChar(posCol)) {
+            addDictWarning(warnings, suppressedWarnings,
+                           "user_dict.tsv: line " + std::to_string(lineNo) +
+                           " contains ASCII control character, skipped");
             continue;
         }
 
         if (seenPairs.count({yomi, surface}) > 0u) {
-            warnings.push_back("user_dict.tsv: line " + std::to_string(lineNo) +
-                               " duplicate entry skipped");
+            addDictWarning(warnings, suppressedWarnings,
+                           "user_dict.tsv: line " + std::to_string(lineNo) +
+                           " duplicate entry skipped");
             continue;
         }
         if (snap->entries.size() >= kMaxEntries) {
-            warnings.push_back("user_dict.tsv: entry limit reached (20000), truncating");
+            addDictWarning(warnings, suppressedWarnings,
+                           "user_dict.tsv: entry limit reached (20000), truncating");
             break;
         }
 
@@ -346,8 +490,9 @@ std::vector<std::string> UserDict::loadFromFileLocked(const std::filesystem::pat
             if (mapped.has_value()) {
                 posId = *mapped;
             } else {
-                warnings.push_back("user_dict.tsv: line " + std::to_string(lineNo) +
-                                   " unknown POS category, fallback to 1851");
+                addDictWarning(warnings, suppressedWarnings,
+                               "user_dict.tsv: line " + std::to_string(lineNo) +
+                               " unknown POS category, fallback to 1851");
                 posId = kDefaultPosId;
             }
         }
@@ -360,6 +505,8 @@ std::vector<std::string> UserDict::loadFromFileLocked(const std::filesystem::pat
             std::string(yomi), std::string(surface), posId, posId, kDefaultCost
         });
     }
+
+    finalizeDictWarnings(warnings, suppressedWarnings);
 
     std::stable_sort(
         snap->entries.begin(), snap->entries.end(),
@@ -378,6 +525,7 @@ std::vector<std::string> UserDict::loadFromFileLocked(const std::filesystem::pat
     }
 
     activeSnapshot_ = std::move(snap);
+    lastLoadSucceeded_ = true;
     return warnings;
 }
 
