@@ -232,9 +232,8 @@ private:
     };
 
     enum class SegmentEditEntryMode : uint8_t {
-        Backspace = 0,
-        Delete    = 1,
-        Revert    = 2,
+        Delete = 0,
+        Revert = 1,
     };
 
     // γ 状態で → / ← による文節移動時に候補窓を開いたまま追従するか（実機確認後に閉じる挙動へ切り替える場合はここを変更）
@@ -250,8 +249,6 @@ private:
         std::string                 rightYomi;
         DualInputBuffer             rightDual;
 
-        std::string                 fixedPrefix;
-        std::string                 remainingPrefixYomi;
         std::string                 editPreedit;
         std::string                 editRawInput;
         DualInputBuffer             editDual;
@@ -279,8 +276,6 @@ private:
             rightSegments.clear();
             rightYomi.clear();
             rightDual.clear();
-            fixedPrefix.clear();
-            remainingPrefixYomi.clear();
             editPreedit.clear();
             editRawInput.clear();
             editDual.clear();
@@ -356,7 +351,6 @@ private:
     SessionOutput handleStage2Key(const KeyEvent& ev, const ResolvedKeyAction& action);
     SessionOutput handleSegmentEditingKey(const KeyEvent& ev, const ResolvedKeyAction& action);
     void resizeFocusedSegmentInStage2(bool expand);
-    void cancelSingleKanjiOrGammaInStage2();
     void clearGammaTransientState() noexcept;
     void moveSegmentFocusTo(int targetIndex);
     void moveSegmentFocusFromStage2(int segmentDelta);
@@ -376,13 +370,11 @@ private:
                                bool tempAscii);
     SessionOutput performUndoLastCommit();
     bool isSegmentEditEmpty() const noexcept;
-    bool expandFixedPrefixToEditPreedit(bool toStart);
     void discardEmptySegmentAndRebuildToBeta(int landingMode);
     void rollbackSegmentEditing();
     void reconvertSegmentEditingToBeta();
     std::string commitSegmentEditing();
     void flushPendingInSegmentEditing();
-    void ensureEditInsertionBoundary();
     bool canAppendInSegmentEditing(size_t addBytes, size_t addChars) const noexcept;
     void insertUnitsInSegmentEditing(const std::vector<RomajiConverter::EmittedUnit>& units,
                                      uint8_t extraFlags = FLAG_NONE);
