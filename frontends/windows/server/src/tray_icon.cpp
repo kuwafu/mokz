@@ -2,7 +2,6 @@
 
 #include <shellapi.h>
 
-#include <fstream>
 #include <string>
 
 namespace mokz::server {
@@ -83,6 +82,78 @@ bool ensureDirectory(const std::filesystem::path& dir) noexcept {
     } catch (...) {
         return false;
     }
+}
+
+enum class EnsureUserDictResult {
+    Created,
+    AlreadyExists,
+    IsReparsePoint,
+    Failed,
+};
+
+EnsureUserDictResult createUserDictTemplateIfMissing(const std::filesystem::path& dictPath,
+                                                     DWORD* outWin32Error) noexcept {
+    if (outWin32Error != nullptr) {
+        *outWin32Error = ERROR_SUCCESS;
+    }
+
+    HANDLE hFile = ::CreateFileW(
+        dictPath.c_str(),
+        GENERIC_WRITE,
+        FILE_SHARE_READ,
+        nullptr,
+        CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        const DWORD err = ::GetLastError();
+        if (err == ERROR_FILE_EXISTS) {
+            const DWORD attrs = ::GetFileAttributesW(dictPath.c_str());
+            if (attrs == INVALID_FILE_ATTRIBUTES) {
+                if (outWin32Error != nullptr) {
+                    *outWin32Error = ::GetLastError();
+                }
+                return EnsureUserDictResult::Failed;
+            }
+            if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+                if (outWin32Error != nullptr) {
+                    *outWin32Error = ERROR_CANT_ACCESS_FILE;
+                }
+                return EnsureUserDictResult::IsReparsePoint;
+            }
+            return EnsureUserDictResult::AlreadyExists;
+        }
+        if (outWin32Error != nullptr) {
+            *outWin32Error = err;
+        }
+        return EnsureUserDictResult::Failed;
+    }
+
+    const char* ptr  = kUserDictTemplate;
+    DWORD remaining  = static_cast<DWORD>(sizeof(kUserDictTemplate) - 1u);
+    bool writeOk     = true;
+    DWORD writeError = ERROR_SUCCESS;
+    while (remaining > 0u) {
+        DWORD written = 0u;
+        if (::WriteFile(hFile, ptr, remaining, &written, nullptr) == FALSE || written == 0u) {
+            writeOk    = false;
+            writeError = ::GetLastError();
+            break;
+        }
+        ptr       += written;
+        remaining -= written;
+    }
+    if (::CloseHandle(hFile) == FALSE && writeOk) {
+        writeOk    = false;
+        writeError = ::GetLastError();
+    }
+    if (!writeOk) {
+        if (outWin32Error != nullptr) {
+            *outWin32Error = writeError;
+        }
+        return EnsureUserDictResult::Failed;
+    }
+    return EnsureUserDictResult::Created;
 }
 
 } // namespace
@@ -236,19 +307,16 @@ void TrayIcon::openUserDictFile() noexcept {
             return;
         }
         const std::filesystem::path dictPath = dataDir_ / kUserDictName;
-        std::error_code ec;
-        if (!std::filesystem::exists(dictPath, ec)) {
-            std::ofstream ofs(dictPath, std::ios::binary | std::ios::trunc);
-            if (!ofs) {
-                warn("tray_open_user_dict_failed", "failed to create user_dict.tsv template");
-                return;
-            }
-            ofs.write(kUserDictTemplate, static_cast<std::streamsize>(sizeof(kUserDictTemplate) - 1u));
-            ofs.flush();
-            if (!ofs.good()) {
-                warn("tray_open_user_dict_failed", "failed to flush user_dict.tsv template");
-                return;
-            }
+        DWORD createErr = ERROR_SUCCESS;
+        const EnsureUserDictResult res = createUserDictTemplateIfMissing(dictPath, &createErr);
+        if (res == EnsureUserDictResult::IsReparsePoint) {
+            warn("tray_open_user_dict_failed", "user_dict.tsv is a reparse point");
+            return;
+        }
+        if (res == EnsureUserDictResult::Failed) {
+            warn("tray_open_user_dict_failed",
+                 "failed to create user_dict.tsv (error " + std::to_string(createErr) + ")");
+            return;
         }
 
         const std::wstring quotedArg = L"\"" + dictPath.wstring() + L"\"";

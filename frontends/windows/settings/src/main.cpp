@@ -13,7 +13,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
 #include <string>
 #include <string_view>
 
@@ -286,12 +285,92 @@ void openDataFolder(HWND hwnd, const SettingsState& st) {
     }
 }
 
+enum class EnsureUserDictResult {
+    Created,
+    AlreadyExists,
+    IsReparsePoint,
+    Failed,
+};
+
+EnsureUserDictResult createUserDictTemplateIfMissing(const std::filesystem::path& dictPath,
+                                                     DWORD* outWin32Error) noexcept {
+    if (outWin32Error != nullptr) {
+        *outWin32Error = ERROR_SUCCESS;
+    }
+
+    HANDLE hFile = ::CreateFileW(
+        dictPath.c_str(),
+        GENERIC_WRITE,
+        FILE_SHARE_READ,
+        nullptr,
+        CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        const DWORD err = ::GetLastError();
+        if (err == ERROR_FILE_EXISTS) {
+            const DWORD attrs = ::GetFileAttributesW(dictPath.c_str());
+            if (attrs == INVALID_FILE_ATTRIBUTES) {
+                if (outWin32Error != nullptr) {
+                    *outWin32Error = ::GetLastError();
+                }
+                return EnsureUserDictResult::Failed;
+            }
+            if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+                if (outWin32Error != nullptr) {
+                    *outWin32Error = ERROR_CANT_ACCESS_FILE;
+                }
+                return EnsureUserDictResult::IsReparsePoint;
+            }
+            return EnsureUserDictResult::AlreadyExists;
+        }
+        if (outWin32Error != nullptr) {
+            *outWin32Error = err;
+        }
+        return EnsureUserDictResult::Failed;
+    }
+
+    const char* ptr  = kUserDictTemplate;
+    DWORD remaining  = static_cast<DWORD>(sizeof(kUserDictTemplate) - 1u);
+    bool writeOk     = true;
+    DWORD writeError = ERROR_SUCCESS;
+    while (remaining > 0u) {
+        DWORD written = 0u;
+        if (::WriteFile(hFile, ptr, remaining, &written, nullptr) == FALSE || written == 0u) {
+            writeOk    = false;
+            writeError = ::GetLastError();
+            break;
+        }
+        ptr       += written;
+        remaining -= written;
+    }
+    if (::CloseHandle(hFile) == FALSE && writeOk) {
+        writeOk    = false;
+        writeError = ::GetLastError();
+    }
+    if (!writeOk) {
+        if (outWin32Error != nullptr) {
+            *outWin32Error = writeError;
+        }
+        return EnsureUserDictResult::Failed;
+    }
+    return EnsureUserDictResult::Created;
+}
+
 void openUserDictFile(HWND hwnd, const SettingsState& st) {
     if (!ensureDirectoryExists(hwnd, st.dataDir)) {
         return;
     }
-    std::error_code ec;
-    if (!std::filesystem::exists(st.userDictPath, ec)) {
+    const DWORD attrs = ::GetFileAttributesW(st.userDictPath.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        const DWORD attrErr = ::GetLastError();
+        if (attrErr != ERROR_FILE_NOT_FOUND) {
+            std::wstring msg = L"user_dict.tsv にアクセスできませんでした。\n";
+            msg += st.userDictPath.wstring();
+            msg += L"\nWin32 error: " + std::to_wstring(attrErr);
+            ::MessageBoxW(hwnd, msg.c_str(), kAppTitle, MB_OK | MB_ICONWARNING);
+            return;
+        }
         const int choice = ::MessageBoxW(
             hwnd,
             L"user_dict.tsv がまだ作成されていません。\nテンプレートを作成して開きますか？",
@@ -300,21 +379,26 @@ void openUserDictFile(HWND hwnd, const SettingsState& st) {
         if (choice != IDYES) {
             return;
         }
-        std::ofstream ofs(st.userDictPath, std::ios::binary | std::ios::trunc);
-        if (!ofs) {
+        DWORD createErr = ERROR_SUCCESS;
+        const EnsureUserDictResult res = createUserDictTemplateIfMissing(st.userDictPath, &createErr);
+        if (res == EnsureUserDictResult::IsReparsePoint) {
+            std::wstring msg = L"user_dict.tsv がリンク（リパースポイント）のため操作を中止しました。\n";
+            msg += st.userDictPath.wstring();
+            ::MessageBoxW(hwnd, msg.c_str(), kAppTitle, MB_OK | MB_ICONWARNING);
+            return;
+        }
+        if (res == EnsureUserDictResult::Failed) {
             std::wstring msg = L"user_dict.tsv を作成できませんでした。\n";
             msg += st.userDictPath.wstring();
+            msg += L"\nWin32 error: " + std::to_wstring(createErr);
             ::MessageBoxW(hwnd, msg.c_str(), kAppTitle, MB_OK | MB_ICONWARNING);
             return;
         }
-        ofs.write(kUserDictTemplate, static_cast<std::streamsize>(sizeof(kUserDictTemplate) - 1u));
-        ofs.flush();
-        if (!ofs.good()) {
-            std::wstring msg = L"user_dict.tsv テンプレートの書き込みに失敗しました。\n";
-            msg += st.userDictPath.wstring();
-            ::MessageBoxW(hwnd, msg.c_str(), kAppTitle, MB_OK | MB_ICONWARNING);
-            return;
-        }
+    } else if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+        std::wstring msg = L"user_dict.tsv がリンク（リパースポイント）のため操作を中止しました。\n";
+        msg += st.userDictPath.wstring();
+        ::MessageBoxW(hwnd, msg.c_str(), kAppTitle, MB_OK | MB_ICONWARNING);
+        return;
     }
 
     std::wstring quotedArg = L"\"" + st.userDictPath.wstring() + L"\"";
