@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+env:
+  MODEL_ARCHIVE_URL: "https://github.com/kuwafu/mokz/releases/download/v1.0.1/fcitx5-mokz-v1.0.1-x86_64.tar.gz"
+  MODEL_ARCHIVE_SHA256: "b29fc0959126e2d9a16c435a9a8e5798058eaaf6086925ad3948cbd04d43dc3c"
+
 defaults:
   run:
     shell: bash
@@ -25,26 +29,24 @@ jobs:
       matrix:
         include:
           - distro: ubuntu-22.04
-            image: ubuntu:22.04
+            image: ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
             pkg_manager: apt
             addon_dir: /usr/lib/x86_64-linux-gnu/fcitx5
           - distro: ubuntu-24.04
-            image: ubuntu:24.04
+            image: ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
             pkg_manager: apt
             addon_dir: /usr/lib/x86_64-linux-gnu/fcitx5
           - distro: fedora
-            image: fedora:latest
+            image: fedora:latest@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
             pkg_manager: dnf
             addon_dir: /usr/lib64/fcitx5
           - distro: archlinux
-            image: archlinux:latest
+            image: archlinux:latest@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334
             pkg_manager: pacman
             addon_dir: /usr/lib/fcitx5
 
     env:
       PKG_VERSION: "2.0.0-exp.1"
-      MODEL_ARCHIVE_URL: "https://github.com/kuwafu/mokz/releases/download/v1.0.1/fcitx5-mokz-v1.0.1-x86_64.tar.gz"
-      MODEL_ARCHIVE_SHA256: "b29fc0959126e2d9a16c435a9a8e5798058eaaf6086925ad3948cbd04d43dc3c"
 
     steps:
       - name: Install dependencies (${{ matrix.distro }})
@@ -107,7 +109,9 @@ jobs:
           esac
 
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Source build verification (Fcitx5 + IBus + CTest)
         run: |
@@ -225,12 +229,11 @@ jobs:
   verify-windows-msvc:
     name: Verify Windows MSVC (x64 Core/Server/Settings/IPC/CLI/TSF + x86 IPC/CLI/TSF)
     runs-on: windows-latest
-    env:
-      MODEL_ARCHIVE_URL: "https://github.com/kuwafu/mokz/releases/download/v1.0.1/fcitx5-mokz-v1.0.1-x86_64.tar.gz"
-      MODEL_ARCHIVE_SHA256: "b29fc0959126e2d9a16c435a9a8e5798058eaaf6086925ad3948cbd04d43dc3c"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Configure and build (MSVC x64 Release)
         shell: pwsh
@@ -297,7 +300,7 @@ jobs:
           if (!(Test-Path "dist-win\unpacked\install.bat")) { throw "install.bat missing in unpacked package" }
 
       - name: Upload Windows MSVC build artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: mokz-windows-x64-ci
           path: dist-win/unpacked
