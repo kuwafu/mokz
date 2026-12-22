@@ -4,7 +4,7 @@ C++20 製の完全ローカル日本語 IME です（**非 LLM・`llama.cpp` 不
 文章生成は行わず、**辞書 + 4-gram 言語モデル + 品詞連接行列で候補を生成**し、**軽量識別モデル（Bi-CNN + GBDT）で候補を並び替え**ます。
 単一コア（`mokz_core`）を **Windows 10/11（TSF）** と **Linux（Fcitx5 / IBus）** で共有し、設定正本 `config.ini` 1 枚で **Mozc 互換 / MS-IME 互換** を切り替えられます。
 
-> 現行バージョン: **`2.2.3`**（[CMakeLists.txt](CMakeLists.txt) / [mokz.conf](packaging/conf/addon/mokz.conf)）。`config.ini` / `mokz config` / テーブル駆動 `MokzSession` / `user_dict.tsv` / IPC v4 / ホットリロードを収録しています。
+> 現行バージョン: **`2.2.3`**（[CMakeLists.txt](CMakeLists.txt) / [mokz.conf](packaging/conf/addon/mokz.conf)）。`config.ini` / `mokz config` / `mokz_settings.exe`（通知領域トレイ対応）/ テーブル駆動 `MokzSession` / `user_dict.tsv` / IPC v4（確定取消 Undo・グリッド列数連携）/ ホットリロードを収録しています。
 
 ---
 
@@ -17,7 +17,7 @@ C++20 製の完全ローカル日本語 IME です（**非 LLM・`llama.cpp` 不
 | 候補並び替え（Stage 2） | 既定 `CnnGbdtV2`（Bi-CNN + GBDT/LambdaMART、126 木 / 69 特徴量）。`reranker_v2.bin` 不在時は 2 層 INT8 GRU（`GruV1`）へフォールバック |
 | 動的メモリ確保方針 | 探索・リランカーのスクラッチ領域を `EngineWorkspace` に事前確保して再利用（`RerankerV2` は推論時動的確保ゼロ、GCC `-Wstack-usage=8192` 準拠） |
 | v2 追加アセット合計 | **743,936 B（726.5 KiB）**（`en_dict.bin` + `bio_tagger.bin` + `reranker_v2.bin`、リポジトリ同梱） |
-| Windows x64 生成物サイズ | `mokz_server.exe` 1,219,072 B / `mokz_tsf_x64.dll` 305,152 B / `mokz.exe` 297,472 B（ローカル MSVC x64 Release 実測、静的 CRT） |
+| Windows 生成物サイズ | `mokz_server.exe` 1,242,112 B / `mokz_settings.exe` 301,056 B / `mokz_tsf_x64.dll` 301,056 B / `mokz_tsf_x86.dll` 254,464 B / `mokz.exe` 300,544 B（`v2.2.3` リリースビルド実測、静的 CRT） |
 | 対応 OS / フロントエンド | Windows 10/11（TSF x64/x86 + 常駐サーバー）/ Linux（Fcitx5・IBus） |
 | GUI フレームワーク依存 | ゼロ（Electron / Qt 非依存）。設定 UI は別プロセスの軽量 Win32 GUI `mokz_settings.exe`（通知領域の `mokz_server.exe` アイコンから起動可、初回ウィザード・互換用 PowerShell + WinForms 同梱、TSF DLL 非同梱） |
 | CI 検証マトリクス | Ubuntu 22.04 / 24.04・Fedora・Arch Linux・Windows MSVC x64 / x86（[ci.yml](.github/workflows/ci.yml)） |
@@ -52,7 +52,7 @@ C++20 製の完全ローカル日本語 IME です（**非 LLM・`llama.cpp` 不
 - **手動ユーザー辞書・自動学習の非破壊 ON/OFF**
   - `user_dict.tsv` と学習履歴（`HistoryManager` / `DecayHistory`）を個別に ON/OFF 可能。OFF 時はファイルを削除せずメモリ上の読込・適用（`learning` は書込も）のみ停止し、誤変換の切り分けや素の辞書での比較に利用可能。
 - **堅牢な配布・保守基盤**
-  - Windows `install.ps1` は旧 `mokz_server.exe` 安全停止、ロック中 DLL の退避＋再起動後削除予約を伴う原子差し替え（失敗時ロールバック）、`Unblock-File`、AppContainer RX 権限付与を実行。
+  - Windows `install.ps1` / `uninstall.ps1` は旧 `mokz_server.exe` 安全停止、ロック中 DLL の退避＋再起動後削除予約を伴う原子差し替え（失敗時ロールバック）、フルパス呼出・リパースポイント保護、AppContainer RX 権限付与（`icacls /L`）を実行。
   - Multi-Distro CI（Ubuntu 22.04 / 24.04・Fedora・Arch Linux・Windows MSVC x64 / x86）でビルド・`ldd` 依存検証・CTest を自動実行。
 
 ---
@@ -61,15 +61,15 @@ C++20 製の完全ローカル日本語 IME です（**非 LLM・`llama.cpp` 不
 
 | ファイル | 格納元 | サイズ | 確認済み構造・役割 |
 | --- | --- | --- | --- |
-| `dict.bin` | ベース配布 (`v1.0.1`) | ※1 | `MYIMEDIC` v1。MARISA-Trie + 12 B `WordToken` + Mozc 品詞連接行列（`pos_count=2,672`） |
-| `kenlm.binary` | ベース配布 (`v1.0.1`) | ※1 | `MYKENLM4` v1。8-bit 量子化 4-gram 言語モデル（`QuantCodebook` 7,168 B） |
-| `reranker.bin` | ベース配布 (`v1.0.1`) | ※1 | `MYGRULM1` v1。2 層 INT8 GRU（`embed=64, hidden=128`）。`reranker_v2.bin` 不在時のフォールバック |
+| `dict.bin` | ベース配布 (`v1.0.1`) | 61,342,848 B ※1 | `MYIMEDIC` v1。MARISA-Trie + 12 B `WordToken` + Mozc 品詞連接行列（`pos_count=2,672`） |
+| `kenlm.binary` | ベース配布 (`v1.0.1`) | 9,600,576 B ※1 | `MYKENLM4` v1。8-bit 量子化 4-gram 言語モデル（`QuantCodebook` 7,168 B） |
+| `reranker.bin` | ベース配布 (`v1.0.1`) | 513,088 B ※1 | `MYGRULM1` v1。2 層 INT8 GRU（`embed=64, hidden=128`）。`reranker_v2.bin` 不在時のフォールバック |
 | `en_dict.bin` | リポ同梱 (`dict_tools/`) | 483.6 KiB (495,168 B) | `MOKZENDC` v1。35,000 語（Tier 1: 32,285 / Tier 2: 2,715）の厳選英語辞書 |
 | `bio_tagger.bin` | リポ同梱 (`dict_tools/`) | 54.4 KiB (55,744 B) | `MOKZBIO1` v1。OOV 限定 3 層 1D-CNN（`vocab=128, max_len=64, embed=64, hidden=64, kernels=5/3/3, 4 classes, 53,700 params`） |
 | `reranker_v2.bin` | リポ同梱 (`dict_tools/`) | 188.5 KiB (193,024 B) | `MYRNKV2` v1。Bi-CNN（`vocab=2,863, emb=32, c1a=16, c1b=16, c2=32, fc1=16, out=5`）+ GBDT（126 木 / 69 特徴量 / 3,544 ノード） |
 | 単漢字辞書 | `mokz_core` 内蔵 | — | 3,726 読み（Mozc `single_kanji.tsv` 由来、O(log N) 二分探索） |
 
-※1: `dict.bin` / `kenlm.binary` / `reranker.bin` は本リポジトリ内に未配置のため、正確なバイト数・トークン数・N-gram 件数は未再計測です。CI（[.github/workflows/release.yml](.github/workflows/release.yml)）は `v1.0.1` リリースアーカイブ（SHA-256 検証付き）から取得しています。
+※1: `dict.bin` / `kenlm.binary` / `reranker.bin` は本リポジトリ未同梱で、CI（[.github/workflows/release.yml](.github/workflows/release.yml)）は `v1.0.1` リリースアーカイブ（SHA-256 検証付き）から取得します。上記バイト数は `v2.2.3` リリース ZIP ビルドログ実測値です。
 
 ---
 
@@ -89,11 +89,16 @@ C++20 製の完全ローカル日本語 IME です（**非 LLM・`llama.cpp` 不
 1. ZIP を任意のフォルダへ**すべて展開**します（ZIP 内から直接実行しない）。
 2. 展開フォルダ直下の `install.bat` をダブルクリックし、UAC で「はい」を選択します。
    - SmartScreen が表示された場合は「詳細情報」→「実行」。
-   - 配置先は `C:\Program Files\Mokz` です。`mokz_server.exe`・`mokz_settings.exe`・`mokz_tsf_x64.dll`・`mokz_tsf_x86.dll`・`mokz_ipc_cli.exe`・`mokz.exe`・互換/初回ウィザード用 `configure.ps1`・`configure.bat`・辞書データが配置されます。
+   - 配置先は `C:\Program Files\Mokz` です。`mokz_server.exe`・`mokz_settings.exe`・`mokz_tsf_x64.dll`・`mokz_tsf_x86.dll`・`mokz_ipc_cli.exe`・`mokz.exe`・辞書データ（および互換・初回ウィザード用 `configure.ps1` / `configure.bat`）が配置されます。
    - 対話実行時はインストール末尾で初期設定ダイアログが開きます（非対話／自動化時は `install.ps1 -NoWizard`）。
 3. タスクバーの言語切替または `Win + Space` で **Mokz Japanese IME** を選択します。
 4. 更新前から起動中のアプリに最新 DLL を反映するには、該当アプリの再起動または再サインインを行ってください。
 5. アンインストールは展開フォルダ直下の `uninstall.bat` を実行します（`%LOCALAPPDATA%\Mokz` の設定・辞書・学習履歴は残ります）。
+
+#### Windows での設定の開き方（再インストール不要で反映）
+- **通知領域アイコン**: タスクトレイの `Mokz` アイコン（`mokz_server.exe`）をダブルクリック、または右クリック →「設定...」（フォルダや `user_dict.tsv` もここから開けます）
+- **スタートメニュー**: 「Mokz 設定」
+- **直接起動 / CLI**: `C:\Program Files\Mokz\mokz_settings.exe` または `mokz.exe config`（互換・初回ウィザード用の `configure.bat` / `configure.ps1` も同梱）
 
 ### Linux
 
@@ -150,11 +155,12 @@ sudo ./install.sh
 | `←` / `→`（`β` / `γ`） | 隣接文節へフォーカス移動（通常時は候補窓を開いたまま `γ` 維持。Windows 複数列グリッド時は端列越えで移動） |
 | `Shift + ←` / `→`（`β` / `γ`） | フォーカス文節を伸縮して再分割 |
 | `Ctrl + ↓` / `Ctrl + N`（`β` / `γ`） | 先頭文節のみ部分確定し、残りを先頭文節として継続 |
+| `Ctrl + BackSpace`（`IDLE`） | 直前確定の取り消し Undo（`mozc` / `msime` 共通、周囲テキスト完全一致時のみテキスト復元。学習履歴は非ロールバック） |
 | `Ctrl + D` / `Ctrl + Delete`（`γ` / `η`） | 選択中の学習履歴候補を削除（`learning = false` 時は no-op） |
 | `F6`〜`F10` | ひらがな / 全角カタカナ / 半角カタカナ / 全角英数 / 半角英数へ変換 → `β` |
 
 - 履歴削除キーは旧 `Shift + BackSpace` / `Shift + Delete` から `Ctrl + D` / `Ctrl + Delete`（`γ` / `η` 限定）へ移行しています。
-- Windows TSF では `hasComposition == false`（`OFF` / `IDLE`）時に `Ctrl+*` を IPC 0 回でアプリへ透過し、変換中のみ `Ctrl+Z` / `Ctrl+N` / `Ctrl+Enter` / `Ctrl+BS` / `Ctrl+←` / `Ctrl+→` / `Ctrl+↓` / `Ctrl+D` / `Ctrl+Delete`（`Ctrl+Shift+*` は除外）を転送します。
+- Windows TSF では `OFF` 時に `Ctrl+*` を IPC 0 回でアプリへ透過し、`IDLE` 時は直前確定が有効なときの `Ctrl+BackSpace` のみ転送、変換中のみ 9 キー（`Ctrl+Z` / `Ctrl+N` / `Ctrl+Enter` / `Ctrl+BS` / `Ctrl+←` / `Ctrl+→` / `Ctrl+↓` / `Ctrl+D` / `Ctrl+Delete`、`Ctrl+Shift/Alt/Win` 併用は除外）を転送します。
 
 ### `mozc`（既定）と `msime` の主な差分
 
@@ -197,7 +203,8 @@ profile = mozc                 # mozc | msime
 user_dict = true               # true | false（手動 TSV ユーザー辞書）
 learning = true                # true | false（自動学習・変換履歴）
 
-# 上級者向け非公開項目（予約・現時点では未接続）
+# 上級者向け非公開項目（UI 非表示）
+# true: β および γ（1 列時）で → により先頭文節を部分確定して進む（複数列グリッド表示中はグリッド移動継続）
 commit_on_segment_move = false # false | true
 ```
 
@@ -286,7 +293,7 @@ mokz/
 │       ├── cli/                #   IPC 診断・E2E・負荷テスト CLI (mokz_ipc_cli.exe)
 │       └── bench/              #   ロード・変換・IPC レイテンシ計測 CLI (mokz_bench.exe)
 ├── dict_tools/                 # en_dict.bin / bio_tagger.bin / reranker_v2.bin と生成・学習スクリプト
-├── packaging/                  # Windows ZIP / WinForms 設定画面 / .deb / Arch PKGBUILD / Linux scripts
+├── packaging/                  # Windows ZIP / 互換ウィザード / .deb / Arch PKGBUILD / Linux scripts
 ├── tests/                      # 外部依存ゼロの CTest スイート群
 └── docs/                       # IME_SPEC_NEXT.md, WINDOWS_PORT.md
 ```
@@ -319,7 +326,7 @@ sudo cmake --install build
 Visual Studio 2022（C++ デスクトップ開発ワークロード + CMake）使用時:
 
 ```powershell
-# x64 Release（Core + Config CLI + IPC + Server + IPC CLI + Bench + TSF x64 + CTest 21 件）
+# x64 Release（Core + Config CLI + IPC + Server + Settings + IPC CLI + Bench + TSF x64 + CTest 21 件）
 cmake --preset win-x64-release
 cmake --build --preset win-x64-release
 ctest --preset win-x64-release --output-on-failure
