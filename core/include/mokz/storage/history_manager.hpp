@@ -4,6 +4,7 @@
 #include "mokz/storage/decay_history.hpp"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -20,16 +21,41 @@
 #include <utility>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 namespace mokz {
 
 class HistoryManager {
 public:
-    static constexpr size_t MAX_UNI_HISTORY         = 1000;
-    static constexpr size_t MAX_BI_PER_WORD         = 5;
-    static constexpr size_t MAX_BIGRAM_KEYS         = 1000; // P-6: bigramHistory_ 総キー数上限
-    static constexpr size_t MAX_BIGRAM_WORD_BYTES   = 24;
-    static constexpr size_t MAX_LOAD_HISTORY_SIZE   = 200;
-    static constexpr size_t MAX_BINARY_STRING_BYTES = 1024; // P-6: readBinaryString 1 文字列あたりの最大長
+    static constexpr size_t MAX_UNI_HISTORY            = 1000;
+    static constexpr size_t MAX_BI_PER_WORD            = 5;
+    static constexpr size_t MAX_BIGRAM_KEYS            = 1000; // P-6: bigramHistory_ 総キー数上限
+    static constexpr size_t MAX_BIGRAM_WORD_BYTES      = 24;
+    static constexpr size_t MAX_LOAD_HISTORY_SIZE      = 200;
+    static constexpr size_t MAX_BINARY_STRING_BYTES    = 1024; // P-6: readBinaryString 1 文字列あたりの最大長
+    static constexpr size_t MAX_HISTORY_FILE_BYTES     = 512u * 1024u;       // H6: コンパクション閾値 (512 KiB)
+    static constexpr size_t MAX_LOAD_HISTORY_FILE_BYTES = 4u * 1024u * 1024u; // H6: 読込前上限 (4 MiB)
+    static constexpr size_t DECAY_FLUSH_EVERY_COMMITS  = 16u;                 // H6: 16 確定ごとに .decay 書出
+    static constexpr std::chrono::seconds DECAY_FLUSH_INTERVAL{10};           // H6: 10 秒経過で .decay 書出
+
+    ~HistoryManager() noexcept {
+        try {
+            save();
+        } catch (...) {}
+    }
 
     // learning = false 時は既存学習ファイルを削除せず、読込・書込・参照をすべて遮断する。
     void setLearningEnabled(bool enabled) {
@@ -80,6 +106,8 @@ public:
     void save() const {
         std::shared_lock lock(mutex_);
         if (!learningEnabled_) return;
+        std::lock_guard<std::mutex> flushLock(decayFlushMutex_);
+        if (!decayDirty_) return;
         saveDecayLocked();
     }
 
@@ -90,13 +118,6 @@ public:
         if (!learningEnabled_) return;
         decayHistory_.recordCommit(yomi, word);
 
-        if (!historyPath_.empty()) {
-            platform::ScopedFileLock fileLock(lockPath_);
-            if (fileLock.isLocked()) {
-                appendHistoryRecordLocked(1, yomi, word);
-            }
-        }
-
         auto it = std::find_if(commitHistory_.begin(), commitHistory_.end(),
             [&](const std::pair<std::string, std::string>& entry) {
                 return entry.first == yomi && entry.second == word;
@@ -105,19 +126,50 @@ public:
         commitHistory_.push_front(std::make_pair(yomi, word));
         while (commitHistory_.size() > MAX_UNI_HISTORY) commitHistory_.pop_back();
 
-        if (!lastCommittedWord_.empty() && lastCommittedWord_.size() <= MAX_BIGRAM_WORD_BYTES) {
-            if (insertBigramLocked(lastCommittedWord_, word)) {
-                if (!historyPath_.empty()) {
-                    platform::ScopedFileLock fileLock(lockPath_);
-                    if (fileLock.isLocked()) {
-                        appendHistoryRecordLocked(2, lastCommittedWord_, word);
+        bool addedBigram = false;
+        const std::string prevWord = lastCommittedWord_;
+        if (!prevWord.empty() && prevWord.size() <= MAX_BIGRAM_WORD_BYTES &&
+            word.size() <= MAX_BIGRAM_WORD_BYTES) {
+            addedBigram = insertBigramLocked(prevWord, word);
+        }
+        lastCommittedWord_ = word;
+
+        if (!historyPath_.empty()) {
+            const size_t uniBytes = 1u + 2u + yomi.size() + 2u + word.size();
+            const size_t biBytes = addedBigram ? (1u + 2u + prevWord.size() + 2u + word.size()) : 0u;
+            if (historyFileBytes_ + uniBytes + biBytes >= MAX_HISTORY_FILE_BYTES) {
+                rewriteHistoryFileLocked();
+            } else {
+                platform::ScopedFileLock fileLock(lockPath_);
+                if (fileLock.isLocked()) {
+                    appendHistoryRecordLocked(1, yomi, word);
+                    if (addedBigram) {
+                        appendHistoryRecordLocked(2, prevWord, word);
                     }
                 }
             }
         }
 
-        lastCommittedWord_ = word;
-        saveDecayLocked();
+        // H6: 毎回の同期 .decay 全書換を避け、件数または時間間隔でバッチ化する
+        const auto now = std::chrono::steady_clock::now();
+        bool flushNow = false;
+        {
+            std::lock_guard<std::mutex> flushLock(decayFlushMutex_);
+            if (!decayDirty_) {
+                decayDirty_ = true;
+                if (lastDecayFlush_ == std::chrono::steady_clock::time_point{}) {
+                    lastDecayFlush_ = now;
+                }
+            }
+            ++pendingDecayCommits_;
+            if (pendingDecayCommits_ >= DECAY_FLUSH_EVERY_COMMITS ||
+                (now - lastDecayFlush_) >= DECAY_FLUSH_INTERVAL) {
+                flushNow = true;
+            }
+            if (flushNow) {
+                saveDecayLocked();
+            }
+        }
     }
 
     void purgeWord(const std::string& targetWord) {
@@ -126,18 +178,30 @@ public:
         std::unique_lock lock(mutex_);
         if (!learningEnabled_) return;
         decayHistory_.removeEntry(targetWord);
-        saveDecayLocked();
+        {
+            std::lock_guard<std::mutex> flushLock(decayFlushMutex_);
+            saveDecayLocked();
+        }
 
         commitHistory_.erase(
             std::remove_if(commitHistory_.begin(), commitHistory_.end(),
                 [&](const auto& item) { return item.second == targetWord; }),
             commitHistory_.end());
 
-        bigramHistory_.erase(targetWord);
+        auto eraseKeyFromOrder = [&](const std::string& key) {
+            bigramKeyOrder_.erase(
+                std::remove(bigramKeyOrder_.begin(), bigramKeyOrder_.end(), key),
+                bigramKeyOrder_.end());
+        };
+
+        if (bigramHistory_.erase(targetWord) > 0u) {
+            eraseKeyFromOrder(targetWord);
+        }
         for (auto it = bigramHistory_.begin(); it != bigramHistory_.end();) {
             auto& nextList = it->second;
             nextList.erase(std::remove(nextList.begin(), nextList.end(), targetWord), nextList.end());
             if (nextList.empty()) {
+                eraseKeyFromOrder(it->first);
                 it = bigramHistory_.erase(it);
             } else {
                 ++it;
@@ -202,6 +266,16 @@ public:
         return lastCommittedWord_;
     }
 
+    size_t historyFileBytes() const noexcept {
+        std::shared_lock lock(mutex_);
+        return historyFileBytes_;
+    }
+
+    bool hasPendingDecayFlush() const noexcept {
+        std::lock_guard<std::mutex> flushLock(decayFlushMutex_);
+        return decayDirty_;
+    }
+
 private:
     struct PairViewHash {
         size_t operator()(const std::pair<std::string_view, std::string_view>& p) const noexcept {
@@ -222,13 +296,88 @@ private:
         }
     }
 
-    static bool readBinaryString(std::istream& in, std::string& s, size_t maxLen = MAX_BINARY_STRING_BYTES) {
+    static bool readBinaryStringFromBuf(const std::string& raw,
+                                        size_t& pos,
+                                        std::string& s,
+                                        size_t maxLen = MAX_BINARY_STRING_BYTES) {
         std::uint16_t len = 0;
-        if (!in.read(reinterpret_cast<char*>(&len), sizeof(len))) return false;
-        if (static_cast<size_t>(len) > maxLen) return false;
-        s.resize(len);
-        if (len > 0 && !in.read(s.data(), static_cast<std::streamsize>(len))) return false;
+        if (raw.size() - pos < sizeof(len)) return false;
+        std::memcpy(&len, raw.data() + pos, sizeof(len));
+        pos += sizeof(len);
+        if (static_cast<size_t>(len) > maxLen || raw.size() - pos < static_cast<size_t>(len)) {
+            return false;
+        }
+        s.assign(raw.data() + pos, static_cast<size_t>(len));
+        pos += static_cast<size_t>(len);
         return true;
+    }
+
+    static bool readHistoryFileBounded(const std::filesystem::path& path,
+                                       size_t maxBytes,
+                                       std::string& outRaw) {
+        outRaw.clear();
+#if defined(_WIN32)
+        HANDLE h = ::CreateFileW(
+            path.c_str(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!::GetFileInformationByHandle(h, &info) ||
+            (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+            ::CloseHandle(h);
+            return false;
+        }
+        char buf[16384];
+        while (true) {
+            DWORD readBytes = 0;
+            if (!::ReadFile(h, buf, static_cast<DWORD>(sizeof(buf)), &readBytes, nullptr)) {
+                ::CloseHandle(h);
+                outRaw.clear();
+                return false;
+            }
+            if (readBytes == 0) break;
+            if (outRaw.size() + static_cast<size_t>(readBytes) > maxBytes) {
+                ::CloseHandle(h);
+                outRaw.clear();
+                return false;
+            }
+            outRaw.append(buf, static_cast<size_t>(readBytes));
+        }
+        ::CloseHandle(h);
+        return true;
+#else
+        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0) return false;
+        struct stat st {};
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            ::close(fd);
+            return false;
+        }
+        char buf[16384];
+        while (true) {
+            const ssize_t n = ::read(fd, buf, sizeof(buf));
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                ::close(fd);
+                outRaw.clear();
+                return false;
+            }
+            if (n == 0) break;
+            if (outRaw.size() + static_cast<size_t>(n) > maxBytes) {
+                ::close(fd);
+                outRaw.clear();
+                return false;
+            }
+            outRaw.append(buf, static_cast<size_t>(n));
+        }
+        ::close(fd);
+        return true;
+#endif
     }
 
     // P-6: bigramHistory_ の総キー数を MAX_BIGRAM_KEYS 以内に保ちつつ挿入（新規追加されたら true）
@@ -263,6 +412,9 @@ private:
             platform::ScopedFileLock fileLock(lockPath_);
             if (!fileLock.isLocked()) return;
             decayHistory_.save(decayHistoryPath_);
+            decayDirty_ = false;
+            pendingDecayCommits_ = 0u;
+            lastDecayFlush_ = std::chrono::steady_clock::now();
         } catch (...) {}
     }
 
@@ -274,7 +426,9 @@ private:
             rec.push_back(static_cast<char>(type));
             appendBinaryStringToBuf(rec, first);
             appendBinaryStringToBuf(rec, second);
-            (void)platform::appendPrivateFile(historyPath_, rec.data(), rec.size());
+            if (platform::appendPrivateFile(historyPath_, rec.data(), rec.size())) {
+                historyFileBytes_ += rec.size();
+            }
         } catch (...) {}
     }
 
@@ -297,14 +451,19 @@ private:
                     appendBinaryStringToBuf(buf, next);
                 }
             }
-            (void)platform::writePrivateFileAtomically(historyPath_, buf.data(), buf.size());
+            if (platform::writePrivateFileAtomically(historyPath_, buf.data(), buf.size())) {
+                historyFileBytes_ = buf.size();
+            }
         } catch (...) {}
     }
 
     void loadHistoryLocked() {
         if (historyPath_.empty()) return;
-        std::ifstream in(historyPath_, std::ios::binary);
-        if (!in) return;
+        std::string raw;
+        if (!readHistoryFileBounded(historyPath_, MAX_LOAD_HISTORY_FILE_BYTES, raw)) {
+            return;
+        }
+        historyFileBytes_ = raw.size();
 
         // P-6: std::list + ハッシュインデックスで重複排除・先頭移動・上限切り詰めを O(1)/件（全体 O(N)）で実行
         using EntryList = std::list<std::pair<std::string, std::string>>;
@@ -313,12 +472,13 @@ private:
         index.reserve(MAX_LOAD_HISTORY_SIZE * 2);
 
         bool purgedLong = false;
-        std::uint8_t type = 0;
-        while (in.read(reinterpret_cast<char*>(&type), sizeof(type))) {
+        size_t pos = 0;
+        while (pos < raw.size()) {
+            const std::uint8_t type = static_cast<std::uint8_t>(raw[pos++]);
             if (type == 1) {
                 std::string yomi, word;
-                if (!readBinaryString(in, yomi, MAX_BINARY_STRING_BYTES) ||
-                    !readBinaryString(in, word, MAX_BINARY_STRING_BYTES)) {
+                if (!readBinaryStringFromBuf(raw, pos, yomi, MAX_BINARY_STRING_BYTES) ||
+                    !readBinaryStringFromBuf(raw, pos, word, MAX_BINARY_STRING_BYTES)) {
                     break;
                 }
                 if (yomi.empty() || word.empty()) continue;
@@ -345,12 +505,13 @@ private:
                 }
             } else if (type == 2) {
                 std::string prev, next;
-                if (!readBinaryString(in, prev, MAX_BINARY_STRING_BYTES) ||
-                    !readBinaryString(in, next, MAX_BINARY_STRING_BYTES)) {
+                if (!readBinaryStringFromBuf(raw, pos, prev, MAX_BINARY_STRING_BYTES) ||
+                    !readBinaryStringFromBuf(raw, pos, next, MAX_BINARY_STRING_BYTES)) {
                     break;
                 }
                 if (prev.empty() || next.empty()) continue;
-                if (prev.size() > MAX_BIGRAM_WORD_BYTES || next.size() > MAX_BIGRAM_WORD_BYTES) {
+                if (prev.size() > MAX_BIGRAM_WORD_BYTES || next.size() > MAX_BIGRAM_WORD_BYTES ||
+                    !DecayHistory::isLearnableWord(prev, next)) {
                     purgedLong = true;
                     continue;
                 }
@@ -359,11 +520,10 @@ private:
                 break;
             }
         }
-        in.close();
 
         commitHistory_.assign(std::make_move_iterator(loadedList.begin()),
                               std::make_move_iterator(loadedList.end()));
-        if (purgedLong) {
+        if (purgedLong || historyFileBytes_ >= MAX_HISTORY_FILE_BYTES) {
             rewriteHistoryFileLocked();
         }
     }
@@ -374,6 +534,11 @@ private:
         bigramKeyOrder_.clear();
         lastCommittedWord_.clear();
         decayHistory_ = DecayHistory{};
+        historyFileBytes_ = 0u;
+        std::lock_guard<std::mutex> flushLock(decayFlushMutex_);
+        decayDirty_ = false;
+        pendingDecayCommits_ = 0u;
+        lastDecayFlush_ = {};
     }
 
     void loadFromCurrentPathsLocked() {
@@ -383,15 +548,23 @@ private:
             return;
         }
         std::error_code ec;
-        if (std::filesystem::exists(historyPath_, ec) && !std::filesystem::is_symlink(historyPath_, ec)) {
+        const auto hst = std::filesystem::symlink_status(historyPath_, ec);
+        if (!ec && std::filesystem::is_regular_file(hst) && !std::filesystem::is_symlink(hst)) {
             loadHistoryLocked();
         }
-        if (std::filesystem::exists(decayHistoryPath_, ec) && !std::filesystem::is_symlink(decayHistoryPath_, ec)) {
+        ec.clear();
+        const auto dst = std::filesystem::symlink_status(decayHistoryPath_, ec);
+        if (!ec && std::filesystem::is_regular_file(dst) && !std::filesystem::is_symlink(dst)) {
             decayHistory_.load(decayHistoryPath_);
         }
     }
 
     mutable std::shared_mutex mutex_;
+    mutable std::mutex decayFlushMutex_;
+    mutable bool decayDirty_ = false;
+    mutable size_t pendingDecayCommits_ = 0u;
+    mutable std::chrono::steady_clock::time_point lastDecayFlush_{};
+    mutable size_t historyFileBytes_ = 0u;
     bool learningEnabled_ = true;
     std::atomic<bool> learningEnabledAtomic_{true};
     std::filesystem::path configuredUserDir_;

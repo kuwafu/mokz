@@ -273,14 +273,23 @@ ScopedFileLock::ScopedFileLock(const std::filesystem::path& lockPath)
             return;
         }
         OVERLAPPED ov{};
-        if (::LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, MAXDWORD, &ov) != 0) {
-            handle_          = h;
-            acquired_        = true;
-            counted_         = true;
-            depths[lockKey_] = 1;
-        } else {
-            ::CloseHandle(h);
+        DWORD delayMs = 5;
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            if (::LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                             0, MAXDWORD, MAXDWORD, &ov) != 0) {
+                handle_          = h;
+                acquired_        = true;
+                counted_         = true;
+                depths[lockKey_] = 1;
+                return;
+            }
+            if (::GetLastError() != ERROR_LOCK_VIOLATION) {
+                break;
+            }
+            ::Sleep(delayMs);
+            if (delayMs < 25) delayMs += 5;
         }
+        ::CloseHandle(h);
     }
 }
 
