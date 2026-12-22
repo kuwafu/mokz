@@ -332,7 +332,7 @@ private:
             ::CloseHandle(h);
             return false;
         }
-        char buf[16384];
+        char buf[4096];
         while (true) {
             DWORD readBytes = 0;
             if (!::ReadFile(h, buf, static_cast<DWORD>(sizeof(buf)), &readBytes, nullptr)) {
@@ -358,7 +358,7 @@ private:
             ::close(fd);
             return false;
         }
-        char buf[16384];
+        char buf[4096];
         while (true) {
             const ssize_t n = ::read(fd, buf, sizeof(buf));
             if (n < 0) {
