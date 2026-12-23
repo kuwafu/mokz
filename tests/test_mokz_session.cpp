@@ -120,13 +120,17 @@ MOKZ_TEST(SessionWithRealDictionaryIfAvailable) {
     EXPECT_TRUE(out.consumed);
     EXPECT_FALSE(joinPreedit(out).empty());
 
-    // 変換状態での確定前 Backspace -> 表示中の変換結果の末尾1文字を削除して即確定しコンポジション終了（実辞書）
+    // 変換状態 (mozc γ) での BackSpace -> CancelToComposition で未変換の読みへ全戻し（IME_SPEC_NEXT §4 Table A）
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
     EXPECT_TRUE(out.consumed);
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
     EXPECT_TRUE(out.consumed);
     EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
-    EXPECT_FALSE(out.committedText.empty());
+    EXPECT_TRUE(out.committedText.empty());
+    EXPECT_TRUE(out.hasComposition);
+    EXPECT_EQ(joinPreedit(out), std::string("きょうはいいてんきです"));
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Escape));
+    EXPECT_TRUE(out.consumed);
     EXPECT_FALSE(out.hasComposition);
     EXPECT_TRUE(joinPreedit(out).empty());
 

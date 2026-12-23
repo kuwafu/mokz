@@ -22,6 +22,23 @@
 #include <utility>
 #include <vector>
 
+#ifdef MOKZ_USE_KENLM_TRIE
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#pragma GCC diagnostic ignored "-Wdeprecated-copy"
+#endif
+#include <lm/binary_format.hh>
+#include <lm/config.hh>
+#include <lm/model.hh>
+#include <lm/state.hh>
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+#endif
+
 namespace hp_ime {
 
 struct ExactTokenEntry {
@@ -101,6 +118,7 @@ struct Stage1Workspace {
     static constexpr size_t kBucketCap       = 96;
     static constexpr size_t kMaxExactRefs    = 256;
     static constexpr size_t kFallbackTextCap = 1024;
+    static constexpr size_t kPrePruneWidth   = 36;
 
     struct ExactTokRef {
         uint32_t tok_idx;
@@ -131,6 +149,10 @@ struct Stage1Workspace {
     size_t                  cand_feature_count = 0;
     size_t                  arena_size         = 0;
     uint64_t                bio_invoke_count   = 0; // BIO Tagger 発動回数カウンタ（テスト検証用）
+#ifdef MOKZ_USE_KENLM_TRIE
+    lm::ngram::State        lm_states[kMaxArenaNodes]{};
+    lm::ngram::State        step_lm_states[kPrePruneWidth]{};
+#endif
 };
 
 namespace detail {
@@ -264,6 +286,8 @@ public:
     static constexpr size_t   kMaxArenaNodes     = Stage1Workspace::kMaxArenaNodes;
     static constexpr size_t   kBucketCap         = Stage1Workspace::kBucketCap;
     static constexpr size_t   kPrePruneWidth      = 36;   // Stage 1a: POS粗削り幅
+    static_assert(kPrePruneWidth <= Stage1Workspace::kPrePruneWidth,
+                  "Stage1Workspace::step_lm_states must cover kPrePruneWidth");
     static constexpr size_t   kBeamWidth          = 20;   // Stage 1b: 4-gram確定ビーム幅
     static constexpr size_t   kMaxTokensPerSlice  = 24;   // 同一読みスライスあたり最大展開語数
     static constexpr size_t   kMaxParentsPerToken = 4u;   // Issue #38: トークンあたりゼロヒープ最大親保持数
@@ -303,9 +327,77 @@ public:
     Stage1Engine(const Stage1Engine&) = delete;
     Stage1Engine& operator=(const Stage1Engine&) = delete;
 
+    enum class KenLmScoreMode : uint8_t {
+        HybridOrderAdjusted = 0, // NodeScoringConfig の次数別重み・ボーナス・backoff 罰則を適用
+        PureLogProb         = 1, // KenLM Kneser-Ney log10 prob に単一重みのみ適用
+    };
+
+    void setKenLmPopulate(bool populate) noexcept { kenlm_populate_ = populate; }
+    void setKenLmScoreMode(
+        KenLmScoreMode mode,
+        float pure_weight = kDefaultNodeScoringConfig.kenlm_pure_logprob_weight
+    ) noexcept {
+        kenlm_score_mode_  = mode;
+        kenlm_pure_weight_ = pure_weight;
+    }
+    bool isKenLmTrie() const noexcept {
+#ifdef MOKZ_USE_KENLM_TRIE
+        return kenlm_trie_ != nullptr;
+#else
+        return false;
+#endif
+    }
+    uint32_t kenLmOrder() const noexcept {
+#ifdef MOKZ_USE_KENLM_TRIE
+        if (kenlm_trie_) return static_cast<uint32_t>(kenlm_trie_->Order());
+#endif
+        return (lm_hdr_ != nullptr) ? lm_hdr_->max_order : 0u;
+    }
+    uint32_t bosWordId() const noexcept {
+#ifdef MOKZ_USE_KENLM_TRIE
+        if (kenlm_trie_) return static_cast<uint32_t>(kenlm_trie_->GetVocabulary().BeginSentence());
+#endif
+        return bos_hash_;
+    }
+    uint32_t eosWordId() const noexcept {
+#ifdef MOKZ_USE_KENLM_TRIE
+        if (kenlm_trie_) return static_cast<uint32_t>(kenlm_trie_->GetVocabulary().EndSentence());
+#endif
+        return hashWord("</s>");
+    }
+    uint32_t unkWordId() const noexcept {
+#ifdef MOKZ_USE_KENLM_TRIE
+        if (kenlm_trie_) return static_cast<uint32_t>(kenlm_trie_->GetVocabulary().NotFound());
+#endif
+        return 0u;
+    }
+    uint32_t lookupWordId(std::string_view word) const noexcept {
+#ifdef MOKZ_USE_KENLM_TRIE
+        if (kenlm_trie_) {
+            if (word.empty()) return static_cast<uint32_t>(kenlm_trie_->GetVocabulary().NotFound());
+            return static_cast<uint32_t>(
+                kenlm_trie_->GetVocabulary().Index(StringPiece(word.data(), word.size())));
+        }
+#endif
+        return hashWord(word);
+    }
+
     bool init(const std::filesystem::path& dict_path, const std::filesystem::path& kenlm_path) {
         resetState();
         if (!dict_file_.open(dict_path, true)) return false;
+#ifdef MOKZ_USE_KENLM_TRIE
+        if (!isMyKenLm4File(kenlm_path)) {
+            if (!initDictFromMemory(dict_file_.data(), dict_file_.size())) {
+                resetState();
+                return false;
+            }
+            if (!tryInitKenLmTrie(kenlm_path.string().c_str())) {
+                resetState();
+                return false;
+            }
+            return true;
+        }
+#endif
         if (!lm_file_.open(kenlm_path, true)) {
             dict_file_.close();
             return false;
@@ -323,6 +415,19 @@ public:
             return false;
         }
         if (!dict_file_.openUtf8(dict_path_utf8, true)) return false;
+#ifdef MOKZ_USE_KENLM_TRIE
+        if (!isMyKenLm4File(std::filesystem::path(kenlm_path_utf8))) {
+            if (!initDictFromMemory(dict_file_.data(), dict_file_.size())) {
+                resetState();
+                return false;
+            }
+            if (!tryInitKenLmTrie(kenlm_path_utf8)) {
+                resetState();
+                return false;
+            }
+            return true;
+        }
+#endif
         if (!lm_file_.openUtf8(kenlm_path_utf8, true)) {
             dict_file_.close();
             return false;
@@ -336,8 +441,17 @@ public:
 
     bool initFromMemory(const void* dict_data, size_t dict_size, const void* lm_data, size_t lm_size) {
         resetPointers();
+        if (!initDictFromMemory(dict_data, dict_size)) return false;
+        if (!initLmFromMemory(lm_data, lm_size)) {
+            resetPointers();
+            return false;
+        }
+        return true;
+    }
+
+private:
+    bool initDictFromMemory(const void* dict_data, size_t dict_size) {
         if (!dict_data || dict_size < sizeof(DictHeader)) return false;
-        if (!lm_data || lm_size < sizeof(KenLM4Header) + sizeof(QuantCodebook)) return false;
 
         auto inBounds = [](uint64_t off, uint64_t len, size_t total) noexcept -> bool {
             return off <= static_cast<uint64_t>(total) && len <= static_cast<uint64_t>(total) - off;
@@ -431,6 +545,31 @@ public:
             }
         }
 
+        dict_hdr_storage_ = d_hdr;
+        dict_hdr_         = &dict_hdr_storage_;
+        token_offsets_    = tok_offsets;
+        tokens_           = toks;
+        str_pool_         = d_ptr + d_hdr.string_pool_offset;
+        pos_matrix_       = reinterpret_cast<const int16_t*>(d_ptr + d_hdr.pos_matrix_offset);
+        pos_dim_          = d_hdr.pos_count;
+        return true;
+    }
+
+    bool initLmFromMemory(const void* lm_data, size_t lm_size) {
+        if (!lm_data || lm_size < sizeof(KenLM4Header) + sizeof(QuantCodebook)) return false;
+
+        auto inBounds = [](uint64_t off, uint64_t len, size_t total) noexcept -> bool {
+            return off <= static_cast<uint64_t>(total) && len <= static_cast<uint64_t>(total) - off;
+        };
+        auto safeMulU64 = [](uint64_t a, uint64_t b, uint64_t& out) noexcept -> bool {
+            if (a != 0u && b > (std::numeric_limits<uint64_t>::max)() / a) return false;
+            out = a * b;
+            return true;
+        };
+        auto isPtrAligned = [](const void* p, size_t align) noexcept -> bool {
+            return (reinterpret_cast<uintptr_t>(p) & (align - 1u)) == 0u;
+        };
+
         // 2. kenlm.binary のゼロコピーマッピング＋境界・コードブック有限値検証（P-4）
         const char* l_ptr = static_cast<const char*>(lm_data);
         KenLM4Header l_hdr{};
@@ -438,7 +577,6 @@ public:
         if (std::memcmp(l_hdr.magic, "MYKENLM4", 8) != 0 ||
             l_hdr.version != kKenLmFormatVersion ||
             l_hdr.max_order > kKenLmMaxOrder) {
-            resetPointers();
             return false;
         }
 
@@ -451,31 +589,20 @@ public:
             !inBounds(l_hdr.offsets[1], b_bytes, lm_size) ||
             !inBounds(l_hdr.offsets[2], t_bytes, lm_size) ||
             !inBounds(l_hdr.offsets[3], f_bytes, lm_size)) {
-            resetPointers();
             return false;
         }
 
         const char* cb_raw = l_ptr + sizeof(KenLM4Header);
         if (!isPtrAligned(cb_raw, alignof(float))) {
-            resetPointers();
             return false;
         }
         const auto* cb_floats = reinterpret_cast<const float*>(cb_raw);
         constexpr size_t kCodebookFloatCount = 7u * 256u;
         for (size_t i = 0; i < kCodebookFloatCount; ++i) {
             if (!std::isfinite(cb_floats[i])) {
-                resetPointers();
                 return false;
             }
         }
-
-        dict_hdr_storage_ = d_hdr;
-        dict_hdr_         = &dict_hdr_storage_;
-        token_offsets_    = tok_offsets;
-        tokens_           = toks;
-        str_pool_         = d_ptr + d_hdr.string_pool_offset;
-        pos_matrix_       = reinterpret_cast<const int16_t*>(d_ptr + d_hdr.pos_matrix_offset);
-        pos_dim_          = d_hdr.pos_count;
 
         lm_hdr_storage_ = l_hdr;
         lm_hdr_         = &lm_hdr_storage_;
@@ -488,6 +615,83 @@ public:
         bos_hash_ = hashWord("<s>");
         return true;
     }
+
+#ifdef MOKZ_USE_KENLM_TRIE
+    static bool isMyKenLm4File(const std::filesystem::path& path) noexcept {
+        MappedFile probe;
+        if (!probe.open(path, false)) return false;
+        if (probe.size() < 8u || !probe.data()) return false;
+        return std::memcmp(probe.data(), "MYKENLM4", 8) == 0;
+    }
+
+    bool tryInitKenLmTrie(const char* kenlm_path) noexcept {
+        if (!kenlm_path || !*kenlm_path) return false;
+        try {
+            lm::ngram::ModelType model_type = lm::ngram::PROBING;
+            if (!lm::ngram::RecognizeBinary(kenlm_path, model_type)) return false;
+            if (model_type != lm::ngram::QUANT_TRIE) return false;
+            lm::ngram::Config cfg;
+            cfg.messages      = nullptr;
+            cfg.show_progress = false;
+            cfg.load_method   = kenlm_populate_ ? util::POPULATE_OR_READ : util::LAZY;
+            kenlm_trie_       = std::make_unique<lm::ngram::QuantTrieModel>(kenlm_path, cfg);
+            bos_hash_         = static_cast<uint32_t>(kenlm_trie_->GetVocabulary().BeginSentence());
+            return true;
+        } catch (...) {
+            kenlm_trie_.reset();
+            return false;
+        }
+    }
+
+    inline HybridLMScore scoreFromKenLmReturn(
+        const lm::FullScoreReturn& ret, uint32_t word_id, uint8_t depth
+    ) const noexcept {
+        const auto& cfg = kDefaultNodeScoringConfig;
+        const float lp = std::isfinite(ret.prob) ? ret.prob : cfg.lm_unk_log_prob;
+        const uint8_t matched_order =
+            (word_id == 0u) ? uint8_t{0}
+                            : static_cast<uint8_t>(std::min<unsigned char>(ret.ngram_length, 4u));
+        if (kenlm_score_mode_ == KenLmScoreMode::PureLogProb) {
+            return {lp, matched_order, saturateFloatToInt32(kenlm_pure_weight_ * lp)};
+        }
+        switch (matched_order) {
+            case 4:
+                return {lp, 4, saturateAddInt32(saturateFloatToInt32(cfg.lm_4gram_weight * lp), cfg.lm_4gram_bonus)};
+            case 3:
+                return {lp, 3, saturateAddInt32(saturateFloatToInt32(cfg.lm_3gram_weight * lp), cfg.lm_3gram_bonus)};
+            case 2: {
+                const int32_t bo_pen = (depth >= 2) ? cfg.lm_2gram_backoff_penalty : 0;
+                return {lp, 2, saturateAddInt32(saturateFloatToInt32(cfg.lm_2gram_weight * lp), bo_pen)};
+            }
+            case 1: {
+                const int32_t bo_pen = (depth >= 2) ? cfg.lm_1gram_backoff_deep_penalty
+                                                    : cfg.lm_1gram_backoff_shallow_penalty;
+                return {lp, 1, saturateAddInt32(saturateFloatToInt32(cfg.lm_1gram_weight * lp), bo_pen)};
+            }
+            default: {
+                const int32_t unk_pen = (depth >= 2) ? cfg.lm_unk_deep_penalty : cfg.lm_unk_shallow_penalty;
+                return {lp, 0, saturateAddInt32(saturateFloatToInt32(cfg.lm_1gram_weight * lp), unk_pen)};
+            }
+        }
+    }
+
+    inline HybridLMScore evaluateKenLmTrieId(
+        const lm::ngram::State& in_state, uint32_t word_id, uint8_t depth, lm::ngram::State& out_state
+    ) const noexcept {
+        const lm::FullScoreReturn ret = kenlm_trie_->FullScore(
+            in_state, static_cast<lm::WordIndex>(word_id), out_state);
+        return scoreFromKenLmReturn(ret, word_id, depth);
+    }
+#endif
+
+    inline bool hasUnigramTable() const noexcept {
+#ifdef MOKZ_USE_KENLM_TRIE
+        if (kenlm_trie_ != nullptr) return true;
+#endif
+        return lm_hdr_ != nullptr && lm_hdr_->counts[0] > 0u;
+    }
+
+public:
 
     // en_dict.bin のゼロコピー mmap 読み込み（存在しない／不正時は英語注入のみ無効化し安全フォールバック）
     bool initEnDict(const std::filesystem::path& en_dict_path) {
@@ -867,7 +1071,11 @@ public:
     }
 
     bool isInitialized() const noexcept {
+#ifdef MOKZ_USE_KENLM_TRIE
+        return dict_hdr_ != nullptr && (lm_hdr_ != nullptr || kenlm_trie_ != nullptr);
+#else
         return dict_hdr_ != nullptr && lm_hdr_ != nullptr;
+#endif
     }
 
     inline int32_t getPosCost(uint16_t rid, uint16_t lid) const noexcept {
@@ -879,6 +1087,23 @@ public:
     inline HybridLMScore evaluateHybrid4Gram(
         uint32_t w1, uint32_t w2, uint32_t w3, uint32_t w4, uint8_t depth
     ) const noexcept {
+#ifdef MOKZ_USE_KENLM_TRIE
+        if (kenlm_trie_ != nullptr) {
+            const lm::WordIndex ctx_rev[3] = {
+                static_cast<lm::WordIndex>(w3),
+                static_cast<lm::WordIndex>(w2),
+                static_cast<lm::WordIndex>(w1),
+            };
+            const size_t max_ctx = (kenlm_trie_->Order() > 1u)
+                                       ? static_cast<size_t>(kenlm_trie_->Order() - 1u)
+                                       : 0u;
+            const size_t ctx_len = std::min<size_t>(depth, max_ctx);
+            lm::ngram::State out_state;
+            const lm::FullScoreReturn ret = kenlm_trie_->FullScoreForgotState(
+                ctx_rev, ctx_rev + ctx_len, static_cast<lm::WordIndex>(w4), out_state);
+            return scoreFromKenLmReturn(ret, w4, depth);
+        }
+#endif
         const auto& cfg = kDefaultNodeScoringConfig;
         // 1. 4-gram 検索 (文頭から3語以上進んでいる場合のみ)
         if (depth >= 3) {
@@ -998,6 +1223,11 @@ public:
         ws.arena[ws.arena_size++] = BeamNode{
             UINT32_MAX, -1, 0, {bos_hash_, bos_hash_, bos_hash_}, 0, 0, 0, 0, 0, 0, 0
         };
+#ifdef MOKZ_USE_KENLM_TRIE
+        if (kenlm_trie_ != nullptr) {
+            ws.lm_states[0] = kenlm_trie_->BeginSentenceState();
+        }
+#endif
         active_start[0] = 0;
         active_count[0] = 1;
 
@@ -1290,6 +1520,28 @@ public:
                                         char surf_scratch[32];
                                         const std::string_view en_sv = resolveEnglishSurface(
                                             en_node, align, surf_scratch, sizeof(surf_scratch));
+                                        const int32_t en_arena_idx = static_cast<int32_t>(ws.arena_size++);
+#ifdef MOKZ_USE_KENLM_TRIE
+                                        uint32_t w4 = 0u;
+                                        HybridLMScore lm{};
+                                        if (kenlm_trie_ != nullptr) {
+                                            w4 = en_sv.empty()
+                                                     ? static_cast<uint32_t>(kenlm_trie_->GetVocabulary().NotFound())
+                                                     : static_cast<uint32_t>(kenlm_trie_->GetVocabulary().Index(
+                                                           StringPiece(en_sv.data(), en_sv.size())));
+                                            lm = evaluateKenLmTrieId(
+                                                ws.lm_states[best_p], w4, en_depth, ws.lm_states[en_arena_idx]);
+                                        } else {
+                                            w4 = en_sv.empty() ? 1u : hashWord(en_sv);
+                                            lm = evaluateHybrid4Gram(
+                                                parent.w_hash[0], parent.w_hash[1], parent.w_hash[2], w4, en_depth);
+                                        }
+                                        en_node.w_hash[0] = parent.w_hash[1];
+                                        en_node.w_hash[1] = parent.w_hash[2];
+                                        en_node.w_hash[2] = w4;
+                                        en_node.cum_cost = saturateAddInt32(en_node.cum_cost, lm.cost_adjustment);
+                                        ws.arena[en_arena_idx] = en_node;
+#else
                                         const uint32_t w4 = en_sv.empty() ? 1u : hashWord(en_sv);
                                         en_node.w_hash[0] = parent.w_hash[1];
                                         en_node.w_hash[1] = parent.w_hash[2];
@@ -1297,9 +1549,8 @@ public:
                                         const HybridLMScore lm = evaluateHybrid4Gram(
                                             parent.w_hash[0], parent.w_hash[1], parent.w_hash[2], w4, en_depth);
                                         en_node.cum_cost = saturateAddInt32(en_node.cum_cost, lm.cost_adjustment);
-
-                                        const int32_t en_arena_idx = static_cast<int32_t>(ws.arena_size++);
                                         ws.arena[en_arena_idx] = en_node;
+#endif
 
                                         const uint8_t part_depth = static_cast<uint8_t>(
                                             en_depth < 254 ? en_depth + 1 : 254);
@@ -1649,7 +1900,7 @@ public:
                         for (size_t pk = 1u; pk < max_parents; ++pk) {
                             if (best_p[pk] < 0) continue;
                             const bool deep_lm_ctx =
-                                is_func_tok && ws.arena[best_p[pk]].depth >= 2u && lm_hdr_->counts[0] > 0u;
+                                is_func_tok && ws.arena[best_p[pk]].depth >= 2u && hasUnigramTable();
                             const int32_t pk_margin =
                                 deep_lm_ctx ? cfg.func_token_deep_parent_margin : cfg.second_parent_margin;
                             if (best_c[pk] < saturateAddInt32(best_c[0], pk_margin)) {
@@ -1958,8 +2209,21 @@ public:
                         if (pcost > pos_cost_max) pos_cost_max = pcost;
                         prev_rid = bn.right_pos_id;
 
+                        const int32_t prev_arena_idx = bn.prev_node_idx >= 0 ? bn.prev_node_idx : 0;
+#ifdef MOKZ_USE_KENLM_TRIE
+                        HybridLMScore lm{};
+                        if (kenlm_trie_ != nullptr) {
+                            lm::ngram::State tmp_state;
+                            lm = evaluateKenLmTrieId(ws.lm_states[prev_arena_idx], bn.w_hash[2], bn.depth, tmp_state);
+                        } else {
+                            lm = evaluateHybrid4Gram(
+                                prev.w_hash[0], prev.w_hash[1], prev.w_hash[2], bn.w_hash[2], bn.depth);
+                        }
+#else
+                        (void)prev_arena_idx;
                         const HybridLMScore lm = evaluateHybrid4Gram(
                             prev.w_hash[0], prev.w_hash[1], prev.w_hash[2], bn.w_hash[2], bn.depth);
+#endif
                         const int ord = (lm.matched_order <= 4) ? static_cast<int>(lm.matched_order) : 4;
                         ++lm_cnt[ord];
                         if (ord < min_lm_ord) min_lm_ord = ord;
@@ -2250,6 +2514,11 @@ public:
             ws.arena[ws.arena_size++] = BeamNode{
                 UINT32_MAX, -1, 0, {bos_hash_, bos_hash_, bos_hash_}, 0, 0, 0, 0, 0, 0, 0
             };
+#ifdef MOKZ_USE_KENLM_TRIE
+            if (kenlm_trie_ != nullptr) {
+                ws.lm_states[0] = kenlm_trie_->BeginSentenceState();
+            }
+#endif
             ws.fallback_active_start[0] = 0;
             ws.fallback_active_count[0] = 1;
 
@@ -2884,29 +3153,66 @@ private:
             const bool is_ud = (node.flags & kBeamFlagUserDict) != 0u;
 
             uint32_t w4 = 1;
+            std::string_view word_sv{};
             if (is_en) {
                 char surf_scratch[32];
-                const std::string_view sv =
-                    resolveEnglishSurface(node, align, surf_scratch, sizeof(surf_scratch));
-                if (!sv.empty()) {
-                    w4 = hashWord(sv);
+                word_sv = resolveEnglishSurface(node, align, surf_scratch, sizeof(surf_scratch));
+#ifdef MOKZ_USE_KENLM_TRIE
+                if (kenlm_trie_ != nullptr) {
+                    w4 = word_sv.empty()
+                             ? static_cast<uint32_t>(kenlm_trie_->GetVocabulary().NotFound())
+                             : static_cast<uint32_t>(kenlm_trie_->GetVocabulary().Index(
+                                   StringPiece(word_sv.data(), word_sv.size())));
+                } else
+#endif
+                if (!word_sv.empty()) {
+                    w4 = hashWord(word_sv);
                 }
             } else if (is_ud && user_dict != nullptr && user_dict->isValid()) {
-                const std::string_view sv = user_dict->get_node(user_dict->ctx, node.token_idx).surface;
-                if (!sv.empty()) {
-                    w4 = hashWord(sv);
+                word_sv = user_dict->get_node(user_dict->ctx, node.token_idx).surface;
+#ifdef MOKZ_USE_KENLM_TRIE
+                if (kenlm_trie_ != nullptr) {
+                    w4 = word_sv.empty()
+                             ? static_cast<uint32_t>(kenlm_trie_->GetVocabulary().NotFound())
+                             : static_cast<uint32_t>(kenlm_trie_->GetVocabulary().Index(
+                                   StringPiece(word_sv.data(), word_sv.size())));
+                } else
+#endif
+                if (!word_sv.empty()) {
+                    w4 = hashWord(word_sv);
                 }
             } else if (node.token_idx != UINT32_MAX) {
-                const std::string_view sv(str_pool_ + tokens_[node.token_idx].string_offset);
-                w4 = hashWord(sv);
+                word_sv = std::string_view(str_pool_ + tokens_[node.token_idx].string_offset);
+#ifdef MOKZ_USE_KENLM_TRIE
+                if (kenlm_trie_ != nullptr) {
+                    w4 = word_sv.empty()
+                             ? static_cast<uint32_t>(kenlm_trie_->GetVocabulary().NotFound())
+                             : static_cast<uint32_t>(kenlm_trie_->GetVocabulary().Index(
+                                   StringPiece(word_sv.data(), word_sv.size())));
+                } else
+#endif
+                {
+                    w4 = hashWord(word_sv);
+                }
             }
+#ifdef MOKZ_USE_KENLM_TRIE
+            else if (kenlm_trie_ != nullptr) {
+                w4 = static_cast<uint32_t>(kenlm_trie_->GetVocabulary().NotFound());
+            }
+#endif
 
             node.w_hash[0] = prev.w_hash[1];
             node.w_hash[1] = prev.w_hash[2];
             node.w_hash[2] = w4;
 
+#ifdef MOKZ_USE_KENLM_TRIE
+            const HybridLMScore lm = (kenlm_trie_ != nullptr)
+                                         ? evaluateKenLmTrieId(ws.lm_states[node.prev_node_idx], w4, node.depth, ws.step_lm_states[i])
+                                         : evaluateHybrid4Gram(prev.w_hash[0], prev.w_hash[1], prev.w_hash[2], w4, node.depth);
+#else
             const HybridLMScore lm = evaluateHybrid4Gram(
                 prev.w_hash[0], prev.w_hash[1], prev.w_hash[2], w4, node.depth);
+#endif
             node.cum_cost = saturateAddInt32(node.cum_cost, lm.cost_adjustment);
 
             if (!is_en && !is_ud && node.token_idx != UINT32_MAX && lm.matched_order == 0) {
@@ -2930,29 +3236,37 @@ private:
             }
         }
 
-        std::sort(buf, buf + pre_k, [](const BeamNode& a, const BeamNode& b) {
-            return a.cum_cost < b.cum_cost;
+        uint16_t order[kPrePruneWidth];
+        for (uint16_t i = 0; i < pre_k; ++i) order[i] = i;
+        std::sort(order, order + pre_k, [&](uint16_t a, uint16_t b) {
+            return buf[a].cum_cost < buf[b].cum_cost;
         });
 
         out_start = static_cast<uint16_t>(ws.arena_size);
         out_cnt   = 0;
         uint16_t ja_kept = 0;
-        const bool best_is_en = (pre_k > 0 && (buf[0].flags & kBeamFlagEnglish) != 0u);
+        const bool best_is_en = (pre_k > 0 && (buf[order[0]].flags & kBeamFlagEnglish) != 0u);
         for (uint16_t i = 0; i < pre_k && out_cnt < kBeamWidth; ++i) {
-            const bool is_en = (buf[i].flags & kBeamFlagEnglish) != 0u;
+            const uint16_t orig_i = order[i];
+            const bool is_en = (buf[orig_i].flags & kBeamFlagEnglish) != 0u;
             const bool within_global =
-                (i == 0 || (static_cast<int64_t>(buf[i].cum_cost) - static_cast<int64_t>(best_step_cost)) <= kMarginCutoff);
+                (i == 0 || (static_cast<int64_t>(buf[orig_i].cum_cost) - static_cast<int64_t>(best_step_cost)) <= kMarginCutoff);
             // 英語ノードが最良の場合でも日本語パスを kMarginCutoff で全滅させない（並列競合保証）
             const bool preserve_ja =
                 best_is_en && !is_en && ja_kept < 4 &&
                 best_ja_cost < kInfCost &&
-                (static_cast<int64_t>(buf[i].cum_cost) - static_cast<int64_t>(best_ja_cost)) <= kMarginCutoff;
+                (static_cast<int64_t>(buf[orig_i].cum_cost) - static_cast<int64_t>(best_ja_cost)) <= kMarginCutoff;
             if (!within_global && !preserve_ja) {
                 if (!best_is_en) break;
                 continue;
             }
             if (ws.arena_size < kMaxArenaNodes) {
-                ws.arena[ws.arena_size++] = buf[i];
+#ifdef MOKZ_USE_KENLM_TRIE
+                if (kenlm_trie_ != nullptr) {
+                    ws.lm_states[ws.arena_size] = ws.step_lm_states[orig_i];
+                }
+#endif
+                ws.arena[ws.arena_size++] = buf[orig_i];
                 ++out_cnt;
                 if (!is_en) ++ja_kept;
             }
@@ -2988,6 +3302,9 @@ private:
         t_table_       = nullptr;
         f_table_       = nullptr;
         bos_hash_      = 0;
+#ifdef MOKZ_USE_KENLM_TRIE
+        kenlm_trie_.reset();
+#endif
     }
 
     void resetState() noexcept {
@@ -3028,6 +3345,12 @@ private:
     const TrigramEntry*   t_table_       = nullptr;
     const FourgramEntry*  f_table_       = nullptr;
     uint32_t              bos_hash_      = 0;
+    bool                  kenlm_populate_    = true;
+    KenLmScoreMode        kenlm_score_mode_  = KenLmScoreMode::PureLogProb;
+    float                 kenlm_pure_weight_ = kDefaultNodeScoringConfig.kenlm_pure_logprob_weight;
+#ifdef MOKZ_USE_KENLM_TRIE
+    std::unique_ptr<lm::ngram::QuantTrieModel> kenlm_trie_;
+#endif
 };
 
 } // namespace hp_ime

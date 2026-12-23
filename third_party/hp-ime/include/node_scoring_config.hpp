@@ -75,6 +75,7 @@ struct NodeScoringConfig {
     float   lm_unk_log_prob                    = -6.0f; // Issue #38: 1-gram 下限と整合する UNK log-prob (-250*-6.0=+1500)
     int32_t lm_unk_deep_penalty                = 450;   // Issue #38: 1-gram 換算項加算後の深部 UNK バックオフペナルティ (計 +1950)
     int32_t lm_unk_shallow_penalty             = 200;   // Issue #38: 1-gram 換算項加算後の浅部 UNK バックオフペナルティ (計 +1700)
+    float   kenlm_pure_logprob_weight          = -300.0f; // 正規 KenLM QuantTrieModel 既定重み（backoff 重み内包のため二重罰則なし）
 
     // -------------------------------------------------------------------------
     // 5. Stage 2 リランカ統合定数 ＆ 英日スプリッタ検証閾値
