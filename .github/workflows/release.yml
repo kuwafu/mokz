@@ -327,6 +327,15 @@ jobs:
 
           ### 主な変更点（__TAG__）
 
+          - **辞書精査（`audit_v3` Tier 1a / Tier 1b、Pass 1〜3）反映**: DeepSeek-Flash（`relaxed_pos` 再審査含む）による精査結果と、`どけい → 時計`（名詞/一般）の手動救済を反映した新 `dict.bin`（`61,360,704 B` / SHA-256 `f0a51e310917dd427385b02d247f2591fe39b2b2e56ad3caa0653af3e73d105f`）を採用し、`kwdlc_clean_all`（15,795 文）で **悪化 0 件** を確認しました。`reranker_v2.bin`・`kenlm.binary` 等は据え置きです（詳細は `docs/RELEASE_NOTES_v2.2.6.md`）。
+          - **クリーンベンチ結果（同一 `kenlm.binary` + 据え置き `reranker_v2.bin`）**: `kwdlc_clean_all` で Top-1 完全 `35.66% → 35.78%`（`+19`）、正規化 `40.47% → 40.61%`（`+22`）、MRR `0.3873 → 0.3885`、`stage2_test` で `86.33% → 86.67%` に改善。
+          - **更新時の注意点**: `fcitx5-remote -r` ではプロセス内の既存 `mmap` が再オープンされないため、KDE Wayland 等では仮想キーボード切替または再ログインで Fcitx5 を再起動してください。
+          - **補足**: 配布ワークフロー内のベースモデルアーカイブは不変の `v1.0.1` のままです。今後の `v2.3.0` 向け資産として `kenlm_200k_clean.trie.bin` および `distill_hard_train.jsonl`（2,319 クエリ）をローカル保持しています。
+
+          ---
+
+          ### 前回までの主な変更点（v2.2.4）
+
           - **コア・IPC・サーバー硬化**: `user_history.dat` の上限・コンパクションと `.decay` 書き込みバッチ化、`config.ini` / `user_dict.tsv` 読込失敗時の直前スナップショット維持、リパースポイント保護・アトミック保存強化、未特権接続・セッション枠の分離（Medium+ IL 予約枠確保）、ロガーハンドル常時保持・反復警告レート制限、ファイルロック有限タイムアウト、チャンク読込バッファの 4 KiB 化（`-Wstack-usage=8192` 対応）を実施しました。
           - **Windows 配布スクリプト硬化**: `Add-Type` コンパイルを廃止してレジストリ `PendingFileRenameOperations` へ直接追記する方式へ置換し、配布ファイル群の管理者専用一時ディレクトリ退避、`explorer.exe` 起動失敗時の High-IL フォールバック廃止、ウィザード起動時の同一対話ユーザー判定、終了コード検査・`$Version` 検証の強化を実施しました。
           - **Linux Fcitx5 設定導線の整理**: `fcitx5-configtool` の設定導線を「入力メソッド」タブ（`inputmethod/mokz.conf`）へ一本化し、`addon/mokz.conf` 側を `Configurable=False` に変更しました（`getConfigForInputMethod` / `setConfigForInputMethod` 経由で既存 `config.ini` 正本ロジックへ委譲。デスクトップ GUI での実機確認は別途実施推奨）。
