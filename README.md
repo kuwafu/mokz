@@ -8,14 +8,7 @@ C++20 製の完全ローカル日本語 IME です（**非 LLM・GPU 不要・�
 
 LLM による文章生成は行わず、以下の 2 段ハイブリッド構成で変換します。
 
-```text
-入力（かな / 英数）
-  └─ Stage 1（候補生成）: MARISA-Trie 辞書 + 8-bit 量子化 4-gram KenLM + 品詞連接行列
-                          + 厳選英語辞書（en_dict.bin, 35,000 語）
-                          + OOV 限定 1D-CNN BIO Tagger（bio_tagger.bin）
-       └─ Stage 2（並び替え）: Bi-CNN + GBDT 識別リランカー（reranker_v2.bin）
-                                ※ 不在時は 2 層 INT8 GRU（reranker.bin）へフォールバック
-```
+![Mokz 多層 LM 変換パイプライン](docs/pipeline.svg)
 
 ### その他の主な特徴
 

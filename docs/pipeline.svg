@@ -1,0 +1,135 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 620" width="920" height="620">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="headerGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#161b22"/>
+      <stop offset="50%" stop-color="#1c2433"/>
+      <stop offset="100%" stop-color="#161b22"/>
+    </linearGradient>
+    <linearGradient id="accentGreen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#3fb950"/>
+      <stop offset="100%" stop-color="#238636"/>
+    </linearGradient>
+    <linearGradient id="accentBlue" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#58a6ff"/>
+      <stop offset="100%" stop-color="#1f6feb"/>
+    </linearGradient>
+    <linearGradient id="inputGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#1f2937"/>
+      <stop offset="100%" stop-color="#162133"/>
+    </linearGradient>
+    <linearGradient id="outputGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#132a1e"/>
+      <stop offset="100%" stop-color="#16222c"/>
+    </linearGradient>
+    <filter id="glowBlue" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="0" stdDeviation="3" flood-color="#58a6ff" flood-opacity="0.35"/>
+    </filter>
+    <filter id="glowGreen" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="0" stdDeviation="3" flood-color="#3fb950" flood-opacity="0.35"/>
+    </filter>
+    <pattern id="dotGrid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="0.9" fill="#30363d" opacity="0.45"/>
+    </pattern>
+    <marker id="arrowGray" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#8b949e"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#3fb950"/>
+    </marker>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#58a6ff"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#d29922"/>
+    </marker>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", "Noto Sans CJK JP", "Meiryo", sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="920" height="620" rx="14" fill="url(#bgGrad)" stroke="#30363d" stroke-width="1.2"/>
+  <rect x="1" y="1" width="918" height="618" rx="13" fill="url(#dotGrid)"/>
+  <rect x="1" y="1" width="918" height="50" rx="13" fill="url(#headerGrad)"/>
+  <rect x="1" y="38" width="918" height="13" fill="url(#headerGrad)"/>
+  <line x1="1" y1="51" x2="919" y2="51" stroke="#30363d" stroke-width="1"/>
+  <circle cx="26" cy="26" r="5" fill="#3fb950" filter="url(#glowGreen)"/>
+  <text x="42" y="31" fill="#e6edf3" font-size="15" font-weight="700" class="sans">Mokz — 多層 LM 変換パイプライン</text>
+  <g font-size="11" font-weight="600" class="mono">
+    <rect x="526" y="14" width="60" height="24" rx="12" fill="#0d1117" stroke="#30363d"/>
+    <text x="556" y="30" text-anchor="middle" fill="#8b949e">C++20</text>
+    <rect x="594" y="14" width="64" height="24" rx="12" fill="#0d1117" stroke="#30363d"/>
+    <text x="626" y="30" text-anchor="middle" fill="#3fb950">非 LLM</text>
+    <rect x="666" y="14" width="76" height="24" rx="12" fill="#0d1117" stroke="#30363d"/>
+    <text x="704" y="30" text-anchor="middle" fill="#58a6ff">GPU 不要</text>
+    <rect x="750" y="14" width="84" height="24" rx="12" fill="#0d1117" stroke="#30363d"/>
+    <text x="792" y="30" text-anchor="middle" fill="#c9d1d9">外部通信0</text>
+    <rect x="842" y="14" width="62" height="24" rx="12" fill="#0d1117" stroke="#388bfd" stroke-opacity="0.6"/>
+    <text x="873" y="30" text-anchor="middle" fill="#79c0ff">&lt; 1ms</text>
+  </g>
+  <rect x="315" y="70" width="290" height="44" rx="22" fill="url(#inputGrad)" stroke="#58a6ff" stroke-width="1.5" filter="url(#glowBlue)"/>
+  <text x="460" y="97" text-anchor="middle" fill="#e6edf3" font-size="14.5" font-weight="700" class="sans">入力（かな / 英数）</text>
+  <path d="M 460 114 L 460 132 L 190 132 L 190 156" fill="none" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arrowGray)"/>
+  <line x1="460" y1="114" x2="460" y2="156" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arrowGray)"/>
+  <path d="M 460 114 L 460 132 L 730 132 L 730 156" fill="none" stroke="#8b949e" stroke-width="1.5" marker-end="url(#arrowGray)"/>
+  <rect x="372" y="121" width="176" height="19" rx="9" fill="#0d1117" stroke="#30363d"/>
+  <text x="460" y="134" text-anchor="middle" fill="#8b949e" font-size="10.5" class="sans">共通接頭辞探索 / 未知語スキャン</text>
+  <rect x="36" y="146" width="848" height="202" rx="12" fill="#161b22" fill-opacity="0.92" stroke="#30363d" stroke-width="1.5"/>
+  <rect x="36" y="146" width="7" height="202" rx="3" fill="url(#accentGreen)"/>
+  <rect x="58" y="156" width="66" height="20" rx="4" fill="#132a1e" stroke="#2ea043"/>
+  <text x="91" y="170" text-anchor="middle" fill="#3fb950" font-size="11" font-weight="700" class="mono">STAGE 1</text>
+  <text x="134" y="171" fill="#e6edf3" font-size="14" font-weight="700" class="sans">候補生成（辞書・OOV・ラティス探索）</text>
+  <rect x="58" y="186" width="262" height="58" rx="8" fill="#0d1117" stroke="#2ea043" stroke-opacity="0.65" stroke-width="1.2"/>
+  <text x="72" y="208" fill="#e6edf3" font-size="13" font-weight="600" class="sans">MARISA-Trie 辞書</text>
+  <text x="72" y="226" fill="#8b949e" font-size="11" class="mono">dict.bin (~1.6M行 / 約58.5MiB)</text>
+  <text x="72" y="239" fill="#3fb950" font-size="10" class="sans">● 基本語・複合語・コスト</text>
+  <rect x="332" y="186" width="256" height="58" rx="8" fill="#0d1117" stroke="#2ea043" stroke-opacity="0.65" stroke-width="1.2"/>
+  <text x="346" y="208" fill="#e6edf3" font-size="13" font-weight="600" class="sans">厳選英語辞書</text>
+  <text x="346" y="226" fill="#8b949e" font-size="11" class="mono">en_dict.bin (35,000語)</text>
+  <text x="346" y="239" fill="#3fb950" font-size="10" class="sans">● 英単語・略語・混在入力</text>
+  <rect x="600" y="186" width="262" height="58" rx="8" fill="#0d1117" stroke="#2ea043" stroke-opacity="0.65" stroke-width="1.2"/>
+  <text x="614" y="208" fill="#e6edf3" font-size="13" font-weight="600" class="sans">OOV 限定 1D-CNN BIO Tagger</text>
+  <text x="614" y="226" fill="#8b949e" font-size="11" class="mono">bio_tagger.bin</text>
+  <text x="614" y="239" fill="#79c0ff" font-size="10" class="sans">● 未登録語の境界推定</text>
+  <path d="M 190 244 L 190 264 L 310 264 L 310 278" fill="none" stroke="#3fb950" stroke-width="1.4" marker-end="url(#arrowGreen)"/>
+  <line x1="460" y1="244" x2="460" y2="278" stroke="#3fb950" stroke-width="1.4" marker-end="url(#arrowGreen)"/>
+  <path d="M 730 244 L 730 264 L 610 264 L 610 278" fill="none" stroke="#3fb950" stroke-width="1.4" marker-end="url(#arrowGreen)"/>
+  <rect x="58" y="280" width="804" height="54" rx="8" fill="#0d1117" stroke="#30363d" stroke-width="1.3"/>
+  <rect x="74" y="292" width="166" height="30" rx="6" fill="#161b22" stroke="#30363d"/>
+  <text x="157" y="312" text-anchor="middle" fill="#e6edf3" font-size="12.5" font-weight="600" class="sans">ラティス構築</text>
+  <line x1="240" y1="307" x2="266" y2="307" stroke="#3fb950" stroke-width="1.5" marker-end="url(#arrowGreen)"/>
+  <rect x="272" y="292" width="336" height="30" rx="6" fill="#161b22" stroke="#2ea043" stroke-opacity="0.7"/>
+  <text x="440" y="312" text-anchor="middle" fill="#c9d1d9" font-size="12.5" class="sans">8-bit 量子化 4-gram KenLM ＋ 品詞連接行列</text>
+  <line x1="608" y1="307" x2="634" y2="307" stroke="#3fb950" stroke-width="1.5" marker-end="url(#arrowGreen)"/>
+  <rect x="640" y="292" width="206" height="30" rx="6" fill="#132a1e" stroke="#3fb950" stroke-opacity="0.8"/>
+  <text x="743" y="312" text-anchor="middle" fill="#e6edf3" font-size="12.5" font-weight="600" class="sans">N-best 経路探索 (Viterbi)</text>
+  <line x1="460" y1="348" x2="460" y2="386" stroke="#58a6ff" stroke-width="2" marker-end="url(#arrowBlue)"/>
+  <rect x="302" y="357" width="316" height="22" rx="11" fill="#0d1117" stroke="#388bfd" stroke-opacity="0.7"/>
+  <text x="460" y="372" text-anchor="middle" fill="#79c0ff" font-size="11" font-weight="600" class="sans">Top-16 候補 ＋ 46次元 Stage1 特徴量 ＋ 直前文脈</text>
+  <rect x="36" y="390" width="848" height="142" rx="12" fill="#161b22" fill-opacity="0.92" stroke="#30363d" stroke-width="1.5"/>
+  <rect x="36" y="390" width="7" height="142" rx="3" fill="url(#accentBlue)"/>
+  <rect x="58" y="400" width="66" height="20" rx="4" fill="#0c2d6b" stroke="#388bfd"/>
+  <text x="91" y="414" text-anchor="middle" fill="#58a6ff" font-size="11" font-weight="700" class="mono">STAGE 2</text>
+  <text x="134" y="415" fill="#e6edf3" font-size="14" font-weight="700" class="sans">並び替え（識別リランカー）</text>
+  <rect x="58" y="432" width="466" height="84" rx="8" fill="#0d1117" stroke="#58a6ff" stroke-width="1.4" filter="url(#glowBlue)"/>
+  <rect x="74" y="444" width="62" height="18" rx="4" fill="#1f6feb"/>
+  <text x="105" y="457" text-anchor="middle" fill="#ffffff" font-size="10" font-weight="700" class="mono">MAIN</text>
+  <text x="146" y="458" fill="#e6edf3" font-size="13.5" font-weight="700" class="sans">Bi-CNN ＋ 69次元 GBDT 識別リランカー</text>
+  <text x="74" y="479" fill="#8b949e" font-size="11.5" class="mono">reranker_v2.bin</text>
+  <text x="74" y="500" fill="#c9d1d9" font-size="11" class="sans">候補文字列の局所表現 (Bi-CNN) × コスト差分・LM特徴 (LambdaMART)</text>
+  <path d="M 524 474 L 568 474" fill="none" stroke="#d29922" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrowAmber)"/>
+  <text x="546" y="466" text-anchor="middle" fill="#d29922" font-size="9.5" class="sans">不在時</text>
+  <rect x="574" y="432" width="288" height="84" rx="8" fill="#0d1117" stroke="#d29922" stroke-dasharray="5 3" stroke-width="1.3"/>
+  <rect x="590" y="444" width="76" height="18" rx="4" fill="#2d2007" stroke="#d29922" stroke-opacity="0.7"/>
+  <text x="628" y="457" text-anchor="middle" fill="#d29922" font-size="10" font-weight="700" class="mono">FALLBACK</text>
+  <text x="590" y="478" fill="#e6edf3" font-size="13" font-weight="600" class="sans">2 層 INT8 GRU</text>
+  <text x="590" y="497" fill="#8b949e" font-size="11.5" class="mono">reranker.bin</text>
+  <text x="590" y="510" fill="#8b949e" font-size="10" class="sans">軽量フォールバック経路</text>
+  <path d="M 291 516 L 291 548 L 460 548 L 460 558" fill="none" stroke="#58a6ff" stroke-width="1.6" marker-end="url(#arrowBlue)"/>
+  <path d="M 718 516 L 718 548 L 460 548" fill="none" stroke="#d29922" stroke-width="1.3" stroke-dasharray="4 3"/>
+  <rect x="240" y="560" width="440" height="44" rx="22" fill="url(#outputGrad)" stroke="#3fb950" stroke-width="1.5" filter="url(#glowGreen)"/>
+  <text x="460" y="587" text-anchor="middle" fill="#e6edf3" font-size="14" font-weight="700" class="sans">最終スコア確定 → 候補リスト出力 <tspan fill="#8b949e" font-size="12" font-weight="400" class="mono">(TSF / Fcitx5 / IBus)</tspan></text>
+</svg>
