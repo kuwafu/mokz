@@ -2,6 +2,7 @@
 
 #include "mokz/platform/storage_paths.hpp"
 #include "mokz/storage/decay_history.hpp"
+#include "mokz/storage/history_bin.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -88,12 +89,14 @@ public:
         if (userDir.empty()) {
             historyPath_.clear();
             decayHistoryPath_.clear();
+            historyBinPath_.clear();
             lockPath_.clear();
             return;
         }
 
         historyPath_      = userDir / "user_history.dat";
         decayHistoryPath_ = userDir / "user_history.dat.decay";
+        historyBinPath_   = userDir / "history.bin";
         lockPath_         = userDir / "user_history.lock";
 
         if (!learningEnabled_) {
@@ -106,10 +109,28 @@ public:
     void save() const {
         std::shared_lock lock(mutex_);
         if (!learningEnabled_) return;
+        (void)historyBin_.flush(false);
         std::lock_guard<std::mutex> flushLock(decayFlushMutex_);
         if (!decayDirty_) return;
         saveDecayLocked();
     }
+
+    void recordUndo(std::string_view yomi, std::string_view word) {
+        if (!learningEnabledAtomic_.load(std::memory_order_acquire)) return;
+        std::unique_lock lock(mutex_);
+        if (!learningEnabled_) return;
+        (void)historyBin_.recordUndo(yomi, word);
+    }
+
+    HistoryLookupResult lookupHistoryBin(std::string_view yomi, std::string_view word) const noexcept {
+        if (!learningEnabledAtomic_.load(std::memory_order_acquire)) return {};
+        std::shared_lock lock(mutex_);
+        if (!learningEnabled_) return {};
+        return historyBin_.lookup(yomi, word);
+    }
+
+    const HistoryBin& historyBin() const noexcept { return historyBin_; }
+    HistoryBin& historyBin() noexcept { return historyBin_; }
 
     void recordCommit(const std::string& yomi, const std::string& word) {
         if (!DecayHistory::isLearnableWord(yomi, word)) return;
@@ -117,6 +138,7 @@ public:
         std::unique_lock lock(mutex_);
         if (!learningEnabled_) return;
         decayHistory_.recordCommit(yomi, word);
+        (void)historyBin_.recordCommit(yomi, word);
 
         auto it = std::find_if(commitHistory_.begin(), commitHistory_.end(),
             [&](const std::pair<std::string, std::string>& entry) {
@@ -178,6 +200,7 @@ public:
         std::unique_lock lock(mutex_);
         if (!learningEnabled_) return;
         decayHistory_.removeEntry(targetWord);
+        (void)historyBin_.removeBySurface(targetWord);
         {
             std::lock_guard<std::mutex> flushLock(decayFlushMutex_);
             saveDecayLocked();
@@ -534,6 +557,7 @@ private:
         bigramKeyOrder_.clear();
         lastCommittedWord_.clear();
         decayHistory_ = DecayHistory{};
+        historyBin_.close();
         historyFileBytes_ = 0u;
         std::lock_guard<std::mutex> flushLock(decayFlushMutex_);
         decayDirty_ = false;
@@ -557,6 +581,34 @@ private:
         if (!ec && std::filesystem::is_regular_file(dst) && !std::filesystem::is_symlink(dst)) {
             decayHistory_.load(decayHistoryPath_);
         }
+        if (!historyBinPath_.empty()) {
+            bool created = false;
+            if (historyBin_.openOrCreate(historyBinPath_, lockPath_, created) && created) {
+                std::vector<HistorySeedEntry> seeds;
+                seeds.reserve(decayHistory_.records().size() + commitHistory_.size());
+                const uint32_t dTick = decayHistory_.currentTick();
+                for (const auto& r : decayHistory_.records()) {
+                    const uint32_t diff = (dTick >= r.lastCommitTick) ? (dTick - r.lastCommitTick) : 0u;
+                    const uint32_t shifts = diff / DecayHistory::DECAY_INTERVAL_TICKS;
+                    const uint16_t curScore = (shifts >= 16u)
+                                                  ? uint16_t{0u}
+                                                  : static_cast<uint16_t>(r.score >> shifts);
+                    const float ema = static_cast<float>(curScore) / static_cast<float>(DecayHistory::INITIAL_SCORE);
+                    if (ema <= 0.0f) continue;
+                    seeds.push_back(HistorySeedEntry{
+                        std::string(r.yomi), std::string(r.word), r.lastCommitTick, ema, 1u
+                    });
+                }
+                for (const auto& entry : commitHistory_) {
+                    seeds.push_back(HistorySeedEntry{
+                        entry.first, entry.second, dTick, HistoryBin::kInitialScoreEma, 1u
+                    });
+                }
+                if (!seeds.empty()) {
+                    (void)historyBin_.seedEntries(seeds, static_cast<uint64_t>(dTick));
+                }
+            }
+        }
     }
 
     mutable std::shared_mutex mutex_;
@@ -574,8 +626,10 @@ private:
     std::string lastCommittedWord_;
     std::filesystem::path historyPath_;
     std::filesystem::path decayHistoryPath_;
+    std::filesystem::path historyBinPath_;
     std::filesystem::path lockPath_;
     DecayHistory decayHistory_;
+    mutable HistoryBin historyBin_;
 };
 
 } // namespace mokz

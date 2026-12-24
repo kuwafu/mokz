@@ -314,6 +314,9 @@ public:
         } catch (...) {}
     }
 
+    uint32_t currentTick() const noexcept { return currentTick_; }
+    const std::vector<HistoryRecord>& records() const noexcept { return records_; }
+
 private:
     uint32_t currentTick_;
     std::vector<HistoryRecord> records_;

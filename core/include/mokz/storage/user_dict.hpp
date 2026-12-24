@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mokz/storage/user_dict_bin.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -72,6 +73,8 @@ public:
     void clear();
 
     std::shared_ptr<const UserDictSnapshot> snapshot() const noexcept;
+    std::shared_ptr<const MappedUserDict> mappedSnapshot() const noexcept;
+    uint64_t mappedGeneration() const noexcept;
     std::vector<std::string> getExact(std::string_view yomi) const;
     std::vector<std::string> getPrefix(std::string_view prefix, size_t maxResults = 50) const;
     size_t size() const noexcept;
@@ -84,6 +87,8 @@ private:
     bool                                    lastLoadSucceeded_ = true;
     std::filesystem::path                   configuredPath_;
     std::shared_ptr<const UserDictSnapshot> activeSnapshot_;
+    std::shared_ptr<const MappedUserDict>   mappedDict_;
+    uint64_t                                nextGeneration_ = 1u;
 };
 
 } // namespace mokz

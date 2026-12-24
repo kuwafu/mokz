@@ -277,6 +277,7 @@ void UserDict::setEnabled(bool enabled) {
     enabled_ = enabled;
     if (!enabled_) {
         activeSnapshot_.reset();
+        mappedDict_.reset();
     } else if (!prev && !configuredPath_.empty()) {
         (void)loadFromFileLocked(configuredPath_);
     }
@@ -287,6 +288,7 @@ void UserDict::setEnabledNoLoad(bool enabled) {
     enabled_ = enabled;
     if (!enabled_) {
         activeSnapshot_.reset();
+        mappedDict_.reset();
     }
 }
 
@@ -299,6 +301,7 @@ void UserDict::setPath(const std::filesystem::path& path) {
     std::lock_guard<std::mutex> lock(mutex_);
     configuredPath_ = path;
     activeSnapshot_.reset();
+    mappedDict_.reset();
     if (enabled_ && !configuredPath_.empty()) {
         (void)loadFromFileLocked(configuredPath_);
     }
@@ -308,6 +311,7 @@ void UserDict::setPathNoLoad(const std::filesystem::path& path) {
     std::lock_guard<std::mutex> lock(mutex_);
     configuredPath_ = path;
     activeSnapshot_.reset();
+    mappedDict_.reset();
 }
 
 const std::filesystem::path& UserDict::configuredPath() const noexcept {
@@ -320,6 +324,7 @@ std::vector<std::string> UserDict::loadFromFile(const std::filesystem::path& pat
     configuredPath_ = path;
     if (!enabled_) {
         activeSnapshot_.reset();
+        mappedDict_.reset();
         lastLoadSucceeded_ = true;
         return {};
     }
@@ -334,11 +339,22 @@ bool UserDict::lastLoadSucceeded() const noexcept {
 void UserDict::clear() {
     std::lock_guard<std::mutex> lock(mutex_);
     activeSnapshot_.reset();
+    mappedDict_.reset();
 }
 
 std::shared_ptr<const UserDictSnapshot> UserDict::snapshot() const noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     return activeSnapshot_;
+}
+
+std::shared_ptr<const MappedUserDict> UserDict::mappedSnapshot() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return mappedDict_;
+}
+
+uint64_t UserDict::mappedGeneration() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return mappedDict_ ? mappedDict_->generation() : 0u;
 }
 
 std::vector<std::string> UserDict::getExact(std::string_view yomi) const {
@@ -363,6 +379,7 @@ std::vector<std::string> UserDict::loadFromFileLocked(const std::filesystem::pat
     size_t suppressedWarnings = 0u;
     if (path.empty()) {
         activeSnapshot_.reset();
+        mappedDict_.reset();
         lastLoadSucceeded_ = true;
         return warnings;
     }
@@ -380,6 +397,7 @@ std::vector<std::string> UserDict::loadFromFileLocked(const std::filesystem::pat
     }
     if (!exists) {
         activeSnapshot_.reset();
+        mappedDict_.reset();
         lastLoadSucceeded_ = true;
         return warnings;
     }
@@ -522,6 +540,24 @@ std::vector<std::string> UserDict::loadFromFileLocked(const std::filesystem::pat
         }
         snap->exactRange.emplace(snap->entries[i].yomi, std::make_pair(i, j));
         i = j;
+    }
+
+    // user_dict.bin をコンパイルして差し替え式 RO mmap を更新（generation 単調増加）。
+    if (!snap->entries.empty()) {
+        std::filesystem::path binPath = path;
+        binPath.replace_extension(".bin");
+        uint64_t probedGen = 0u;
+        if (MappedUserDict::probeGeneration(binPath, probedGen) && probedGen >= nextGeneration_) {
+            nextGeneration_ = probedGen + 1u;
+        }
+        const uint64_t gen = nextGeneration_++;
+        if (MappedUserDict::compileToFileAtomically(binPath, snap->entries, gen)) {
+            if (auto mapped = MappedUserDict::open(binPath)) {
+                mappedDict_ = std::move(mapped);
+            }
+        }
+    } else {
+        mappedDict_.reset();
     }
 
     activeSnapshot_ = std::move(snap);

@@ -5,7 +5,9 @@ set(MOKZ_CORE_SOURCES
     src/nlp/single_kanji_dict.cpp
     src/nlp/symbol_dict.cpp
     src/session/mokz_session.cpp
+    src/storage/history_bin.cpp
     src/storage/user_dict.cpp
+    src/storage/user_dict_bin.cpp
 )
 
 if(WIN32)
