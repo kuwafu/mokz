@@ -357,6 +357,11 @@ uint64_t UserDict::mappedGeneration() const noexcept {
     return mappedDict_ ? mappedDict_->generation() : 0u;
 }
 
+std::filesystem::path UserDict::mappedBinPath() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return currentBinPath_;
+}
+
 std::vector<std::string> UserDict::getExact(std::string_view yomi) const {
     const auto snap = snapshot();
     if (!snap) return {};
@@ -542,22 +547,29 @@ std::vector<std::string> UserDict::loadFromFileLocked(const std::filesystem::pat
         i = j;
     }
 
-    // user_dict.bin をコンパイルして差し替え式 RO mmap を更新（generation 単調増加）。
+    // 世代付き RO mmap ファイル (user_dict.g<gen>.bin) をコンパイルして差し替える。
+    // Windows NTFS では MapViewOfFile 中の同一ファイル名への上書き置換が拒否されるため、
+    // OS 差異ゼロ・レースゼロで旧 shared_ptr を壊さずに切り替えられる世代ファイル方式を採用。
     if (!snap->entries.empty()) {
-        std::filesystem::path binPath = path;
-        binPath.replace_extension(".bin");
-        uint64_t probedGen = 0u;
-        if (MappedUserDict::probeGeneration(binPath, probedGen) && probedGen >= nextGeneration_) {
-            nextGeneration_ = probedGen + 1u;
-        }
         const uint64_t gen = nextGeneration_++;
-        if (MappedUserDict::compileToFileAtomically(binPath, snap->entries, gen)) {
-            if (auto mapped = MappedUserDict::open(binPath)) {
+        const std::filesystem::path genPath =
+            path.parent_path() / (path.stem().string() + ".g" + std::to_string(gen) + ".bin");
+        if (MappedUserDict::compileToFileAtomically(genPath, snap->entries, gen)) {
+            if (auto mapped = MappedUserDict::open(genPath)) {
+                auto prevMapped = std::move(mappedDict_);
+                const auto prevPath = std::move(currentBinPath_);
                 mappedDict_ = std::move(mapped);
+                currentBinPath_ = genPath;
+                if (prevMapped && prevMapped.use_count() == 1 && !prevPath.empty() && prevPath != genPath) {
+                    prevMapped.reset();
+                    std::error_code ec;
+                    std::filesystem::remove(prevPath, ec);
+                }
             }
         }
     } else {
         mappedDict_.reset();
+        currentBinPath_.clear();
     }
 
     activeSnapshot_ = std::move(snap);

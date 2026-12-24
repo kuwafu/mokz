@@ -788,10 +788,36 @@ bool HistoryBin::compactOrResizeLocked(bool forceResizeIfHigh) noexcept {
         }
         stampHeaderCrc(*newHdr);
 
-        if (!platform::writePrivateFileAtomically(path_, buf.data(), buf.size())) {
+        // Windows では MapViewOfFile 中のファイルへの MoveFileExW 上書きが拒否されるため、
+        // 一時ファイルへ書き出し -> 旧マッピングを close() -> atomicReplaceFile() -> 再オープンの順で行う。
+        const size_t oldSize = file_.size();
+        std::filesystem::path tmpPath = path_;
+        tmpPath += ".gc.tmp";
+        {
+            std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
+            if (!ofs) {
+                return false;
+            }
+            ofs.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+            ofs.flush();
+            if (!ofs) {
+                ofs.close();
+                std::error_code rmEc;
+                std::filesystem::remove(tmpPath, rmEc);
+                return false;
+            }
+        }
+
+        file_.close();
+        bool replaced = platform::atomicReplaceFile(tmpPath, path_);
+        if (!replaced) {
+            std::error_code rmEc;
+            std::filesystem::remove(tmpPath, rmEc);
+            bool dummyCreated = false;
+            (void)file_.openOrCreateFixed(path_, oldSize, dummyCreated);
             return false;
         }
-        file_.close();
+
         bool created = false;
         if (!file_.openOrCreateFixed(path_, totalBytes, created)) {
             return false;

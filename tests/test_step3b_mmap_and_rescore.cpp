@@ -99,17 +99,18 @@ void testUserDictBinCompileLookupAndGeneration() {
     EXPECT_EQ(boostQ8, int16_t{0});
     EXPECT_FALSE(snap1->findScoreBoostQ8("もくず", "存在しない", boostQ8));
 
-    // generation=2 へ差し替えた後でも、旧 shared_ptr(snap1) は破壊されず読めること
+    // generation=2 へ差し替えた後でも、旧 shared_ptr(snap1) は破壊されず読めること（Windows 互換の世代ファイル）
+    const fs::path binPath2 = tmp.dir / "user_dict.g2.bin";
     std::vector<mokz::UserDictEntry> entries2 = {
         {"しんご", "新語", 1851u, 1851u, 1500},
     };
-    EXPECT_TRUE(mokz::MappedUserDict::compileToFileAtomically(binPath, entries2, 2u));
+    EXPECT_TRUE(mokz::MappedUserDict::compileToFileAtomically(binPath2, entries2, 2u));
 
     uint64_t probed = 0u;
-    EXPECT_TRUE(mokz::MappedUserDict::probeGeneration(binPath, probed));
+    EXPECT_TRUE(mokz::MappedUserDict::probeGeneration(binPath2, probed));
     EXPECT_EQ(probed, uint64_t{2u});
 
-    auto snap2 = mokz::MappedUserDict::open(binPath);
+    auto snap2 = mokz::MappedUserDict::open(binPath2);
     EXPECT_TRUE(snap2 != nullptr && snap2->isValid());
     EXPECT_EQ(snap2->generation(), uint64_t{2u});
     EXPECT_EQ(snap2->getExact("しんご").size(), size_t{1u});
@@ -131,7 +132,6 @@ void testUserDictBinCompileLookupAndGeneration() {
 void testUserDictCompilesMappedBinary() {
     TempDirGuard tmp("ud_wrap");
     const fs::path tsvPath = tmp.dir / "user_dict.tsv";
-    const fs::path binPath = tmp.dir / "user_dict.bin";
     {
         std::ofstream ofs(tsvPath);
         ofs << "もくず\tMokz\t名詞\n";
@@ -140,7 +140,8 @@ void testUserDictCompilesMappedBinary() {
     mokz::UserDict ud;
     auto warns = ud.loadFromFile(tsvPath);
     EXPECT_TRUE(warns.empty());
-    EXPECT_TRUE(fs::exists(binPath));
+    const fs::path binPath1 = ud.mappedBinPath();
+    EXPECT_TRUE(!binPath1.empty() && fs::exists(binPath1));
     EXPECT_EQ(ud.mappedGeneration(), uint64_t{1u});
     auto m1 = ud.mappedSnapshot();
     EXPECT_TRUE(m1 != nullptr && m1->getExact("もくず").size() == 1u);
@@ -152,14 +153,17 @@ void testUserDictCompilesMappedBinary() {
     }
     warns = ud.loadFromFile(tsvPath);
     EXPECT_TRUE(warns.empty());
+    const fs::path binPath2 = ud.mappedBinPath();
+    EXPECT_TRUE(!binPath2.empty() && fs::exists(binPath2));
     EXPECT_TRUE(ud.mappedGeneration() > m1->generation());
     EXPECT_EQ(ud.mappedSnapshot()->getExact("へんかん").size(), size_t{1u});
+    EXPECT_EQ(m1->getExact("もくず").size(), size_t{1u});
 
     // user_dict = false で非破壊・mappedDict 解放
     ud.setEnabled(false);
     EXPECT_TRUE(ud.mappedSnapshot() == nullptr);
     EXPECT_TRUE(fs::exists(tsvPath));
-    EXPECT_TRUE(fs::exists(binPath));
+    EXPECT_TRUE(fs::exists(binPath2));
 }
 
 void testHistoryBinCoreUndoSeqlockAndRecovery() {
