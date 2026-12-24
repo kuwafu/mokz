@@ -11,12 +11,30 @@ LLM による文章生成は行わず、以下の 2 段ハイブリッド構成�
 
 ### その他の主な特徴
 
-- **3 本立て `mmap` ストレージ**: 不変 RO の `dict.bin`、世代ファイル方式で差し替え可能な RO `user_dict.bin`（Windows のファイルロックを回避しつつホットリロード）、128 B 固定長ハッシュ（約 2 MiB）RW の `history.bin`（`seqlock` によるロックフリー読取・破損退避・GC/リサイズ対応）を共通ラッパーで管理します。
-- **統一スコア再計算と負フィードバック**: ユーザー辞書・学習履歴の強制先頭差し込みを廃止し、Stage 2 後段の統一対数オッズ再計算フック（$S = \tilde{S}_{\text{base}} + \Delta_{\text{user}} + \Delta_{\text{hist}}$、`CnnGbdtV2` / `GruV1` 共通）へ一本化しています。確定直後の `Ctrl+BackSpace`（`undoLastCommit`）から `recordUndo()` による減衰フィードバックを接続しています。
-- **更新済みモデル（`trie200k` ベース）**: `kenlm.binary`（`trie200k`、query-only KenLM を既定 `ON` で同梱）・`dict.bin`（`d_v226_drop_web_auto`）・再学習済み `reranker_v2.bin`（87 木）を収録し、`kwdlc_clean_all`（15,795 文）で Top-1 exact `36.14%`（5,708）/ Top-1 norm `40.77%`（6,440）、平均レイテンシ `~0.52 ms` を維持しています。
-- **プロセス分離とクロスプラットフォーム**: Windows は薄い TSF DLL（`mokz_tsf_x64.dll` / `mokz_tsf_x86.dll`）と常駐 `mokz_server.exe` を Named Pipe IPC v4 で分離し、Linux は Fcitx5 / IBus で同じ `mokz_core` を共有します。
-- **GUI フレームワーク依存ゼロ**: Electron / Qt 等に依存せず、設定 UI は別プロセスの軽量 Win32 GUI として TSF DLL から分離しています。
-- **`config.ini` 1 枚で制御**: `mozc`（既定）/ `msime` プロファイルの切替、ユーザー辞書・自動学習の非破壊 ON/OFF（ファイルは削除しません）、および非公開の再算出子トグル `user_dict_rescore` / `learning_rescore`（既定 `true`）を単一ファイルに集約しています。
+- **軽量・高速なメモリ展開（mmap）**：システム辞書・ユーザー辞書・学習履歴をメモリマップで直接扱うことで、省メモリかつ高速な起動・変換を実現しています。ユーザー辞書は再起動なしで反映され、学習履歴は破損時も自動で退避・復旧します。
+- **納得感のあるユーザー辞書・学習反映**：登録語や学習語を無条件に先頭へ割り込ませるのではなく、文脈スコアと組み合わせて自然に順位付けします。確定直後に `Ctrl+BackSpace` で取り消すと、その誤学習も自動で弱まります。
+- **最新の多層変換モデルを同梱**：語彙を拡張した言語モデル（`trie200k` ベース）と再学習済みリランカーを標準搭載し、精度と平均 ~0.5 ms の応答速度を両立しています。
+- **Windows / Linux で同じ変換エンジン**：Windows は軽量な TSF DLL と常駐サーバーにプロセスを分離し、Linux は Fcitx5 / IBus で共通の `mokz_core` エンジンを使用します。
+- **GUI フレームワーク依存ゼロ**：Electron や Qt を使わず、Windows の設定画面も軽量な Win32 UI として分離しています。
+- **`config.ini` 1 枚でシンプルに制御**：キー配列プロファイル（`mozc` 既定 / `msime`）や、ユーザー辞書・自動学習の ON/OFF（ファイルは消さずに切替可能）を単一ファイルにまとめています。
+
+<details>
+<summary>技術詳細・ベンチマーク</summary>
+
+- **3 本立て `mmap` 構成**:
+  - `dict.bin`: 不変 RO `mmap`（`d_v226_drop_web_auto` / `61,192,960 B`）
+  - `user_dict.bin`（`MKZUDIC1`）: 世代ファイル方式の差し替え式 RO `mmap`（Windows のファイルロックを回避しつつホットリロード、CRC32C 検証付き）
+  - `history.bin`（`MKZHIST1`）: 128 B 固定長ハッシュ（既定 16,384 スロット / 約 2 MiB）RW `mmap`（`seqlock` によるロックフリー読取・破損ヘッダ退避復旧・GC/リサイズ・既存 `.dat`/`.decay` からの非破壊シード対応）
+- **統一スコア再計算と負フィードバック**:
+  - Stage 1 はユーザー辞書の Recall 確保のみに留め、強制先頭差し込みを廃止。Stage 2 後段の統一対数オッズ再計算フック `S = S_base + Δ_user + Δ_hist` に一本化しています（`CnnGbdtV2` / `GruV1` 共通、`S1F_HISTORY_*` 二値特徴量は二重計上防止のため `0.0f` 固定）。
+  - 確定直後の `Ctrl+BackSpace`（`undoLastCommit()`）から `recordUndo()` を呼び出し、スコアを減衰させます。
+- **モデル・ベンチマーク（`v2.3.0` / `trie200k`）**:
+  - `kenlm.binary`（`kenlm_200k_clean.trie.bin` / `46,689,350 B`、query-only KenLM を既定 `ON` で同梱）・`reranker_v2.bin`（87 木 / `178,560 B`）
+  - `kwdlc_clean_all`（15,795 文・空履歴/空ユーザー辞書）: Top-1 exact `36.14%`（`5,708`）/ Top-1 norm `40.77%`（`6,440`）/ Miss@16 `8,297`、mean `0.520 ms`（p50 `0.492 ms` / p95 `0.958 ms`）
+- **Windows IPC**: `mokz_tsf_x64.dll` / `mokz_tsf_x86.dll` と `mokz_server.exe` を Named Pipe IPC v4 で分離。
+- **非公開の詳細トグル（`config.ini` / `mokz config`）**: 親トグル `user_dict` / `learning` 配下に `user_dict_rescore` / `learning_rescore`（既定 `true`）を備え、再算出のみ個別に無効化できます（親が `false` の場合は全遮断、Win32 設定 UI には非表示）。
+
+</details>
 
 ## インストール
 
