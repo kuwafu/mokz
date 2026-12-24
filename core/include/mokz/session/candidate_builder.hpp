@@ -432,18 +432,22 @@ public:
             }
         }
 
-        // 1. 最優先: 学習履歴（完全一致）および手動ユーザー辞書（完全一致）
+        // 1. 学習履歴（完全一致）および手動ユーザー辞書（完全一致）の強制先頭差し込みは
+        //    !enginesReady() 時の後方互換フォールバックのみ。本番推論経路では Stage 2 後段の
+        //    統一対数オッズ再計算フック（applyUnifiedLogOddsRescore）に一本化する。
         const auto udSnap = runtime.userDict().snapshot();
-        for (const auto& prefix : searchPrefixes) {
-            for (const auto& dw : history.getDecayExact(prefix)) {
-                pushCandidate(dw);
-            }
-            for (const auto& cw : history.getCommitExact(prefix)) {
-                pushCandidate(cw);
-            }
-            if (udSnap) {
-                for (const auto& uw : udSnap->getExact(prefix)) {
-                    pushCandidate(uw);
+        if (!runtime.enginesReady()) {
+            for (const auto& prefix : searchPrefixes) {
+                for (const auto& dw : history.getDecayExact(prefix)) {
+                    pushCandidate(dw);
+                }
+                for (const auto& cw : history.getCommitExact(prefix)) {
+                    pushCandidate(cw);
+                }
+                if (udSnap) {
+                    for (const auto& uw : udSnap->getExact(prefix)) {
+                        pushCandidate(uw);
+                    }
                 }
             }
         }
@@ -519,13 +523,17 @@ public:
             }
         }
 
-        // 3. 学習履歴（前方一致）および手動ユーザー辞書（前方一致）
+        // 3. 前方一致予測補完（Viterbi / リランク上位の後ろに配置するため 1 位強奪しない）
+        //    学習履歴の前方一致強制補完は !enginesReady() 互換経路のみに限定し、
+        //    手動ユーザー辞書の未確定読み前方一致 Recall は後尾に維持する。
         for (const auto& prefix : searchPrefixes) {
-            for (const auto& dw : history.getDecayPrefix(prefix)) {
-                pushCandidate(dw);
-            }
-            for (const auto& cw : history.getCommitPrefix(prefix)) {
-                pushCandidate(cw);
+            if (!runtime.enginesReady()) {
+                for (const auto& dw : history.getDecayPrefix(prefix)) {
+                    pushCandidate(dw);
+                }
+                for (const auto& cw : history.getCommitPrefix(prefix)) {
+                    pushCandidate(cw);
+                }
             }
             if (udSnap) {
                 for (const auto& uw : udSnap->getPrefix(prefix, kMaxInputtingSuggestions)) {
@@ -626,33 +634,37 @@ public:
         // 1. 現在アクティブな文節の最良候補
         pushCandidate(activeSeg.word);
 
-        // 2. 学習履歴（完全一致）および手動ユーザー辞書（完全一致）
-        const auto& history = runtime.history();
-        const auto udSnap   = runtime.userDict().snapshot();
-        for (const auto& dw : history.getDecayExact(activeSeg.yomi)) {
-            pushCandidate(dw);
-        }
-        for (const auto& cw : history.getCommitExact(activeSeg.yomi)) {
-            pushCandidate(cw);
-        }
-        if (udSnap) {
-            for (const auto& uw : udSnap->getExact(activeSeg.yomi)) {
-                pushCandidate(uw);
-            }
-        }
-
         const std::string& suffixWord = activeSeg.suffixWord;
         const std::string& stemYomi   = activeSeg.stemYomi.empty() ? activeSeg.yomi : activeSeg.stemYomi;
-        if (!suffixWord.empty() && stemYomi != activeSeg.yomi) {
-            for (const auto& dw : history.getDecayExact(stemYomi)) {
-                pushCandidate(dw + suffixWord);
+
+        // 2. 学習履歴（完全一致）および手動ユーザー辞書（完全一致）のスコア無視強制差し込みは
+        //    !enginesReady() 互換経路のみ。本番推論経路では Stage 2 後段の統一再計算フックで順位付けする。
+        if (!runtime.enginesReady()) {
+            const auto& history = runtime.history();
+            const auto udSnap   = runtime.userDict().snapshot();
+            for (const auto& dw : history.getDecayExact(activeSeg.yomi)) {
+                pushCandidate(dw);
             }
-            for (const auto& cw : history.getCommitExact(stemYomi)) {
-                pushCandidate(cw + suffixWord);
+            for (const auto& cw : history.getCommitExact(activeSeg.yomi)) {
+                pushCandidate(cw);
             }
             if (udSnap) {
-                for (const auto& uw : udSnap->getExact(stemYomi)) {
-                    pushCandidate(uw + suffixWord);
+                for (const auto& uw : udSnap->getExact(activeSeg.yomi)) {
+                    pushCandidate(uw);
+                }
+            }
+
+            if (!suffixWord.empty() && stemYomi != activeSeg.yomi) {
+                for (const auto& dw : history.getDecayExact(stemYomi)) {
+                    pushCandidate(dw + suffixWord);
+                }
+                for (const auto& cw : history.getCommitExact(stemYomi)) {
+                    pushCandidate(cw + suffixWord);
+                }
+                if (udSnap) {
+                    for (const auto& uw : udSnap->getExact(stemYomi)) {
+                        pushCandidate(uw + suffixWord);
+                    }
                 }
             }
         }
@@ -883,6 +895,18 @@ public:
                     hp_ime::kNormalNodePenaltyOptions);
                 for (const auto& entry : exactEntries) {
                     pushCandidate(entry.surface);
+                }
+            }
+
+            // 6.5. 手動ユーザー辞書の未出候補 Recall 補完（強制先頭差し込みはせず、順位上位候補の後ろへ配置）
+            if (const auto udSnap = runtime.userDict().snapshot()) {
+                for (const auto& uw : udSnap->getExact(activeSeg.yomi)) {
+                    pushCandidate(uw);
+                }
+                if (!suffixWord.empty() && stemYomi != activeSeg.yomi) {
+                    for (const auto& uw : udSnap->getExact(stemYomi)) {
+                        pushCandidate(uw + suffixWord);
+                    }
                 }
             }
         } else {

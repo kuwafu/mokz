@@ -1203,7 +1203,8 @@ void MokzSession::saveLastCommitForUndo(const std::string& committedText,
                                         const std::vector<ViterbiSegment>& segments,
                                         int focusedSegment,
                                         bool flatConverted,
-                                        bool tempAscii) {
+                                        bool tempAscii,
+                                        std::vector<std::pair<std::string, std::string>> committedPairs) {
     lastCommit_.clear();
     if (committedText.empty()) {
         return;
@@ -1224,6 +1225,7 @@ void MokzSession::saveLastCommitForUndo(const std::string& committedText,
     lastCommit_.rawInput       = rawInput;
     lastCommit_.dualBuffer     = dualBuffer;
     lastCommit_.segments       = segments;
+    lastCommit_.committedPairs = std::move(committedPairs);
     lastCommit_.focusedSegment = focusedSegment;
     lastCommit_.flatConverted  = flatConverted;
     lastCommit_.tempAscii      = tempAscii;
@@ -1236,6 +1238,11 @@ SessionOutput MokzSession::performUndoLastCommit() {
 
     LastCommitRecord rec = std::move(lastCommit_);
     lastCommit_.clear();
+
+    // 確定直後の BackSpace やり直し時は負のフィードバック（減衰 + undo_count 加算）を O(1) 記録
+    for (const auto& [yomi, word] : rec.committedPairs) {
+        runtime_.history().recordUndo(yomi, word);
+    }
 
     currentPreedit_ = truncatePreeditToLimit(rec.preedit);
     rawInput_       = std::move(rec.rawInput);
@@ -2238,13 +2245,15 @@ std::string MokzSession::commitStage1Selection() {
                           !currentCandidates_[static_cast<size_t>(selectedIndex_)].isAction())
                              ? currentCandidates_[static_cast<size_t>(selectedIndex_)].text
                              : yomi;
+    std::vector<std::pair<std::string, std::string>> committedPairs;
     if (!wasPending && !flatConvertedEdit_) {
         runtime_.history().recordCommit(yomi, chosen);
+        committedPairs.emplace_back(yomi, chosen);
     }
     leftContext_.appendCommitted(chosen, &runtime_.stage1());
     saveLastCommitForUndo(
         chosen, SessionState::ALPHA, currentPreedit_, rawInput_, dualBuffer_,
-        {}, 0, flatConvertedEdit_, tempAsciiMode_);
+        {}, 0, flatConvertedEdit_, tempAsciiMode_, std::move(committedPairs));
     resetInternal();
     return chosen;
 }
@@ -2262,26 +2271,30 @@ std::string MokzSession::commitCurrentSelection() {
                                    ? currentCandidates_[static_cast<size_t>(selectedIndex_)].text
                                    : currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].word;
 
+    std::vector<std::pair<std::string, std::string>> committedPairs;
     auto learnSegment = [&](const ViterbiSegment& seg) {
         if (flatConvertedEdit_) return;
         if (!seg.stemYomi.empty() && !seg.suffixWord.empty() && seg.word.size() > seg.suffixWord.size()) {
             const std::string stemWord = seg.word.substr(0, seg.word.size() - seg.suffixWord.size());
             runtime_.history().recordCommit(seg.stemYomi, stemWord);
+            committedPairs.emplace_back(seg.stemYomi, stemWord);
         } else {
             runtime_.history().recordCommit(seg.yomi, seg.word);
+            committedPairs.emplace_back(seg.yomi, seg.word);
         }
     };
 
     if (state_ == SessionState::GAMMA && isCurrentSelectionWhole() && currentSegments_.size() == 1) {
         if (!flatConvertedEdit_) {
             runtime_.history().recordCommit(currentPreedit_, chosen);
+            committedPairs.emplace_back(currentPreedit_, chosen);
         }
         leftContext_.appendCommitted(chosen, &runtime_.stage1());
         std::vector<ViterbiSegment> savedSegs = currentSegments_;
         savedSegs[0].word = chosen;
         saveLastCommitForUndo(
             chosen, SessionState::BETA, currentPreedit_, rawInput_, dualBuffer_,
-            savedSegs, 0, flatConvertedEdit_, false);
+            savedSegs, 0, flatConvertedEdit_, false, std::move(committedPairs));
         resetInternal();
         return chosen;
     }
@@ -2296,7 +2309,7 @@ std::string MokzSession::commitCurrentSelection() {
     leftContext_.appendCommitted(commitStr, &runtime_.stage1());
     saveLastCommitForUndo(
         commitStr, SessionState::BETA, currentPreedit_, rawInput_, dualBuffer_,
-        currentSegments_, focusedSegmentIndex_, flatConvertedEdit_, false);
+        currentSegments_, focusedSegmentIndex_, flatConvertedEdit_, false, std::move(committedPairs));
     resetInternal();
     return commitStr;
 }
@@ -3227,13 +3240,15 @@ SessionOutput MokzSession::handleInputtingKey(const KeyEvent& ev, const Resolved
         }
         flushPendingAtCursor();
         std::string commitStr = currentPreedit_;
+        std::vector<std::pair<std::string, std::string>> committedPairs;
         if (!flatConvertedEdit_) {
             runtime_.history().recordCommit(commitStr, commitStr);
+            committedPairs.emplace_back(commitStr, commitStr);
         }
         leftContext_.appendCommitted(commitStr, &runtime_.stage1());
         saveLastCommitForUndo(
             commitStr, SessionState::ALPHA, currentPreedit_, rawInput_, dualBuffer_,
-            {}, 0, flatConvertedEdit_, false);
+            {}, 0, flatConvertedEdit_, false, std::move(committedPairs));
         resetInternal();
         return snapshot(true, std::move(commitStr));
     }

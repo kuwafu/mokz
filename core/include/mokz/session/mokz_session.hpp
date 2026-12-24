@@ -12,6 +12,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace mokz {
@@ -298,18 +299,19 @@ private:
     };
 
     struct LastCommitRecord {
-        bool                        valid          = false;
-        std::string                 committedText;
-        std::uint32_t               utf8Chars      = 0;
-        std::uint32_t               utf16Units     = 0;
-        SessionState                restoreState   = SessionState::ALPHA;
-        std::string                 preedit;
-        std::string                 rawInput;
-        DualInputBuffer             dualBuffer;
-        std::vector<ViterbiSegment> segments;
-        int                         focusedSegment = 0;
-        bool                        flatConverted  = false;
-        bool                        tempAscii      = false;
+        bool                                               valid          = false;
+        std::string                                        committedText;
+        std::uint32_t                                      utf8Chars      = 0;
+        std::uint32_t                                      utf16Units     = 0;
+        SessionState                                       restoreState   = SessionState::ALPHA;
+        std::string                                        preedit;
+        std::string                                        rawInput;
+        DualInputBuffer                                    dualBuffer;
+        std::vector<ViterbiSegment>                        segments;
+        std::vector<std::pair<std::string, std::string>>   committedPairs;
+        int                                                focusedSegment = 0;
+        bool                                               flatConverted  = false;
+        bool                                               tempAscii      = false;
 
         void clear() noexcept {
             valid          = false;
@@ -321,6 +323,7 @@ private:
             rawInput.clear();
             dualBuffer.clear();
             segments.clear();
+            committedPairs.clear();
             focusedSegment = 0;
             flatConverted  = false;
             tempAscii      = false;
@@ -367,7 +370,8 @@ private:
                                const std::vector<ViterbiSegment>& segments,
                                int focusedSegment,
                                bool flatConverted,
-                               bool tempAscii);
+                               bool tempAscii,
+                               std::vector<std::pair<std::string, std::string>> committedPairs = {});
     SessionOutput performUndoLastCommit();
     bool isSegmentEditEmpty() const noexcept;
     void discardEmptySegmentAndRebuildToBeta(int landingMode);

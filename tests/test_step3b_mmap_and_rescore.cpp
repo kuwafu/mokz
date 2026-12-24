@@ -1,5 +1,7 @@
 #include "mokz/config/mokz_config.hpp"
 #include "mokz/engine_runtime.hpp"
+#include "mokz/nlp/viterbi.hpp"
+#include "mokz/session/mokz_session.hpp"
 #include "mokz/storage/history_bin.hpp"
 #include "mokz/storage/history_manager.hpp"
 #include "mokz/storage/user_dict.hpp"
@@ -559,6 +561,131 @@ void testParentChildToggleTruthTableAndHotReload() {
     }
 }
 
+void testUnifiedRescoreRankingUndoAndToggles() {
+    TempDirGuard tmp("unified_rescore");
+    const fs::path userDir = tmp.dir / "user";
+    const fs::path tsvPath = userDir / "user_dict.tsv";
+    fs::create_directories(userDir);
+    {
+        std::ofstream ofs(tsvPath);
+        ofs << "てすと\tユーザ語\t名詞\n";
+    }
+
+    mokz::EngineRuntime rt;
+    rt.initHistoryOnly(userDir);
+    EXPECT_TRUE(rt.loadUserDictFile(tsvPath).empty());
+
+    // 1. 確定反復で滑らかに順位上昇 -> 確定直後 BackSpace(recordUndo) で減衰して元候補へ戻る
+    {
+        const std::vector<std::string> cands = {"基準候補", "学習候補"};
+        std::vector<float> scores = {0.0f, -0.45f};
+        mokz::ViterbiEngine::applyUnifiedLogOddsRescore(rt, "かんじ", cands, nullptr, scores);
+        EXPECT_TRUE(scores[0] > scores[1]); // 初期状態は基準候補が 1 位
+
+        // 1 回確定 -> log1p(1.0)*0.85 ≈ +0.589 > 0.45 -> 学習候補が 1 位へ滑らかに上昇
+        rt.history().recordCommit("かんじ", "学習候補");
+        scores = {0.0f, -0.45f};
+        mokz::ViterbiEngine::applyUnifiedLogOddsRescore(rt, "かんじ", cands, nullptr, scores);
+        EXPECT_TRUE(scores[1] > scores[0]);
+        const float scoreAfter1 = scores[1];
+
+        // 確定直後 BackSpace 模擬 (recordUndo) -> eff=0.15, delta≈+0.119 < 0.45 -> 元候補が 1 位へ復帰
+        rt.history().recordUndo("かんじ", "学習候補");
+        scores = {0.0f, -0.45f};
+        mokz::ViterbiEngine::applyUnifiedLogOddsRescore(rt, "かんじ", cands, nullptr, scores);
+        EXPECT_TRUE(scores[1] < scoreAfter1);
+        EXPECT_TRUE(scores[0] > scores[1]);
+    }
+
+    // 2. 極端に低いベーススコアの履歴語は、大量確定されても 1 位を強奪しない（上限制約あり）
+    {
+        for (int i = 0; i < 40; ++i) {
+            rt.history().recordCommit("てすと", "低スコア履歴語");
+        }
+        const std::vector<std::string> cands = {"最有力候補", "低スコア履歴語"};
+        std::vector<float> scores = {0.0f, -10.0f};
+        mokz::ViterbiEngine::applyUnifiedLogOddsRescore(rt, "てすと", cands, nullptr, scores);
+        EXPECT_TRUE(scores[0] > scores[1]);
+        EXPECT_TRUE(scores[1] <= -10.0f + mokz::ViterbiEngine::kHistMaxBoostLogOdds + 1e-4f);
+    }
+
+    // 3. 子トグル OFF 時に Delta_user = 0 / Delta_hist = 0 になること
+    {
+        const std::vector<std::string> cands = {"基準候補", "ユーザ語", "低スコア履歴語"};
+        mokz::MokzConfig cfg{};
+        cfg.userDict        = true;
+        cfg.userDictRescore = true;
+        cfg.learning        = true;
+        cfg.learningRescore = true;
+        rt.applyConfig(cfg);
+
+        std::vector<float> onScores = {0.0f, 0.0f, 0.0f};
+        mokz::ViterbiEngine::applyUnifiedLogOddsRescore(rt, "てすと", cands, nullptr, onScores);
+        EXPECT_TRUE(onScores[1] > 0.0f);
+        EXPECT_TRUE(onScores[2] > 0.0f);
+
+        // user_dict_rescore = false -> Delta_user = 0, Delta_hist > 0
+        cfg.userDictRescore = false;
+        cfg.learningRescore = true;
+        rt.applyConfig(cfg);
+        std::vector<float> noUserScores = {0.0f, 0.0f, 0.0f};
+        mokz::ViterbiEngine::applyUnifiedLogOddsRescore(rt, "てすと", cands, nullptr, noUserScores);
+        EXPECT_EQ(noUserScores[1], 0.0f);
+        EXPECT_TRUE(noUserScores[2] > 0.0f);
+
+        // learning_rescore = false -> Delta_user > 0, Delta_hist = 0
+        cfg.userDictRescore = true;
+        cfg.learningRescore = false;
+        rt.applyConfig(cfg);
+        std::vector<float> noHistScores = {0.0f, 0.0f, 0.0f};
+        mokz::ViterbiEngine::applyUnifiedLogOddsRescore(rt, "てすと", cands, nullptr, noHistScores);
+        EXPECT_TRUE(noHistScores[1] > 0.0f);
+        EXPECT_EQ(noHistScores[2], 0.0f);
+    }
+
+    // 4. attachHistoryFeatures() の二値特徴量が 0.0f 固定（二重計上防止）
+    {
+        auto s1ws = std::make_unique<hp_ime::Stage1Workspace>();
+        s1ws->cand_feature_count = 2u;
+        s1ws->cand_features[0].v[hp_ime::S1F_HISTORY_DECAY_EXACT]  = 1.0f;
+        s1ws->cand_features[0].v[hp_ime::S1F_HISTORY_COMMIT_EXACT] = 1.0f;
+        s1ws->cand_features[1].v[hp_ime::S1F_HISTORY_DECAY_EXACT]  = 1.0f;
+        s1ws->cand_features[1].v[hp_ime::S1F_HISTORY_COMMIT_EXACT] = 1.0f;
+        const std::vector<std::string> cands = {"基準候補", "低スコア履歴語"};
+        mokz::ViterbiEngine::attachHistoryFeatures(rt, *s1ws, "てすと", cands);
+        EXPECT_EQ(s1ws->cand_features[0].v[hp_ime::S1F_HISTORY_DECAY_EXACT], 0.0f);
+        EXPECT_EQ(s1ws->cand_features[0].v[hp_ime::S1F_HISTORY_COMMIT_EXACT], 0.0f);
+        EXPECT_EQ(s1ws->cand_features[1].v[hp_ime::S1F_HISTORY_DECAY_EXACT], 0.0f);
+        EXPECT_EQ(s1ws->cand_features[1].v[hp_ime::S1F_HISTORY_COMMIT_EXACT], 0.0f);
+    }
+
+    // 5. MokzSession 確定直後の再変換 Undo (IDLE + Ctrl+BackSpace -> performUndoLastCommit) が recordUndo() を呼ぶこと
+    {
+        mokz::MokzConfig cfg{};
+        rt.applyConfig(cfg);
+        mokz::MokzSession session(rt);
+        for (char c : std::string("nihonn")) {
+            (void)session.handleKeyEvent(
+                mokz::KeyEvent{mokz::KeyCode::PrintableAscii, mokz::KeyMod_None, c});
+        }
+        const auto committed =
+            session.handleKeyEvent(mokz::KeyEvent{mokz::KeyCode::Enter, mokz::KeyMod_None, 0});
+        EXPECT_EQ(committed.committedText, std::string("にほん"));
+        EXPECT_TRUE(session.canUndoLastCommit());
+        const auto beforeUndo = rt.history().lookupHistoryBin("にほん", "にほん");
+        EXPECT_TRUE(beforeUndo.found);
+        EXPECT_EQ(beforeUndo.undoCount, uint16_t{0u});
+
+        const auto undone =
+            session.handleKeyEvent(mokz::KeyEvent{mokz::KeyCode::BackSpace, mokz::KeyMod_Ctrl, 0});
+        EXPECT_TRUE(undone.undoCommit.active);
+        const auto afterUndo = rt.history().lookupHistoryBin("にほん", "にほん");
+        EXPECT_TRUE(afterUndo.found);
+        EXPECT_EQ(afterUndo.undoCount, uint16_t{1u});
+        EXPECT_TRUE(afterUndo.effectiveScore < beforeUndo.effectiveScore);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -568,6 +695,7 @@ int main() {
     testHistoryBinGcAndLegacySeed();
     testConfigChildTogglesParseAndUpdate();
     testParentChildToggleTruthTableAndHotReload();
+    testUnifiedRescoreRankingUndoAndToggles();
 
     if (gFailures != 0) {
         std::cerr << "FAILURES=" << gFailures << "\n";

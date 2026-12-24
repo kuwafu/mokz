@@ -42,6 +42,12 @@ public:
     static constexpr int   INF_COST                = 100000000;
     static constexpr float kNonFiniteScoreFallback = -1e30f;
 
+    // Step 3-B: 統一対数オッズ再計算パラメータ（RerankerV2 ロジット単位 / 1.0 ≈ 833 Stage1 コスト）
+    static constexpr float kUserDictBaseBoostLogOdds = 0.85f;
+    static constexpr float kUserDictMaxBoostLogOdds  = 4.0f;
+    static constexpr float kHistLogOddsWeight        = 0.85f;
+    static constexpr float kHistMaxBoostLogOdds      = 2.4f;
+
     // P-4: 非有限値（NaN / ±Inf）と signed int32 オーバーフローを防ぐ飽和スコア合成
     static inline int32_t saturateCombineGruCost(int32_t stage1Cost, float lmScore, float gruWeight) noexcept {
         int32_t lmTerm = 0;
@@ -78,6 +84,95 @@ public:
         }
         for (size_t i = penLimit; i < scores.size(); ++i) {
             scores[i] = sanitizeRankScore(scores[i]);
+        }
+    }
+
+    static inline float computeUserDictDeltaLogOdds(
+        const MappedUserDict* mappedUd,
+        std::string_view yomi,
+        std::string_view cand,
+        const std::vector<hp_ime::WordSegment>* segs) noexcept
+    {
+        if (mappedUd == nullptr || !mappedUd->isValid()) {
+            return 0.0f;
+        }
+        int16_t boostQ8 = 0;
+        if (!yomi.empty() && !cand.empty() && mappedUd->findScoreBoostQ8(yomi, cand, boostQ8)) {
+            const float extra = static_cast<float>(boostQ8) / 256.0f;
+            return std::clamp(kUserDictBaseBoostLogOdds + extra,
+                              -kUserDictMaxBoostLogOdds, kUserDictMaxBoostLogOdds);
+        }
+        if (segs != nullptr) {
+            float totalDelta = 0.0f;
+            bool matched = false;
+            for (const auto& seg : *segs) {
+                if ((seg.flags & hp_ime::kBeamFlagUserDict) == 0u) continue;
+                const std::string_view segYomi(seg.yomi);
+                const std::string_view segSurf =
+                    seg.surface.empty() ? segYomi : std::string_view(seg.surface);
+                if (!segYomi.empty() && !segSurf.empty() &&
+                    mappedUd->findScoreBoostQ8(segYomi, segSurf, boostQ8)) {
+                    const float extra = static_cast<float>(boostQ8) / 256.0f;
+                    totalDelta += kUserDictBaseBoostLogOdds + extra;
+                    matched = true;
+                }
+            }
+            if (matched) {
+                return std::clamp(totalDelta, -kUserDictMaxBoostLogOdds, kUserDictMaxBoostLogOdds);
+            }
+        }
+        return 0.0f;
+    }
+
+    static inline float computeHistoryDeltaLogOdds(
+        const EngineRuntime& runtime,
+        std::string_view yomi,
+        std::string_view cand) noexcept
+    {
+        if (yomi.empty() || cand.empty()) {
+            return 0.0f;
+        }
+        const HistoryLookupResult h = runtime.history().lookupHistoryBin(yomi, cand);
+        if (!h.found || h.effectiveScore <= 0.0f || !std::isfinite(h.effectiveScore)) {
+            return 0.0f;
+        }
+        const float delta = kHistLogOddsWeight * std::log1p(h.effectiveScore);
+        if (!std::isfinite(delta)) {
+            return 0.0f;
+        }
+        return std::clamp(delta, 0.0f, kHistMaxBoostLogOdds);
+    }
+
+    // Step 3-B: Stage 2 後段（RerankerV2 / スケール正規化済み GruV1 共通）の統一対数オッズ再計算フック
+    //   S = S_base + Delta_user + Delta_hist
+    static inline void applyUnifiedLogOddsRescore(
+        const EngineRuntime& runtime,
+        std::string_view yomi,
+        const std::vector<std::string>& cands,
+        const std::vector<std::vector<hp_ime::WordSegment>>* segLists,
+        std::vector<float>& scores) noexcept
+    {
+        const size_t n = std::min(cands.size(), scores.size());
+        if (n == 0u) return;
+
+        const bool doUser = runtime.effectiveUserDictRescore();
+        const bool doHist = runtime.effectiveLearningRescore();
+        const auto mappedUd = doUser ? runtime.userDict().mappedSnapshot() : nullptr;
+        const MappedUserDict* udPtr = (mappedUd && mappedUd->isValid()) ? mappedUd.get() : nullptr;
+
+        for (size_t i = 0; i < n; ++i) {
+            const float base = sanitizeRankScore(scores[i]);
+            float deltaUser = 0.0f;
+            if (doUser && udPtr != nullptr) {
+                const std::vector<hp_ime::WordSegment>* segs =
+                    (segLists != nullptr && i < segLists->size()) ? &(*segLists)[i] : nullptr;
+                deltaUser = computeUserDictDeltaLogOdds(udPtr, yomi, cands[i], segs);
+            }
+            float deltaHist = 0.0f;
+            if (doHist) {
+                deltaHist = computeHistoryDeltaLogOdds(runtime, yomi, cands[i]);
+            }
+            scores[i] = sanitizeRankScore(base + deltaUser + deltaHist);
         }
     }
 
@@ -279,6 +374,7 @@ public:
         const size_t requestN = std::max<size_t>(topN, 16);
         std::vector<std::string> cands;
         std::vector<int32_t> costs;
+        std::vector<std::vector<hp_ime::WordSegment>> segLists;
         hp_ime::EnAlignmentView alignView{};
         const hp_ime::EnAlignmentView* alignPtr = nullptr;
         if (!suppressEnglish && dualView != nullptr && dualView->kanaCharCount() > 0 &&
@@ -297,7 +393,7 @@ public:
         const hp_ime::UserDictView udView = udSnap ? udSnap->makeStage1View() : hp_ime::UserDictView{};
         const hp_ime::UserDictView* udPtr = (udSnap && !udSnap->empty()) ? &udView : nullptr;
         try {
-            runtime.stage1().decodeTopN(ws.stage1(), yomi, requestN, cands, &costs, nullptr, nullptr,
+            runtime.stage1().decodeTopN(ws.stage1(), yomi, requestN, cands, &costs, nullptr, &segLists,
                                         alignPtr, suppressEnglish, udPtr);
         } catch (...) {
             return;
@@ -317,19 +413,21 @@ public:
                 ws.reranker().v2, cands, ws.stage1().cand_features,
                 ws.stage1().cand_feature_count, leftCtx, scores.data());
             applyRerankerV2NodePenalties(ws.stage1(), scores, scoringCfg);
-            std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-                return scores[a] > scores[b];
-            });
         } else {
             size_t evalNodes = 0;
             runtime.reranker().scoreCandidatesTrie(ws.reranker(), cands, scores.data(), evalNodes);
             const float gruWeight = scoringCfg.gru_v1_lm_weight;
-            std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-                const int32_t sa = saturateCombineGruCost(a < costs.size() ? costs[a] : 0, scores[a], gruWeight);
-                const int32_t sb = saturateCombineGruCost(b < costs.size() ? costs[b] : 0, scores[b], gruWeight);
-                return sa < sb;
-            });
+            const float scale     = scoringCfg.reranker_v2_penalty_scale;
+            for (size_t i = 0; i < cands.size(); ++i) {
+                const int32_t combined =
+                    saturateCombineGruCost(i < costs.size() ? costs[i] : 0, scores[i], gruWeight);
+                scores[i] = sanitizeRankScore(-static_cast<float>(combined) * scale);
+            }
         }
+        applyUnifiedLogOddsRescore(runtime, yomi, cands, &segLists, scores);
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            return scores[a] > scores[b];
+        });
 
         std::unordered_set<std::string> seen;
         seen.reserve(topN * 2);
@@ -341,28 +439,20 @@ public:
         }
     }
 
+    // Step 3-B: 統一対数オッズ再計算フック（applyUnifiedLogOddsRescore）との二重計上を防ぐため、
+    //           特徴量レイアウト互換を保ちつつ S1F_HISTORY_* 二値付与は 0.0f 固定とする。
     static void attachHistoryFeatures(
         const EngineRuntime& runtime,
         hp_ime::Stage1Workspace& s1ws,
         std::string_view yomi,
-        const std::vector<std::string>& cands)
+        const std::vector<std::string>& cands) noexcept
     {
+        (void)runtime;
+        (void)yomi;
         const size_t n = std::min(s1ws.cand_feature_count, cands.size());
-        if (n == 0 || yomi.empty()) return;
-        const std::string yomiStr(yomi);
-        const auto decayExact  = runtime.history().getDecayExact(yomiStr);
-        const auto commitExact = runtime.history().getCommitExact(yomiStr);
-        if (decayExact.empty() && commitExact.empty()) return;
         for (size_t i = 0; i < n; ++i) {
-            const auto& c = cands[i];
-            if (!decayExact.empty() &&
-                std::find(decayExact.begin(), decayExact.end(), c) != decayExact.end()) {
-                s1ws.cand_features[i].v[hp_ime::S1F_HISTORY_DECAY_EXACT] = 1.0f;
-            }
-            if (!commitExact.empty() &&
-                std::find(commitExact.begin(), commitExact.end(), c) != commitExact.end()) {
-                s1ws.cand_features[i].v[hp_ime::S1F_HISTORY_COMMIT_EXACT] = 1.0f;
-            }
+            s1ws.cand_features[i].v[hp_ime::S1F_HISTORY_DECAY_EXACT]  = 0.0f;
+            s1ws.cand_features[i].v[hp_ime::S1F_HISTORY_COMMIT_EXACT] = 0.0f;
         }
     }
 
@@ -447,25 +537,24 @@ private:
                 ws.reranker().v2, cands, ws.stage1().cand_features,
                 ws.stage1().cand_feature_count, leftCtx, scores.data());
             applyRerankerV2NodePenalties(ws.stage1(), scores, scoringCfg);
-            float bestGbdt = -std::numeric_limits<float>::infinity();
-            for (size_t i = 0; i < cands.size(); ++i) {
-                if (std::isfinite(scores[i]) && scores[i] > bestGbdt) {
-                    bestGbdt = scores[i];
-                    bestIdx  = i;
-                }
-            }
         } else {
             size_t evalNodes = 0;
             runtime.reranker().scoreCandidatesTrie(ws.reranker(), cands, scores.data(), evalNodes);
 
             const float gruWeight = scoringCfg.gru_v1_lm_weight;
-            int32_t bestScore = std::numeric_limits<int32_t>::max();
+            const float scale     = scoringCfg.reranker_v2_penalty_scale;
             for (size_t i = 0; i < cands.size(); ++i) {
-                const int32_t combined = saturateCombineGruCost(i < costs.size() ? costs[i] : 0, scores[i], gruWeight);
-                if (combined < bestScore) {
-                    bestScore = combined;
-                    bestIdx   = i;
-                }
+                const int32_t combined =
+                    saturateCombineGruCost(i < costs.size() ? costs[i] : 0, scores[i], gruWeight);
+                scores[i] = sanitizeRankScore(-static_cast<float>(combined) * scale);
+            }
+        }
+        applyUnifiedLogOddsRescore(runtime, preedit, cands, &segLists, scores);
+        float bestUnified = -std::numeric_limits<float>::infinity();
+        for (size_t i = 0; i < cands.size(); ++i) {
+            if (std::isfinite(scores[i]) && scores[i] > bestUnified) {
+                bestUnified = scores[i];
+                bestIdx     = i;
             }
         }
 
