@@ -39,11 +39,13 @@ POSSIBILITY OF SUCH DAMAGE.
 
 ---
 
-## 3. KenLM Language Model Format / Binary
+## 3. KenLM (Vendored Query-Only Runtime, Statically Linked) & Language Model Format
 - Copyright (c) Kenneth Heafield
 - License: GNU Lesser General Public License v2.1 or later (LGPL-2.1+)
 - Source: https://github.com/kpu/kenlm
-- Note: The bundled `kenlm.binary` language model was built using KenLM. Under LGPL-2.1+, the full license text is available at https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html .
+- Vendored path: `third_party/kenlm/` (query-only subset from `util/`, `lm/`, and `util/double-conversion/`, excluding tests and CLI mains)
+- License texts bundled: `third_party/kenlm/LICENSE`, `third_party/kenlm/COPYING.LESSER.3`, `third_party/kenlm/util/double-conversion/LICENSE` (`double-conversion`: BSD-3-Clause, Copyright Google Inc.)
+- Note: `kenlm_query_static` is statically linked into `libmokz.so` / `ibus-engine-mokz` / Windows server binaries to support KenLM `QuantTrieModel` (`kenlm.binary`). The corresponding source code is distributed with this repository and in the source release archive (`mokz-v*-source.tar.gz`) to allow relinking under LGPL-2.1+. The full LGPL-2.1 license text is also available at https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html .
 
 ---
 

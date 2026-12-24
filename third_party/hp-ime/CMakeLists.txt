@@ -14,8 +14,8 @@ target_link_libraries(hp_ime_static PUBLIC
     marisa_static
 )
 
-set(MOKZ_KENLM_SOURCE_DIR "" CACHE PATH "Optional path to KenLM source tree for query-only QuantTrieModel support")
-option(MOKZ_ENABLE_KENLM_TRIE "Enable official KenLM QuantTrieModel backend in Stage1Engine" OFF)
+set(MOKZ_KENLM_SOURCE_DIR "${CMAKE_SOURCE_DIR}/third_party/kenlm" CACHE PATH "Path to KenLM source tree for query-only QuantTrieModel support")
+option(MOKZ_ENABLE_KENLM_TRIE "Enable official KenLM QuantTrieModel backend in Stage1Engine" ON)
 
 if(MOKZ_ENABLE_KENLM_TRIE)
     if(NOT MOKZ_KENLM_SOURCE_DIR OR NOT EXISTS "${MOKZ_KENLM_SOURCE_DIR}/lm/model.hh")
