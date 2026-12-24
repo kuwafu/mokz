@@ -42,7 +42,7 @@ if [ -f build/libmokz.so ]; then
     echo "Fcitx5 インストール先アドオンディレクトリ: ${ADDON_DIR}"
     install -d -m 755 "$ADDON_DIR" /usr/share/fcitx5/addon /usr/share/fcitx5/inputmethod
     install -m 755 "build/libmokz.so" "${ADDON_DIR}/libmokz.so"
-    install -m 644 "packaging/conf/addon/mokz.conf" "/usr/share/fcitx5/addon/mokz.conf"
+    install -m 644 "build/packaging/conf/addon/mokz.conf" "/usr/share/fcitx5/addon/mokz.conf"
     install -m 644 "packaging/conf/inputmethod/mokz.conf" "/usr/share/fcitx5/inputmethod/mokz.conf"
     INSTALLED_FCITX5=true
   fi

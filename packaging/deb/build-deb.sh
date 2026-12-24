@@ -2,12 +2,19 @@
 set -euo pipefail
 
 PKG_NAME="mokz"
-VERSION="${VERSION:-2.2.4}"
 ARCH="amd64"
 RELEASE_SHA256=""
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+
+if [ -z "${VERSION:-}" ]; then
+  VERSION="$(sed -nE 's/^project\([^)]*VERSION[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' "${REPO_ROOT}/CMakeLists.txt" | head -n1)"
+  if [ -z "${VERSION}" ]; then
+    echo "エラー: CMakeLists.txt から VERSION を取得できませんでした" >&2
+    exit 1
+  fi
+fi
 
 ARCHIVE_PATH=""
 FROM_BUILD=false
@@ -109,7 +116,12 @@ if [ "$FROM_BUILD" = true ]; then
   fi
 
   install -m 755 "$SO_FILE" "${PKG_ROOT}/usr/lib/x86_64-linux-gnu/fcitx5/libmokz.so"
-  install -m 644 "${REPO_ROOT}/packaging/conf/addon/mokz.conf" \
+  ADDON_CONF_FILE="${BUILD_DIR}/packaging/conf/addon/mokz.conf"
+  if [ ! -f "$ADDON_CONF_FILE" ]; then
+    echo "エラー: ${ADDON_CONF_FILE} が見つかりません。先にビルドを実行してください。" >&2
+    exit 1
+  fi
+  install -m 644 "$ADDON_CONF_FILE" \
     "${PKG_ROOT}/usr/share/fcitx5/addon/mokz.conf"
   install -m 644 "${REPO_ROOT}/packaging/conf/inputmethod/mokz.conf" \
     "${PKG_ROOT}/usr/share/fcitx5/inputmethod/mokz.conf"

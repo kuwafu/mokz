@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${VERSION:-2.2.4}"
+if [ -z "${VERSION:-}" ]; then
+  VERSION="$(sed -nE 's/^project\([^)]*VERSION[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' CMakeLists.txt | head -n1)"
+  if [ -z "${VERSION}" ]; then
+    echo "エラー: CMakeLists.txt から VERSION を取得できませんでした" >&2
+    exit 1
+  fi
+fi
 DATA_DIR="${DATA_DIR:-/usr/share/fcitx5/mokz}"
 BIN_NAME="mokz-v${VERSION}-x86_64"
 SRC_NAME="mokz-v${VERSION}-source"
@@ -100,6 +106,8 @@ mkdir -p "${BIN_DIR}/conf" "${BIN_DIR}/data"
 cp build/libmokz.so "${BIN_DIR}/"
 strip --strip-unneeded "${BIN_DIR}/libmokz.so"
 cp -r packaging/conf/* "${BIN_DIR}/conf/"
+rm -f "${BIN_DIR}/conf/addon/mokz.conf.in"
+cp build/packaging/conf/addon/mokz.conf "${BIN_DIR}/conf/addon/mokz.conf"
 cp packaging/install.sh packaging/uninstall.sh packaging/README.md "${BIN_DIR}/"
 [ -f LICENSE ] && cp LICENSE "${BIN_DIR}/"
 [ -f THIRD_PARTY_LICENSES.md ] && cp THIRD_PARTY_LICENSES.md "${BIN_DIR}/"

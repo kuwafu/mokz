@@ -3,8 +3,14 @@ name: Multi-Distro CI
 on:
   push:
     branches: [main, feat/windows-tsf-port, rebuild/v2-stage1-clean]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
   pull_request:
     branches: [main, feat/windows-tsf-port, rebuild/v2-stage1-clean]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
   workflow_dispatch:
 
 permissions:
@@ -169,6 +175,8 @@ jobs:
           cp build/ibus-engine-mokz "${STAGE_DIR}/ibus/"
           cp build/frontends/ibus/mokz.xml "${STAGE_DIR}/ibus/"
           cp -r packaging/conf/* "${STAGE_DIR}/conf/"
+          rm -f "${STAGE_DIR}/conf/addon/mokz.conf.in"
+          cp build/packaging/conf/addon/mokz.conf "${STAGE_DIR}/conf/addon/mokz.conf"
           cp packaging/install.sh "${STAGE_DIR}/"
           chmod +x "${STAGE_DIR}/install.sh"
           cp -f "${DATA_SRC}/"* "${STAGE_DIR}/data/"

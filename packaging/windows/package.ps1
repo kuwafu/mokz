@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "2.2.4",
+    [string]$Version = "",
     [string]$X64BuildDir = "build\win-x64",
     [string]$X86BuildDir = "build\win-x86",
     [string]$DataDir = "",
@@ -23,10 +23,20 @@ function Assert-MokzValidPackageVersion {
     }
 }
 
-Assert-MokzValidPackageVersion -Value $Version
-
 $scriptDir = $PSScriptRoot
 $repoRoot  = (Resolve-Path (Join-Path $scriptDir "..\..")).Path
+
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $cmakePath = Join-Path $repoRoot "CMakeLists.txt"
+    $cmakeText = [System.IO.File]::ReadAllText($cmakePath, [System.Text.Encoding]::UTF8)
+    $m = [regex]::Match($cmakeText, '(?m)^project\([^)]*\bVERSION\s+([0-9]+\.[0-9]+\.[0-9]+)')
+    if (-not $m.Success) {
+        throw "CMakeLists.txt から VERSION を取得できませんでした: $cmakePath"
+    }
+    $Version = $m.Groups[1].Value
+}
+
+Assert-MokzValidPackageVersion -Value $Version
 
 function Resolve-RepoPath {
     param([string]$PathValue)

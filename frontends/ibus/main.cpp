@@ -11,7 +11,7 @@
 #endif
 
 #ifndef MOKZ_VERSION
-#define MOKZ_VERSION "2.2.4"
+#error "MOKZ_VERSION must be defined by CMake"
 #endif
 
 namespace {

@@ -24,6 +24,12 @@ else()
     set(ADDON_INSTALL_DIR lib/fcitx5)
 endif()
 
+configure_file(
+    "${CMAKE_SOURCE_DIR}/packaging/conf/addon/mokz.conf.in"
+    "${CMAKE_BINARY_DIR}/packaging/conf/addon/mokz.conf"
+    @ONLY
+)
+
 install(TARGETS mokz LIBRARY DESTINATION ${ADDON_INSTALL_DIR})
-install(FILES "${CMAKE_SOURCE_DIR}/packaging/conf/addon/mokz.conf" DESTINATION share/fcitx5/addon)
+install(FILES "${CMAKE_BINARY_DIR}/packaging/conf/addon/mokz.conf" DESTINATION share/fcitx5/addon)
 install(FILES "${CMAKE_SOURCE_DIR}/packaging/conf/inputmethod/mokz.conf" DESTINATION share/fcitx5/inputmethod)

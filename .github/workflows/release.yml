@@ -117,6 +117,13 @@ jobs:
           set -euo pipefail
           chmod +x package.sh packaging/install.sh packaging/uninstall.sh packaging/build_and_install.sh packaging/deb/build-deb.sh
 
+          CMAKE_VERSION="$(sed -nE 's/^project\([^)]*VERSION[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' CMakeLists.txt | head -n1)"
+          PKGBUILD_VERSION="$(sed -nE 's/^pkgver=([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' packaging/arch/PKGBUILD | head -n1)"
+          if [ -z "$CMAKE_VERSION" ] || [ -z "$PKGBUILD_VERSION" ] || [ "$CMAKE_VERSION" != "$PKGBUILD_VERSION" ]; then
+            echo "エラー: バージョン不一致 CMakeLists.txt='${CMAKE_VERSION}' packaging/arch/PKGBUILD='${PKGBUILD_VERSION}'" >&2
+            exit 1
+          fi
+
           VERSION="${VERSION}" DATA_DIR="/tmp/mokz-data" ./package.sh
 
           BIN_TAR="dist/mokz-v${VERSION}-x86_64.tar.gz"
