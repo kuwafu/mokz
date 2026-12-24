@@ -69,16 +69,25 @@ public:
     }
 
     // Issue #38: RerankerV2 への構造ガードペナルティ適用を一元化（二重計上防止済みの cand_node_penalties のみ減算）
+    // v2.3.1: 短文単発入力（読み文字数 <= reranker_v2_guard_max_yomi_chars）のみガードを維持し、
+    //         文脈を持つ長めの節・文では RerankerV2 学習済みスコアを尊重して後段二重罰則を無効化する
     static inline void applyRerankerV2NodePenalties(
         const hp_ime::Stage1Workspace& s1ws,
         std::vector<float>& scores,
         const hp_ime::NodeScoringConfig& scoringCfg) noexcept
     {
         const size_t penLimit = std::min(scores.size(), hp_ime::kMaxRankCandidates);
+        const float yomiChars = (s1ws.cand_feature_count > 0u)
+                                    ? s1ws.cand_features[0].v[hp_ime::S1F_YOMI_CHARS]
+                                    : 0.0f;
+        const float penScale =
+            (yomiChars <= static_cast<float>(scoringCfg.reranker_v2_guard_max_yomi_chars))
+                ? scoringCfg.reranker_v2_penalty_scale
+                : 0.0f;
         for (size_t i = 0; i < penLimit; ++i) {
             const int32_t guardPen = s1ws.cand_node_penalties[i];
-            const float pen = (guardPen > 0)
-                                  ? static_cast<float>(guardPen) * scoringCfg.reranker_v2_penalty_scale
+            const float pen = (guardPen > 0 && penScale > 0.0f)
+                                  ? static_cast<float>(guardPen) * penScale
                                   : 0.0f;
             scores[i] = sanitizeRankScore(sanitizeRankScore(scores[i]) - (std::isfinite(pen) ? pen : 0.0f));
         }
@@ -417,7 +426,7 @@ public:
             size_t evalNodes = 0;
             runtime.reranker().scoreCandidatesTrie(ws.reranker(), cands, scores.data(), evalNodes);
             const float gruWeight = scoringCfg.gru_v1_lm_weight;
-            const float scale     = scoringCfg.reranker_v2_penalty_scale;
+            const float scale     = scoringCfg.unified_rescore_cost_scale;
             for (size_t i = 0; i < cands.size(); ++i) {
                 const int32_t combined =
                     saturateCombineGruCost(i < costs.size() ? costs[i] : 0, scores[i], gruWeight);
@@ -542,7 +551,7 @@ private:
             runtime.reranker().scoreCandidatesTrie(ws.reranker(), cands, scores.data(), evalNodes);
 
             const float gruWeight = scoringCfg.gru_v1_lm_weight;
-            const float scale     = scoringCfg.reranker_v2_penalty_scale;
+            const float scale     = scoringCfg.unified_rescore_cost_scale;
             for (size_t i = 0; i < cands.size(); ++i) {
                 const int32_t combined =
                     saturateCombineGruCost(i < costs.size() ? costs[i] : 0, scores[i], gruWeight);

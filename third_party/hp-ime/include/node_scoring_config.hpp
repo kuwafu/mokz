@@ -32,7 +32,7 @@ struct NodeScoringConfig {
     int32_t short_word_2char_penalty           = 300;   // 非機能語 2 文字短単語の文節分断抑止ペナルティ
     int32_t protected_hiragana_max_cost        = 3500;  // 機能語・基本平仮名語とみなすコスト上限
     int32_t short_katakana_base_penalty        = 600;   // 短カタカナ（1〜4文字）基本ペナルティ
-    int32_t short_katakana_mid_cost_threshold  = 6500;
+    int32_t short_katakana_mid_cost_threshold  = 7500; // v2.3.1: ラグ(7229)救済とタナカ(7793)等ノイズ抑止の最適境界
     int32_t short_katakana_mid_penalty         = 2800;
     int32_t short_katakana_high_cost_threshold = 8500;
     int32_t short_katakana_high_penalty        = 4500;
@@ -81,7 +81,9 @@ struct NodeScoringConfig {
     // 5. Stage 2 リランカ統合定数 ＆ 英日スプリッタ検証閾値
     // -------------------------------------------------------------------------
     float   gru_v1_lm_weight                   = 600.0f;
-    float   reranker_v2_penalty_scale          = 0.0012f; // Stage1 コスト単位 -> RerankerV2 ロジット単位の統一換算係数
+    float   unified_rescore_cost_scale         = 0.0012f; // Stage1/GruV1 コスト単位 -> 統一対数オッズ単位の換算係数
+    float   reranker_v2_penalty_scale          = 0.0012f; // v2.3.1: 短文単発ガード用換算係数（4文字以上は二重罰則回避のため 0.0f）
+    int     reranker_v2_guard_max_yomi_chars   = 3;       // v2.3.1: 後段ガードペナルティを適用する最大読み文字数
 
     int32_t splitter_oov_cost_per_char_max     = 12000;
     int32_t splitter_good_cost_per_char_max    = 5500;

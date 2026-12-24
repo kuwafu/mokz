@@ -2102,9 +2102,10 @@ public:
                     int   en_t2_cnt     = 0;
                     int   bio_cnt       = 0;
                     int   en_char_cnt       = 0;
-                    int32_t cand_node_pen   = 0;
-                    bool  covers_broken     = false;
-                    uint16_t prev_rid       = 0;
+                    int32_t cand_node_pen            = 0;
+                    int32_t prev_kana_arabic_pen     = 0;
+                    bool    covers_broken            = false;
+                    uint16_t prev_rid                = 0;
 
                     for (int k = p_len - 1; k >= 0; --k) {
                         const BeamNode& bn   = ws.arena[node_chain[k]];
@@ -2116,6 +2117,7 @@ public:
                         float wcost   = 0.0f;
                         uint16_t lid  = 0;
                         if (is_en) {
+                            prev_kana_arabic_pen = 0;
                             ++en_cnt;
                             en_char_cnt += char_len;
                             lid = kEnNounPosId;
@@ -2156,10 +2158,12 @@ public:
                                 covers_broken = true;
                             }
                         } else if ((bn.flags & kBeamFlagUserDict) != 0u && user_dict != nullptr && user_dict->isValid()) {
+                            prev_kana_arabic_pen = 0;
                             const UserDictNode un = user_dict->get_node(user_dict->ctx, bn.token_idx);
                             lid   = un.left_pos_id;
                             wcost = static_cast<float>(un.cost);
                         } else if (bn.token_idx == UINT32_MAX) {
+                            prev_kana_arabic_pen = 0;
                             lid = bn.right_pos_id;
                             if (bn.right_pos_id == 2044) {
                                 wcost = static_cast<float>(computeTypedDigitNodeCost(char_len, cfg));
@@ -2200,6 +2204,14 @@ public:
                             if (isMozcPersonSurnamePos(prev_rid, cfg) && isMozcPersonNameFollower(surf, lid, cfg)) {
                                 cand_node_pen = std::max<int32_t>(0, cand_node_pen - cfg.surname_person_context_recovery);
                             }
+                            // v2.3.1: 助数詞直前のかな由来アラビア数字（例: 2個）への gpen=4200 を免除
+                            if (prev_kana_arabic_pen > 0 && isMozcCounterPos(lid, cfg)) {
+                                cand_node_pen = std::max<int32_t>(0, cand_node_pen - prev_kana_arabic_pen);
+                            }
+                            prev_kana_arabic_pen =
+                                (isPureArabicDigits(surf) && !isPureArabicDigits(node_yomi) && v2_guard_pen > 0)
+                                    ? v2_guard_pen
+                                    : 0;
                         }
 
                         const float pcost = static_cast<float>(getPosCost(prev_rid, lid));

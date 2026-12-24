@@ -452,7 +452,8 @@ MOKZ_TEST(NodeScoringConfigConstantsAndZeroHeapHelpers) {
     EXPECT_TRUE(cfg.short_word_1char_penalty > 0);
     EXPECT_TRUE(cfg.short_word_2char_penalty > 0);
     EXPECT_TRUE(cfg.arabic_numeral_from_kana_penalty > 0);
-    EXPECT_TRUE(cfg.reranker_v2_penalty_scale > 0.0f);
+    EXPECT_TRUE(cfg.reranker_v2_penalty_scale >= 0.0f);
+    EXPECT_TRUE(cfg.unified_rescore_cost_scale > 0.0f);
 
     // Issue #25: γ 別区切り候補上位浮上定数が NodeScoringConfig に集約されていること
     static_assert(cfg.alt_seg_shrink_max_chars == 2);

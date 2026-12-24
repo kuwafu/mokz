@@ -38,12 +38,14 @@ constexpr int kIdBtnOpenDir    = 1007;
 constexpr int kIdBtnOpenDict   = 1008;
 constexpr int kIdLblHint       = 1009;
 constexpr int kIdLblWarning    = 1010;
-constexpr int kIdBtnDefaults   = 1011;
-constexpr int kIdBtnSave       = IDOK;
-constexpr int kIdBtnCancel     = IDCANCEL;
+constexpr int kIdBtnDefaults        = 1011;
+constexpr int kIdChkUserDictRescore = 1012;
+constexpr int kIdChkLearningRescore = 1013;
+constexpr int kIdBtnSave            = IDOK;
+constexpr int kIdBtnCancel          = IDCANCEL;
 
 constexpr int kBaseClientW = 440;
-constexpr int kBaseClientH = 304;
+constexpr int kBaseClientH = 354;
 
 using PfnGetDpiForWindow = UINT(WINAPI*)(HWND);
 using PfnGetDpiForSystem = UINT(WINAPI*)();
@@ -137,9 +139,11 @@ struct SettingsState {
     HWND grpProfile  = nullptr;
     HWND radMozc     = nullptr;
     HWND radMsIme    = nullptr;
-    HWND grpFeatures = nullptr;
-    HWND chkUserDict = nullptr;
-    HWND chkLearning = nullptr;
+    HWND grpFeatures        = nullptr;
+    HWND chkUserDict        = nullptr;
+    HWND chkUserDictRescore = nullptr;
+    HWND chkLearning        = nullptr;
+    HWND chkLearningRescore = nullptr;
     HWND btnOpenDir  = nullptr;
     HWND btnOpenDict = nullptr;
     HWND lblHint     = nullptr;
@@ -182,19 +186,21 @@ void layoutControls(SettingsState& st) noexcept {
     moveChild(st.radMozc,     34,  40, 160,  26, d);
     moveChild(st.radMsIme,   216,  40, 180,  26, d);
 
-    moveChild(st.grpFeatures, 16,  92, 408,  80, d);
-    moveChild(st.chkUserDict, 34, 114, 372,  24, d);
-    moveChild(st.chkLearning, 34, 140, 372,  24, d);
+    moveChild(st.grpFeatures,        16,  92, 408, 130, d);
+    moveChild(st.chkUserDict,        34, 114, 372,  24, d);
+    moveChild(st.chkUserDictRescore, 54, 138, 352,  22, d);
+    moveChild(st.chkLearning,        34, 166, 372,  24, d);
+    moveChild(st.chkLearningRescore, 54, 190, 352,  22, d);
 
-    moveChild(st.btnOpenDir,  16, 184, 200,  30, d);
-    moveChild(st.btnOpenDict, 224, 184, 200,  30, d);
+    moveChild(st.btnOpenDir,  16, 234, 200,  30, d);
+    moveChild(st.btnOpenDict, 224, 234, 200,  30, d);
 
-    moveChild(st.lblHint,     16, 222, 408,  20, d);
-    moveChild(st.lblWarning,  16, 240, 408,  18, d);
+    moveChild(st.lblHint,     16, 272, 408,  20, d);
+    moveChild(st.lblWarning,  16, 290, 408,  18, d);
 
-    moveChild(st.btnDefaults, 16, 262, 108,  28, d);
-    moveChild(st.btnSave,    204, 262, 120,  28, d);
-    moveChild(st.btnCancel,  332, 262,  92,  28, d);
+    moveChild(st.btnDefaults, 16, 312, 108,  28, d);
+    moveChild(st.btnSave,    204, 312, 120,  28, d);
+    moveChild(st.btnCancel,  332, 312,  92,  28, d);
 }
 
 void calcOuterWindowSize(HWND hwnd, int dpi, int& outW, int& outH) noexcept {
@@ -238,13 +244,27 @@ void syncRadioTabStop(const SettingsState& st, bool isMsIme) noexcept {
     setTabStop(st.radMsIme, isMsIme);
 }
 
+void syncRescoreCheckEnabled(const SettingsState& st) noexcept {
+    const bool userDictOn = (::SendMessageW(st.chkUserDict, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    const bool learningOn = (::SendMessageW(st.chkLearning, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    if (st.chkUserDictRescore != nullptr) {
+        ::EnableWindow(st.chkUserDictRescore, userDictOn ? TRUE : FALSE);
+    }
+    if (st.chkLearningRescore != nullptr) {
+        ::EnableWindow(st.chkLearningRescore, learningOn ? TRUE : FALSE);
+    }
+}
+
 void applyConfigToControls(const SettingsState& st, const mokz::MokzConfig& cfg) noexcept {
     const bool isMsIme = (cfg.profile == mokz::KeymapProfile::MsIme);
     ::SendMessageW(st.radMozc, BM_SETCHECK, isMsIme ? BST_UNCHECKED : BST_CHECKED, 0);
     ::SendMessageW(st.radMsIme, BM_SETCHECK, isMsIme ? BST_CHECKED : BST_UNCHECKED, 0);
     syncRadioTabStop(st, isMsIme);
     ::SendMessageW(st.chkUserDict, BM_SETCHECK, cfg.userDict ? BST_CHECKED : BST_UNCHECKED, 0);
+    ::SendMessageW(st.chkUserDictRescore, BM_SETCHECK, cfg.userDictRescore ? BST_CHECKED : BST_UNCHECKED, 0);
     ::SendMessageW(st.chkLearning, BM_SETCHECK, cfg.learning ? BST_CHECKED : BST_UNCHECKED, 0);
+    ::SendMessageW(st.chkLearningRescore, BM_SETCHECK, cfg.learningRescore ? BST_CHECKED : BST_UNCHECKED, 0);
+    syncRescoreCheckEnabled(st);
 }
 
 bool ensureDirectoryExists(HWND hwnd, const std::filesystem::path& dir) {
@@ -504,9 +524,11 @@ void openUserDictFile(HWND hwnd, const SettingsState& st) {
 bool saveSettings(HWND hwnd, const SettingsState& st) {
     mokz::ConfigPatch patch;
     const bool isMsIme = (::SendMessageW(st.radMsIme, BM_GETCHECK, 0, 0) == BST_CHECKED);
-    patch.profile  = isMsIme ? mokz::KeymapProfile::MsIme : mokz::KeymapProfile::Mozc;
-    patch.userDict = (::SendMessageW(st.chkUserDict, BM_GETCHECK, 0, 0) == BST_CHECKED);
-    patch.learning = (::SendMessageW(st.chkLearning, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    patch.profile         = isMsIme ? mokz::KeymapProfile::MsIme : mokz::KeymapProfile::Mozc;
+    patch.userDict        = (::SendMessageW(st.chkUserDict, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    patch.userDictRescore = (::SendMessageW(st.chkUserDictRescore, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    patch.learning        = (::SendMessageW(st.chkLearning, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    patch.learningRescore = (::SendMessageW(st.chkLearningRescore, BM_GETCHECK, 0, 0) == BST_CHECKED);
 
     // commit_on_segment_move は UI 非公開のため patch に含めず、updateConfigFileAtomically() で既存値を温存する
     std::string writeError;
@@ -548,11 +570,17 @@ bool createAllControls(HWND hwnd, SettingsState& st, HINSTANCE hInst) noexcept {
     st.grpFeatures = createCtrl(
         hwnd, L"BUTTON", L"機能設定", BS_GROUPBOX | WS_GROUP, kIdGroupFeatures, hInst);
     st.chkUserDict = createCtrl(
-        hwnd, L"BUTTON", L"ユーザー辞書を有効にする (user_dict.tsv)",
+        hwnd, L"BUTTON", L"ユーザー辞書を有効にする (user_dict)",
         BS_AUTOCHECKBOX | WS_TABSTOP, kIdChkUserDict, hInst);
+    st.chkUserDictRescore = createCtrl(
+        hwnd, L"BUTTON", L"スコア再計算に反映する (user_dict_rescore)",
+        BS_AUTOCHECKBOX | WS_TABSTOP, kIdChkUserDictRescore, hInst);
     st.chkLearning = createCtrl(
-        hwnd, L"BUTTON", L"学習機能を有効にする",
+        hwnd, L"BUTTON", L"学習機能を有効にする (learning)",
         BS_AUTOCHECKBOX | WS_TABSTOP, kIdChkLearning, hInst);
+    st.chkLearningRescore = createCtrl(
+        hwnd, L"BUTTON", L"スコア再計算に反映する (learning_rescore)",
+        BS_AUTOCHECKBOX | WS_TABSTOP, kIdChkLearningRescore, hInst);
 
     st.btnOpenDir = createCtrl(
         hwnd, L"BUTTON", L"設定・辞書フォルダを開く",
@@ -579,7 +607,9 @@ bool createAllControls(HWND hwnd, SettingsState& st, HINSTANCE hInst) noexcept {
         BS_PUSHBUTTON | WS_TABSTOP, kIdBtnCancel, hInst);
 
     return st.grpProfile != nullptr && st.radMozc != nullptr && st.radMsIme != nullptr &&
-           st.grpFeatures != nullptr && st.chkUserDict != nullptr && st.chkLearning != nullptr &&
+           st.grpFeatures != nullptr && st.chkUserDict != nullptr &&
+           st.chkUserDictRescore != nullptr && st.chkLearning != nullptr &&
+           st.chkLearningRescore != nullptr &&
            st.btnOpenDir != nullptr && st.btnOpenDict != nullptr &&
            st.lblHint != nullptr && st.lblWarning != nullptr &&
            st.btnDefaults != nullptr && st.btnSave != nullptr && st.btnCancel != nullptr;
@@ -656,6 +686,10 @@ LRESULT CALLBACK settingsWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             return 0;
         case kIdRadMsIme:
             syncRadioTabStop(*st, true);
+            return 0;
+        case kIdChkUserDict:
+        case kIdChkLearning:
+            syncRescoreCheckEnabled(*st);
             return 0;
         case kIdBtnOpenDir:
             openDataFolder(hwnd, *st);

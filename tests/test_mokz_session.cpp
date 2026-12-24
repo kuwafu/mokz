@@ -134,19 +134,22 @@ MOKZ_TEST(SessionWithRealDictionaryIfAvailable) {
     EXPECT_FALSE(out.hasComposition);
     EXPECT_TRUE(joinPreedit(out).empty());
 
-    // 実辞書での「さきか？→先か」「あるな。→あるな。」「じゃな。→じゃな。」回帰テスト
+    // 実辞書での「さきか？→先か」「あるな。→あるな。」「じゃな。→じゃな。」単発回帰テスト
+    // （Enter 確定による leftContext_ 引き継ぎ干渉を避けるため、ケースごとに新規セッションで独立検証）
     auto checkConv = [&](const std::string& keys, const std::string& expectedPrefix) {
+        mokz::MokzSession isoSession(runtime);
+        mokz::SessionOutput isoOut;
         for (char c : keys) {
-            out = session.handleKeyEvent(asciiKey(c));
-            EXPECT_TRUE(out.consumed);
+            isoOut = isoSession.handleKeyEvent(asciiKey(c));
+            EXPECT_TRUE(isoOut.consumed);
         }
-        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
-        EXPECT_TRUE(out.consumed);
-        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
-        const std::string joined = joinPreedit(out);
+        isoOut = isoSession.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+        EXPECT_TRUE(isoOut.consumed);
+        EXPECT_EQ(isoOut.mode, mokz::ImeMode::CONVERT_STAGE2);
+        const std::string joined = joinPreedit(isoOut);
         EXPECT_TRUE(joined.rfind(expectedPrefix, 0) == 0);
-        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Enter));
-        EXPECT_TRUE(out.consumed);
+        isoOut = isoSession.handleKeyEvent(specialKey(mokz::KeyCode::Enter));
+        EXPECT_TRUE(isoOut.consumed);
     };
     checkConv("sakika?", "先か");
     checkConv("aruna.", "あるな。");
