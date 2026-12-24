@@ -17,8 +17,8 @@ permissions:
   contents: read
 
 env:
-  MODEL_ARCHIVE_URL: "https://github.com/kuwafu/mokz/releases/download/v1.0.1/fcitx5-mokz-v1.0.1-x86_64.tar.gz"
-  MODEL_ARCHIVE_SHA256: "b29fc0959126e2d9a16c435a9a8e5798058eaaf6086925ad3948cbd04d43dc3c"
+  MODEL_ARCHIVE_URL: "https://github.com/kuwafu/mokz/releases/download/models-v2.3.0/mokz-models-v2.3.0.tar.gz"
+  MODEL_ARCHIVE_SHA256: "ba291ecf5ee827eea42a449c1b5a2692fa7193d762f63ec16b00d205e7c912e6"
 
 defaults:
   run:
