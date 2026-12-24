@@ -598,12 +598,14 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     EXPECT_TRUE(joinPreedit(out).empty());
 
     // η (CONVERT_STAGE1) の BackSpace は従来通り空文字確定でコンポジション終了
+    // Step 3-B: 本番推論経路（enginesReady==true）では辞書外の履歴語がスコア無視で先頭を強奪しないこと
     runtime.history().recordCommit("か", "蚊");
     EXPECT_TRUE(session.handleKeyEvent(asciiKey('k')).consumed);
     EXPECT_TRUE(session.handleKeyEvent(asciiKey('a')).consumed);
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Tab));
     EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE1);
-    EXPECT_EQ(joinPreedit(out), std::string("蚊"));
+    EXPECT_FALSE(joinPreedit(out).empty());
+    EXPECT_TRUE(joinPreedit(out) != std::string("蚊"));
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
     EXPECT_TRUE(out.consumed);
     EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
@@ -628,14 +630,15 @@ MOKZ_TEST(FirstConsonantPredictionAndExactFullDump) {
 
     mokz::MokzSession session(runtime);
 
-    // 1. 1文字目子音 'k' のみで 40 件以上（最大 50 件）の予測が返り、学習履歴が最優先されること
+    // 1. 1文字目子音 'k' のみで 40 件以上（最大 50 件）の予測が返り、
+    //    Step 3-B では辞書外の学習語がスコア無視で先頭を強奪しないこと
     auto out = session.handleKeyEvent(asciiKey('k'));
     EXPECT_TRUE(out.consumed);
     EXPECT_TRUE(out.hasComposition);
     EXPECT_TRUE(out.candidates.visible);
     EXPECT_TRUE(out.candidates.items.size() >= 40);
     EXPECT_TRUE(out.candidates.items.size() <= 50);
-    EXPECT_EQ(out.candidates.items[0], std::string("紙学習"));
+    EXPECT_TRUE(out.candidates.items[0] != std::string("紙学習"));
     EXPECT_TRUE(hasNoDuplicates(out.candidates.items));
 
     // PageDown で多ページング移動可能
@@ -1357,7 +1360,15 @@ MOKZ_TEST(Phase2MozcTableDrivenAndPurgeRegressions) {
     // 5. Ctrl+D / Ctrl+Delete パージ (γ / η 限定) と learning = false 時の安全 no-op
     {
         session.reset();
-        rt.history().recordCommit("かんじ", "独自学習語");
+        typeRaw("kanji");
+        auto etaProbe = sendChecked(specialKey(mokz::KeyCode::Tab));
+        EXPECT_EQ(session.state(), mokz::SessionState::ETA);
+        EXPECT_FALSE(etaProbe.candidates.items.empty());
+        const std::string targetWord = etaProbe.candidates.items[0];
+        rt.history().recordCommit("かんじ", targetWord);
+        EXPECT_FALSE(rt.history().getCommitExact("かんじ").empty());
+
+        session.reset();
         typeRaw("kanji");
         // α では非パージ
         EXPECT_FALSE(session.wouldConsume(asciiKey('d', mokz::KeyMod_Ctrl)));
@@ -1365,7 +1376,7 @@ MOKZ_TEST(Phase2MozcTableDrivenAndPurgeRegressions) {
         // η (予測) で Ctrl+Delete パージ
         auto eta = sendChecked(specialKey(mokz::KeyCode::Tab));
         EXPECT_EQ(session.state(), mokz::SessionState::ETA);
-        EXPECT_EQ(eta.candidates.items[0], std::string("独自学習語"));
+        EXPECT_EQ(eta.candidates.items[0], targetWord);
         auto purgedEta = sendChecked(specialKey(mokz::KeyCode::Delete, mokz::KeyMod_Ctrl));
         EXPECT_TRUE(purgedEta.consumed);
         EXPECT_TRUE(rt.history().getCommitExact("かんじ").empty());
