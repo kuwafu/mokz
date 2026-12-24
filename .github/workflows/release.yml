@@ -334,29 +334,32 @@ jobs:
 
           ### 主な変更点（__TAG__）
 
-          - **辞書精査（`audit_v3` Tier 1a / Tier 1b、Pass 1〜3）反映**: DeepSeek-Flash（`relaxed_pos` 再審査含む）による精査結果と、`どけい → 時計`（名詞/一般）の手動救済を反映した新 `dict.bin`（`61,360,704 B` / SHA-256 `f0a51e310917dd427385b02d247f2591fe39b2b2e56ad3caa0653af3e73d105f`）を採用し、`kwdlc_clean_all`（15,795 文）で **悪化 0 件** を確認しました。`reranker_v2.bin`・`kenlm.binary` 等は据え置きです（詳細は `docs/RELEASE_NOTES_v2.2.6.md`）。
-          - **クリーンベンチ結果（同一 `kenlm.binary` + 据え置き `reranker_v2.bin`）**: `kwdlc_clean_all` で Top-1 完全 `35.66% → 35.78%`（`+19`）、正規化 `40.47% → 40.61%`（`+22`）、MRR `0.3873 → 0.3885`、`stage2_test` で `86.33% → 86.67%` に改善。
+          - **モデル再学習・更新（`trie200k` ベース）**:
+            - `dict.bin`（`d_v226_drop_web_auto`、`61,192,960 B`）、`kenlm.binary`（`kenlm_200k_clean.trie.bin`、`46,689,350 B`）、再学習済み `reranker_v2.bin`（`87` 木、`178,560 B`）へ更新し、query-only KenLM（LGPL-2.1+）を `third_party/kenlm/` へ同梱して `MOKZ_ENABLE_KENLM_TRIE=ON` を既定化しました。
+            - `kwdlc_clean_all`（15,795 文・空履歴/空ユーザー辞書）で Top-1 exact `36.14%`（`5,708`）/ Top-1 norm `40.77%`（`6,440`）/ Miss@16 `8,297`、平均レイテンシ `~0.52 ms`（p50 `0.492 ms` / p95 `0.958 ms`）と精度・速度を維持しています（`v2.2.6` 比 `+136` exact / `+128` norm）。
+          - **3 本立て `mmap` ストレージ**:
+            - `dict.bin`: 不変 RO `mmap`（現行維持）。
+            - `user_dict.bin`（`MKZUDIC1`）: 世代ファイル方式の差し替え式 RO `mmap`（Windows のファイルロック問題を回避しつつホットリロード、CRC32C 検証付き）。
+            - `history.bin`（`MKZHIST1`）: 128 B 固定長ハッシュ（既定 16,384 スロット / 約 2 MiB）の RW `mmap`（`seqlock` によるロックフリー読取・破損ヘッダ退避復旧・GC/リサイズ・既存 `.dat`/`.decay` からの非破壊シード対応）。
+          - **ユーザー辞書・学習履歴の統一スコア再計算 & 負フィードバック**:
+            - `candidate_builder.hpp` のスコア無視強制先頭差し込みを廃止し、Stage 2 後段の統一対数オッズ再計算フック（`S = S_base + Δ_user + Δ_hist`）へ一本化しました（`CnnGbdtV2` / `GruV1` 共通、`S1F_HISTORY_*` 二値特徴量は二重計上防止のため `0.0f` 固定）。
+            - 確定直後の `Ctrl+BackSpace`（`undoLastCommit`）から `recordUndo()` による減衰フィードバックを接続しました。
+            - `config.ini` / `mokz config` に非公開の親子トグル `user_dict_rescore` / `learning_rescore`（既定 `true`、CLI: `--user-dict-rescore <on|off>` / `--learning-rescore <on|off>`）を追加しました（親トグル `false` 時は全遮断、Win32 設定 UI は 3 項目固定を維持）。
+          - **既知事項（`v2.3.1` 以降で対応予定）**:
+            - `applyRerankerV2NodePenalties()` による過罰則（`stage2_test` 300 文で `raw 199` → `penalty 194` の 5 件悪化：`来てください` / `オバマ` / `を背に` / `私でも` / `話をした`）。
+            - `trie200k` + `reranker_v2_trie200k.bin` における `どうしようもない`（`同仕様もない` 優先）、`にこ` の `[に][こ]` 誤分割による候補欠落、および `きるか` 文脈付きランキングの揺れ。
+            - `test_mokz_session` の実モデル回帰 L147（個別実行では 3 件とも通過、連続確定時の `leftContext_` 引き継ぎによる差分）。
           - **更新時の注意点**: `fcitx5-remote -r` ではプロセス内の既存 `mmap` が再オープンされないため、KDE Wayland 等では仮想キーボード切替または再ログインで Fcitx5 を再起動してください。
-          - **補足**: 配布ワークフロー内のベースモデルアーカイブは不変の `v1.0.1` のままです。今後の `v2.3.0` 向け資産として `kenlm_200k_clean.trie.bin` および `distill_hard_train.jsonl`（2,319 クエリ）をローカル保持しています。
-
-          ---
-
-          ### 前回までの主な変更点（v2.2.4）
-
-          - **コア・IPC・サーバー硬化**: `user_history.dat` の上限・コンパクションと `.decay` 書き込みバッチ化、`config.ini` / `user_dict.tsv` 読込失敗時の直前スナップショット維持、リパースポイント保護・アトミック保存強化、未特権接続・セッション枠の分離（Medium+ IL 予約枠確保）、ロガーハンドル常時保持・反復警告レート制限、ファイルロック有限タイムアウト、チャンク読込バッファの 4 KiB 化（`-Wstack-usage=8192` 対応）を実施しました。
-          - **Windows 配布スクリプト硬化**: `Add-Type` コンパイルを廃止してレジストリ `PendingFileRenameOperations` へ直接追記する方式へ置換し、配布ファイル群の管理者専用一時ディレクトリ退避、`explorer.exe` 起動失敗時の High-IL フォールバック廃止、ウィザード起動時の同一対話ユーザー判定、終了コード検査・`$Version` 検証の強化を実施しました。
-          - **Linux Fcitx5 設定導線の整理**: `fcitx5-configtool` の設定導線を「入力メソッド」タブ（`inputmethod/mokz.conf`）へ一本化し、`addon/mokz.conf` 側を `Configurable=False` に変更しました（`getConfigForInputMethod` / `setConfigForInputMethod` 経由で既存 `config.ini` 正本ロジックへ委譲。デスクトップ GUI での実機確認は別途実施推奨）。
-          - **ドキュメント・CI 整備**: `docs/` の現行仕様同期と `README.md` のスリム化、GitHub Actions の 40 桁コミット SHA 固定・`persist-credentials: false`・コンテナイメージ digest 固定・ワークフロー重複設定の整理を行いました。
 
           ---
 
           ### 概要（__TAG__）
 
-          - **完全ローカル・非 LLM 設計**: `llama.cpp` 不要・GPU 不要・外部通信ゼロ。文章生成は行わず、**辞書 + 4-gram KenLM + 品詞連接行列 + 厳選英語辞書 + OOV 限定 BIO Tagger** で候補を生成し、**`CnnGbdtV2`（Bi-CNN + GBDT、126 木 / 69 特徴量）** で並び替えます（`reranker_v2.bin` 不在時は 2 層 INT8 GRU `GruV1` へフォールバック）。
+          - **完全ローカル・非 LLM 設計**: `llama.cpp` 不要・GPU 不要・外部通信ゼロ。文章生成は行わず、**辞書 + 4-gram KenLM（`QUANT_TRIE`）+ 品詞連接行列 + 厳選英語辞書 + OOV 限定 BIO Tagger** で候補を生成し、**`CnnGbdtV2`（Bi-CNN + GBDT、87 木 / 69 特徴量）** で並び替えます（`reranker_v2.bin` 不在時は 2 層 INT8 GRU `GruV1` へフォールバック）。
           - **1 バイナリ・1 コア・正本 `config.ini` 1 枚**: Windows（TSF x64/x86 + `mokz_server.exe`）と Linux（Fcitx5 / IBus）で共通コア `mokz_core` を共有し、テーブル駆動 `MokzSession` で **`mozc`（既定）/ `msime`** を切り替えます。
             - `mozc`: `ε`（`SEGMENT_EDITING`）は `static_assert` で到達不能。`β` / `γ` での `BackSpace` / `Delete` / `Escape` は `α`（読み）へ全戻し。
             - `msime`: `β + BackSpace` は B2 フラット編集（確定前全文を漢字混じりのまま 1 本の入力バッファへ展開し、文節境界を突き抜けて全消し可能・学習非汚染）。`γ + BackSpace` は `ClosePopup -> β`。`Shift+BackSpace` / `Ctrl+BackSpace` / `Escape` / `Delete` in `β` は隔離サブ状態 `ε` を利用。
-          - **設定 CLI（`mokz config`）・設定 UI**: C++20 標準ライブラリのみ・依存ゼロの `mokz config`（対話ウィザード / `--profile` / `--user-dict` / `--learning` / `--show` / `--reset`）を全プラットフォームに同梱。Windows では別プロセスの軽量 Win32 GUI `mokz_settings.exe`（スタートメニュー「Mokz 設定」・通知領域の `mokz_server.exe` トレイアイコンから起動、TSF DLL 非同梱）を提供し、初回ウィザード・互換用途として `configure.bat` / `configure.ps1`（`install.ps1 -NoWizard` 対応）も残置。Linux Fcitx5 では `fcitx5-configtool`（`FCITX_CONFIGURATION`）から同一 `config.ini` を編集可能。
+          - **設定 CLI（`mokz config`）・設定 UI**: C++20 標準ライブラリのみ・依存ゼロの `mokz config`（対話ウィザード / `--profile` / `--user-dict` / `--learning` / `--user-dict-rescore` / `--learning-rescore` / `--show` / `--reset`）を全プラットフォームに同梱。Windows では別プロセスの軽量 Win32 GUI `mokz_settings.exe`（スタートメニュー「Mokz 設定」・通知領域の `mokz_server.exe` トレイアイコンから起動、TSF DLL 非同梱）を提供し、初回ウィザード・互換用途として `configure.bat` / `configure.ps1`（`install.ps1 -NoWizard` 対応）も残置。Linux Fcitx5 では `fcitx5-configtool`（`FCITX_CONFIGURATION`）から同一 `config.ini` を編集可能。
           - **手動ユーザー辞書（`user_dict.tsv`）と非破壊 ON/OFF**: UTF-8 TSV（`読み\t表記\t品詞`、上限 2 MiB / 20,000 件、検証済み Mozc 品詞 ID のみマップ・未検証カテゴリは `1851` フォールバック＋警告）。`user_dict = false` / `learning = false` 時はファイルを削除せずメモリ上の読込・適用（`learning` は書込・パージも）を停止。
           - **ホットリロード**: 変換キーイベントのホットパスでは `stat()` ゼロ。低頻度イベント時（`mokz_server` 1 秒保守タイマー / `CreateSession`、Fcitx5 `activate()`、IBus 初期化 / `focus_in()` / `enable()`）に `mtime`・サイズ変化を検知して再読込（プロファイル切替は未確定入力がないタイミングで適用）。
 
@@ -365,7 +368,7 @@ jobs:
           ### IPC v4・キーバインド変更の注意書き
 
           - **Windows Named Pipe IPC v4**: 候補グリッド列数（`CandidateList::gridCols`）と確定取消 Undo 要求（`UndoCommitRequest` / `canUndoLastCommit`）を追加した **IPC v4** を使用します。旧バージョン（IPC v1〜v3）から更新した際は、起動中アプリへ新 DLL を反映するため**アプリの再起動または再サインインが必須**です（混在時は `version_mismatch` で安全切断されます）。
-          - **確定取消 Undo（`Ctrl+BackSpace`）**: `mozc` / `msime` 共通で `IDLE` かつ直前確定が有効なときのみ `Ctrl+BackSpace` で直前確定をテキスト復元します（周囲テキストの完全一致・非読み取り専用・選択なしを確認して安全削除。別入力 / フォーカス喪失 / リセットで無効化、テキスト復元のみ）。
+          - **確定取消 Undo（`Ctrl+BackSpace`）**: `mozc` / `msime` 共通で `IDLE` かつ直前確定が有効なときのみ `Ctrl+BackSpace` で直前確定をテキスト復元し、`recordUndo()` で負のフィードバックを記録します（周囲テキストの完全一致・非読み取り専用・選択なしを確認して安全削除。別入力 / フォーカス喪失 / リセットで無効化）。
           - **`commit_on_segment_move = true`（`config.ini`）**: `β` および `γ`（1 列時）で左文節を確定しつつ次文節へ移動し、複数列グリッド表示中（`gridCols >= 2`）は離脱までグリッド内列移動を継続します。
           - **履歴削除キー**: 旧 `Shift+BackSpace` / `Shift+Delete` から、**`γ` / `η` 限定の `Ctrl+D` / `Ctrl+Delete`** へ変更しています（`learning = false` 時は no-op）。
           - **Windows TSF の `Ctrl+*` 転送**: `OFF` 時は IPC 0 回で透過。`IDLE` 時は `lastCommit` 有効時の `Ctrl+BackSpace` のみ転送し、変換中のみ 9 キー（`Ctrl+Z/N/Enter/BS/←/→/↓/D/Delete`、`Ctrl+Shift/Alt/Win` 併用は除外）を転送します。
@@ -374,9 +377,9 @@ jobs:
 
           ### アセット構成
 
-          - **リポジトリ同梱 v2 アセット合計**: `en_dict.bin`（495,168 B / 483.6 KiB）+ `bio_tagger.bin`（55,744 B / 54.4 KiB）+ `reranker_v2.bin`（193,024 B / 188.5 KiB）= **743,936 B（726.5 KiB）**
-          - **ベース辞書 3 点**: `dict.bin` / `kenlm.binary` / `reranker.bin` はベース配布（`v1.0.1`、SHA-256 検証付き）から取得して同梱しています。
-          - **ベンチマーク**: レイテンシ・常駐メモリ（RSS）は実モデル配置下で `mokz_bench.exe` 等を用いて計測してください（旧テンプレートの未再計測ベンチ値は削除済み）。
+          - **リポジトリ同梱 v2 アセット合計**: `en_dict.bin`（495,168 B / 483.6 KiB）+ `bio_tagger.bin`（55,744 B / 54.4 KiB）+ `reranker_v2.bin`（178,560 B / 174.4 KiB）= **729,472 B（712.4 KiB）**
+          - **ベースモデル 3 点（`mokz-models-v2.3.0.tar.gz`、SHA-256 検証付き）**: `dict.bin`（61,192,960 B）/ `kenlm.binary`（46,689,350 B）/ `reranker.bin`（513,088 B）。
+          - **ベンチマーク**: `kwdlc_clean_all`（15,795 文）で Top-1 exact `36.14%`（5,708）/ Top-1 norm `40.77%`（6,440）、mean `0.520 ms`（p50 `0.492 ms` / p95 `0.958 ms`）。
 
           ---
 
