@@ -1,6 +1,6 @@
 # Maintainer: Kuwafu <https://github.com/kuwafu>
 pkgname=fcitx5-mokz-bin
-pkgver=2.3.0
+pkgver=2.3.1
 pkgrel=1
 pkgdesc="Japanese IME addon for Fcitx5 with fast Viterbi search, MARISA-trie dictionary, and neural reranker (prebuilt x86_64 binary)"
 arch=('x86_64')

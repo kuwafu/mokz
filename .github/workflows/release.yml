@@ -320,6 +320,8 @@ jobs:
           set -euo pipefail
 
           cat > release-notes.md <<'EOF'
+          > **Windows 版をご利用の方へ**: `mokz-v__VERSION__-windows-x64.zip` をダウンロードし、展開後に `install.bat` を実行してください（`mokz-models-v2.3.0.tar.gz` は同梱済みのため個別ダウンロード不要です）。
+
           ### ダウンロード一覧 (__TAG__)
 
           | 対象環境 | ダウンロードファイル | 内容 |
@@ -334,21 +336,24 @@ jobs:
 
           ### 主な変更点（__TAG__）
 
-          - **モデル再学習・更新（`trie200k` ベース）**:
-            - `dict.bin`（`d_v226_drop_web_auto`、`61,192,960 B`）、`kenlm.binary`（`kenlm_200k_clean.trie.bin`、`46,689,350 B`）、再学習済み `reranker_v2.bin`（`87` 木、`178,560 B`）へ更新し、query-only KenLM（LGPL-2.1+）を `third_party/kenlm/` へ同梱して `MOKZ_ENABLE_KENLM_TRIE=ON` を既定化しました。
-            - `kwdlc_clean_all`（15,795 文・空履歴/空ユーザー辞書）で Top-1 exact `36.14%`（`5,708`）/ Top-1 norm `40.77%`（`6,440`）/ Miss@16 `8,297`、平均レイテンシ `~0.52 ms`（p50 `0.492 ms` / p95 `0.958 ms`）と精度・速度を維持しています（`v2.2.6` 比 `+136` exact / `+128` norm）。
-          - **3 本立て `mmap` ストレージ**:
-            - `dict.bin`: 不変 RO `mmap`（現行維持）。
-            - `user_dict.bin`（`MKZUDIC1`）: 世代ファイル方式の差し替え式 RO `mmap`（Windows のファイルロック問題を回避しつつホットリロード、CRC32C 検証付き）。
-            - `history.bin`（`MKZHIST1`）: 128 B 固定長ハッシュ（既定 16,384 スロット / 約 2 MiB）の RW `mmap`（`seqlock` によるロックフリー読取・破損ヘッダ退避復旧・GC/リサイズ・既存 `.dat`/`.decay` からの非破壊シード対応）。
-          - **ユーザー辞書・学習履歴の統一スコア再計算 & 負フィードバック**:
-            - `candidate_builder.hpp` のスコア無視強制先頭差し込みを廃止し、Stage 2 後段の統一対数オッズ再計算フック（`S = S_base + Δ_user + Δ_hist`）へ一本化しました（`CnnGbdtV2` / `GruV1` 共通、`S1F_HISTORY_*` 二値特徴量は二重計上防止のため `0.0f` 固定）。
-            - 確定直後の `Ctrl+BackSpace`（`undoLastCommit`）から `recordUndo()` による減衰フィードバックを接続しました。
-            - `config.ini` / `mokz config` に非公開の親子トグル `user_dict_rescore` / `learning_rescore`（既定 `true`、CLI: `--user-dict-rescore <on|off>` / `--learning-rescore <on|off>`）を追加しました（親トグル `false` 時は全遮断、Win32 設定 UI は 3 項目固定を維持）。
-          - **既知事項（`v2.3.1` 以降で対応予定）**:
-            - `applyRerankerV2NodePenalties()` による過罰則（`stage2_test` 300 文で `raw 199` → `penalty 194` の 5 件悪化：`来てください` / `オバマ` / `を背に` / `私でも` / `話をした`）。
-            - `trie200k` + `reranker_v2_trie200k.bin` における `どうしようもない`（`同仕様もない` 優先）、`にこ` の `[に][こ]` 誤分割による候補欠落、および `きるか` 文脈付きランキングの揺れ。
-            - `test_mokz_session` の実モデル回帰 L147（個別実行では 3 件とも通過、連続確定時の `leftContext_` 引き継ぎによる差分）。
+          - **過罰則緩和・短カタカナ閾値調整・助数詞数字ガード修正（`v2.3.1`）**:
+            - `applyRerankerV2NodePenalties()` の構造ガード適用範囲を読み 3 文字以下の短文単発入力に限定し、4 文字以上の文節・文での二重罰則を解消しました（`GruV1` 正規化係数は `unified_rescore_cost_scale` へ分離）。
+            - `short_katakana_mid_cost_threshold` を `6500 → 7500` に調整し、`らぐ` → `ラグ`（1 位）と `tanaka` → `田中` を両立させました。
+            - 助数詞直前のかな由来アラビア数字（例: `2個`）に対する `gpen=4200` を免除しました。
+            - `stage2_test`（300 文）で exact `194 → 199`（`66.33%` / `GruV1` `198` 超え）、`kwdlc_clean_all`（15,795 文）で exact `5,708 → 5,829`（`+121`、`36.90%`）・norm `6,440 → 6,595`（`+155`、`41.75%`）・Miss@16 `8,297 → 8,266`（`-31`）、平均レイテンシ `~0.51 ms`（p50 `0.479 ms` / p95 `0.934 ms`）へ改善しました。
+          - **`にこ` 2 文節誤分割時の `二個` / `2個` 候補救済（`CandidateBuilder`）**:
+            - `extractSingleBunsetsu()` で数詞＋助数詞（`isMozcNumeralPos` → `isMozcCounterPos`）の単一文節結合を許可しました。
+            - `collectAltBoundaryCandidates()` の先頭結合時（`[に][こ]` → `にこ` 等）に `numeral+counter` パスおよび 2 文節完全一致トークン（`二個` 等）を補完し、`にこ` 候補上位に `2個` / `二個` が確実に出るよう修正しました。
+          - **Win32 設定 UI に統一再計算子トグルを追加**:
+            - `mokz_settings.exe` の「ユーザー辞書」「自動学習」チェックボックス直下に、それぞれ `user_dict_rescore` / `learning_rescore`（親 OFF 時は非破壊グレーアウト）を追加しました。
+          - **テスト独立化**:
+            - `test_mokz_session` の `sakika?` / `aruna.` / `jana.` 回帰ケースを新規セッションで独立化しました。
+          - **モデル構成（`v2.3.0` 据え置き）**:
+            - `mokz-models-v2.3.0.tar.gz`（`d_v226_drop_web_auto` + `kenlm_200k_clean.trie.bin` + `reranker.bin`）および同梱 `reranker_v2.bin`（`87` 木、`178,560 B`）は `v2.3.0` から据え置きです。
+          - **既知事項（`v2.4.0` 以降の辞書・再学習サイクルで対応予定）**:
+            - `どうしようもない`（Mozc 由来 `同仕様(どうしよう)` による誤変換）
+            - `きるか`（文脈付き `着るか` 逆転）
+            - `いいんだな`（`BOS->形容詞` 連接差・口語学習データ不足による `委員だな` 優先）
           - **更新時の注意点**: `fcitx5-remote -r` ではプロセス内の既存 `mmap` が再オープンされないため、KDE Wayland 等では仮想キーボード切替または再ログインで Fcitx5 を再起動してください。
 
           ---
@@ -379,7 +384,7 @@ jobs:
 
           - **リポジトリ同梱 v2 アセット合計**: `en_dict.bin`（495,168 B / 483.6 KiB）+ `bio_tagger.bin`（55,744 B / 54.4 KiB）+ `reranker_v2.bin`（178,560 B / 174.4 KiB）= **729,472 B（712.4 KiB）**
           - **ベースモデル 3 点（`mokz-models-v2.3.0.tar.gz`、SHA-256 検証付き）**: `dict.bin`（61,192,960 B）/ `kenlm.binary`（46,689,350 B）/ `reranker.bin`（513,088 B）。
-          - **ベンチマーク**: `kwdlc_clean_all`（15,795 文）で Top-1 exact `36.14%`（5,708）/ Top-1 norm `40.77%`（6,440）、mean `0.520 ms`（p50 `0.492 ms` / p95 `0.958 ms`）。
+          - **ベンチマーク**: `kwdlc_clean_all`（15,795 文）で Top-1 exact `36.90%`（5,829）/ Top-1 norm `41.75%`（6,595）、mean `0.506 ms`（p50 `0.479 ms` / p95 `0.934 ms`）。`stage2_test`（300 文）で exact `66.33%`（199/300）。
 
           ---
 

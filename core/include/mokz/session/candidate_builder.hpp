@@ -155,6 +155,31 @@ public:
             return false;
         };
 
+        auto isNumeralCounterSegPair = [&](const hp_ime::WordSegment& prev,
+                                           const hp_ime::WordSegment& cur) -> bool {
+            return hp_ime::isMozcNumeralPos(prev.right_pos_id, cfg) &&
+                   hp_ime::isMozcCounterPos(cur.left_pos_id, cfg);
+        };
+
+        auto isNumeralCounterPath = [&](const std::vector<hp_ime::WordSegment>& segs,
+                                        int expectedLen) -> bool {
+            if (segs.empty() || expectedLen <= 0) return false;
+            int covered = 0;
+            bool hasPair = false;
+            for (size_t idx = 0; idx < segs.size(); ++idx) {
+                if (segs[idx].start_char != covered) return false;
+                covered += segs[idx].char_length;
+                if (idx > 0u && isNumeralCounterSegPair(segs[idx - 1u], segs[idx])) {
+                    hasPair = true;
+                }
+            }
+            if (covered != expectedLen) return false;
+            if (hasPair) return true;
+            return segs.size() == 1u &&
+                   hp_ime::isMozcNumeralPos(segs[0].left_pos_id, cfg) &&
+                   hp_ime::isMozcCounterPos(segs[0].right_pos_id, cfg);
+        };
+
         auto extractSingleBunsetsu = [&](const std::vector<hp_ime::WordSegment>& segs,
                                          int expectedLen,
                                          std::string& outWord) -> bool {
@@ -163,6 +188,7 @@ public:
             int covered = 0;
             int bunsetsuCount = 0;
             POS prevPos = POS_NOUN;
+            uint16_t prevRightPos = 0u;
             for (const auto& s : segs) {
                 if (s.start_char != covered) return false;
                 const int sEnd = s.start_char + s.char_length;
@@ -175,8 +201,12 @@ public:
                     bunsetsuCount = 1;
                     prevPos = pos;
                 } else {
+                    const bool isNumCounter =
+                        hp_ime::isMozcNumeralPos(prevRightPos, cfg) &&
+                        hp_ime::isMozcCounterPos(s.left_pos_id, cfg);
                     const bool merges =
                         isFunc ||
+                        isNumCounter ||
                         (prevPos == POS_PREFIX) ||
                         (prevPos == POS_VERB && pos == POS_AUX);
                     if (!merges) {
@@ -189,6 +219,7 @@ public:
                 }
                 outWord += surf;
                 covered = sEnd;
+                prevRightPos = s.right_pos_id;
             }
             return covered == expectedLen && bunsetsuCount == 1 && !outWord.empty();
         };
@@ -325,16 +356,65 @@ public:
             }
 
             const size_t nPaths = std::min(preCosts.size(), preSegLists.size());
+            const bool isMergeToNextEnd =
+                (focusedSegmentIndex == 0 && altEnd == nextSegEnd && nextSegEnd > origEnd);
+            bool pickedBest = false;
+            bool pickedNumCounter = false;
+            int32_t lastPickedDelta = 0;
             for (size_t k = 0; k < nPaths; ++k) {
                 const int32_t delta = (preCosts[k] + suffixCost) - baseCost;
-                if (delta > cfg.alt_seg_max_cost_delta) continue;
-                std::string altWord;
-                if (!extractSingleBunsetsu(preSegLists[k], altLen, altWord)) {
-                    continue;
+                const bool isNumCounter =
+                    isMergeToNextEnd && isNumeralCounterPath(preSegLists[k], altLen);
+                if (!pickedBest) {
+                    if (delta > cfg.alt_seg_max_cost_delta) continue;
+                    std::string altWord;
+                    if (!extractSingleBunsetsu(preSegLists[k], altLen, altWord)) {
+                        continue;
+                    }
+                    if (altWord == activeSeg.word) continue;
+                    discovered.push_back(AltBoundaryCandidate{std::move(altWord), altLen, delta});
+                    pickedBest = true;
+                    lastPickedDelta = delta;
+                    if (isNumCounter) {
+                        pickedNumCounter = true;
+                    }
+                    if (!isMergeToNextEnd || pickedNumCounter) {
+                        break; // この altEnd における最良パスを採用（先頭結合時のみ数詞＋助数詞を 1 件補完）
+                    }
+                } else if (!pickedNumCounter && isNumCounter) {
+                    std::string altWord;
+                    if (!extractSingleBunsetsu(preSegLists[k], altLen, altWord)) {
+                        continue;
+                    }
+                    if (altWord == activeSeg.word) continue;
+                    const int32_t ncDelta =
+                        (delta <= cfg.alt_seg_max_cost_delta)
+                            ? delta
+                            : std::max<int32_t>(lastPickedDelta + 1, cfg.alt_seg_max_cost_delta);
+                    discovered.push_back(AltBoundaryCandidate{std::move(altWord), altLen, ncDelta});
+                    pickedNumCounter = true;
+                    lastPickedDelta = ncDelta;
+                    break;
                 }
-                if (altWord == activeSeg.word) continue;
-                discovered.push_back(AltBoundaryCandidate{std::move(altWord), altLen, delta});
-                break; // この altEnd における最良パスを採用
+            }
+
+            // v2.3.1: 2 文節誤分割（例: [に][こ]）で先頭結合候補が拾えた場合、
+            //         完全一致トークンの数詞＋助数詞語（例: 二個）も補完する
+            if (isMergeToNextEnd && currentSegments.size() == 2u &&
+                altLen >= 2 && altLen <= 4 && (pickedBest || pickedNumCounter)) {
+                std::vector<hp_ime::ExactTokenEntry> exactEntries;
+                runtime.stage1().exactLookupTokens(
+                    prefixYomi, 8, exactEntries, hp_ime::kNormalNodePenaltyOptions);
+                for (const auto& entry : exactEntries) {
+                    if (entry.surface.empty() || entry.surface == activeSeg.word) continue;
+                    if (hp_ime::isMozcNumeralPos(entry.left_pos_id, cfg) &&
+                        hp_ime::isMozcCounterPos(entry.right_pos_id, cfg)) {
+                        const int32_t exactDelta = std::max<int32_t>(
+                            lastPickedDelta + 1, cfg.alt_seg_max_cost_delta);
+                        discovered.push_back(AltBoundaryCandidate{entry.surface, altLen, exactDelta});
+                        break;
+                    }
+                }
             }
         }
 
