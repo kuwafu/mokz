@@ -17,7 +17,7 @@ permissions:
   contents: read
 
 env:
-  MODEL_ARCHIVE_URL: "https://github.com/kuwafu/mokz/releases/download/models-v2.3.0/mokz-models-v2.3.0.tar.gz"
+  MODEL_ARCHIVE_URL: "https://github.com/kuwafu/mokz/releases/download/v2.3.0/mokz-models-v2.3.0.tar.gz"
   MODEL_ARCHIVE_SHA256: "ba291ecf5ee827eea42a449c1b5a2692fa7193d762f63ec16b00d205e7c912e6"
 
 defaults:
