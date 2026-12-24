@@ -1,11 +1,12 @@
 # Mokz
 
 C++20 製の完全ローカル日本語 IME です（**非 LLM・GPU 不要・外部通信ゼロ**）。
-文章生成ではなく、辞書 + 多層 LM + 軽量識別モデルで変換します。
+文章生成ではなく、辞書 + 多層 LM + 軽量識別モデル（候補の生成と並び替えの 2 段階構成）で変換します。
 単一コア（`mokz_core`）を **Windows 10/11（TSF）** と **Linux（Fcitx5 / IBus）** で共有します。
+
 ## 多層 LM 変換パイプライン
 
-LLM による文章生成は行わず、以下の 2 段ハイブリッド構成で変換します。
+LLM による文章生成は行わず、**候補の生成**と**並び替え**の 2 段階（ハイブリッド構成）で変換します。
 
 ![Mokz 多層 LM 変換パイプライン](docs/pipeline.svg)
 
@@ -32,13 +33,13 @@ LLM による文章生成は行わず、以下の 2 段ハイブリッド構成�
   - `kenlm.binary`（`kenlm_200k_clean.trie.bin` / `46,689,350 B`、query-only KenLM を既定 `ON` で同梱）・`reranker_v2.bin`（87 木 / `178,560 B`）
   - `kwdlc_clean_all`（15,795 文・空履歴/空ユーザー辞書）: Top-1 exact `36.14%`（`5,708`）/ Top-1 norm `40.77%`（`6,440`）/ Miss@16 `8,297`、mean `0.520 ms`（p50 `0.492 ms` / p95 `0.958 ms`）
 - **Windows IPC**: `mokz_tsf_x64.dll` / `mokz_tsf_x86.dll` と `mokz_server.exe` を Named Pipe IPC v4 で分離。
-- **非公開の詳細トグル（`config.ini` / `mokz config`）**: 親トグル `user_dict` / `learning` 配下に `user_dict_rescore` / `learning_rescore`（既定 `true`）を備え、再算出のみ個別に無効化できます（親が `false` の場合は全遮断、Win32 設定 UI には非表示）。
+- **非公開の詳細トグル（`config.ini` / `mokz config`）**: 親トグル `user_dict` / `learning` 配下に `user_dict_rescore` / `learning_rescore`（既定 `true`）を備え、再算出のみ個別に無効化できます（例: `mokz config --user-dict-rescore off` / `mokz config --learning-rescore off`。親が `false` の場合は全遮断、Win32 設定 UI には非表示）。
 
 </details>
 
 ## インストール
 
-[GitHub Releases](https://github.com/kuwafu/mokz/releases) から対象環境の配布物を取得します。
+[GitHub Releases](https://github.com/kuwafu/mokz/releases) から対象環境の配布物を取得します（以下の `<VERSION>` はダウンロードしたファイル名に合わせて置き換えてください）。
 
 | 対象環境 | 配布ファイル |
 | --- | --- |
@@ -50,7 +51,7 @@ LLM による文章生成は行わず、以下の 2 段ハイブリッド構成�
 ### Windows 10 / 11 (x64)
 
 1. ZIP を**すべて展開**し、直下の `install.bat` を実行します（UAC で「はい」）。
-2. `Win + Space` で **Mokz Japanese IME** を選択します（更新前から起動中のアプリは再起動または再サインイン）。
+2. `Win + Space` で **Mokz Japanese IME** を選択します（更新前から起動中のアプリは反映のため再起動または再サインイン）。
 3. アンインストールは `uninstall.bat` を実行します（ユーザーデータは保持されます）。
 
 ### Linux
@@ -66,16 +67,16 @@ LLM による文章生成は行わず、以下の 2 段ハイブリッド構成�
 設定・ユーザー辞書の変更は再インストール不要で反映されます。
 
 - **Windows**: 通知領域の Mokz アイコン（ダブルクリック／右クリック）、スタートメニュー「Mokz 設定」、または `C:\Program Files\Mokz\mokz_settings.exe` / `mokz.exe config`（互換・初回ウィザード用の `configure.bat` / `configure.ps1` も同梱）。
-- **Linux**: `mokz config`（例: `mokz config --show` / `mokz config --profile msime` / `mokz config --user-dict-rescore off` / `mokz config --learning-rescore off`）。
+- **Linux**: `mokz config`（例: `mokz config --show` / `mokz config --profile msime`）。
 
-| OS | `config.ini` | `user_dict.tsv`・学習履歴 |
+| OS | `config.ini` | ユーザー辞書・学習履歴の保存先（`user_dict.tsv` 等） |
 | --- | --- | --- |
 | Windows | `%LOCALAPPDATA%\Mokz\config.ini` | `%LOCALAPPDATA%\Mokz\` |
 | Linux | `${XDG_CONFIG_HOME:-$HOME/.config}/mokz/config.ini` | `$HOME/.local/share/fcitx5/mokz/` |
 
 ## ビルド
 
-ベース辞書 3 点（`dict.bin` / `kenlm.binary` / `reranker.bin`）はリポジトリ未同梱で、リリース配布物または `mokz-models-v2.3.0.tar.gz`（GitHub Release アセット）由来です。`MOKZ_ENABLE_KENLM_TRIE` は既定 `ON`（`third_party/kenlm/` の query-only ソースを静的リンク）です。
+辞書・言語モデル（`mokz-models-v2.3.0.tar.gz`）はビルド時または配布物から別途取得します。リポジトリ未同梱のベースモデル 3 点は `dict.bin` / `kenlm.binary` / `reranker.bin` です（`MOKZ_ENABLE_KENLM_TRIE` は既定 `ON` で、`third_party/kenlm/` の query-only ソースを静的リンクします）。
 
 ### Linux
 
