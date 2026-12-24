@@ -1,3 +1,5 @@
+#include "mokz/config/mokz_config.hpp"
+#include "mokz/engine_runtime.hpp"
 #include "mokz/storage/history_bin.hpp"
 #include "mokz/storage/history_manager.hpp"
 #include "mokz/storage/user_dict.hpp"
@@ -335,6 +337,228 @@ void testHistoryBinGcAndLegacySeed() {
     }
 }
 
+void testConfigChildTogglesParseAndUpdate() {
+    TempDirGuard tmp("cfg_child");
+    const fs::path cfgPath = tmp.dir / "config.ini";
+
+    // 1. 既定値とテンプレート往復
+    const mokz::MokzConfig defaults{};
+    EXPECT_TRUE(defaults.userDictRescore);
+    EXPECT_TRUE(defaults.learningRescore);
+    const std::string formatted = mokz::formatDefaultConfigFile(defaults);
+    const auto roundTrip = mokz::parseConfigText(formatted, cfgPath);
+    EXPECT_TRUE(roundTrip.warnings.empty());
+    EXPECT_EQ(roundTrip.config, defaults);
+    EXPECT_TRUE(formatted.find("user_dict_rescore = true") != std::string::npos);
+    EXPECT_TRUE(formatted.find("learning_rescore = true") != std::string::npos);
+
+    // 2. BOM / CRLF / コメント / 大文字小文字混在
+    const std::string mixedText =
+        "\xEF\xBB\xBF"
+        "profile = mozc\r\n"
+        "user_dict = true\r\n"
+        "User_Dict_Rescore = FALSE # disable user rescore\r\n"
+        "learning = true\r\n"
+        "LEARNING_RESCORE = FaLsE ; disable hist rescore\r\n";
+    const auto parsed = mokz::parseConfigText(mixedText, cfgPath);
+    EXPECT_TRUE(parsed.warnings.empty());
+    EXPECT_TRUE(parsed.config.userDict);
+    EXPECT_FALSE(parsed.config.userDictRescore);
+    EXPECT_TRUE(parsed.config.learning);
+    EXPECT_FALSE(parsed.config.learningRescore);
+
+    // 3. 異常値は true へフォールバック + 警告 1 行ずつ
+    const std::string badText =
+        "user_dict_rescore = on\n"
+        "learning_rescore = 0\n";
+    const auto bad = mokz::parseConfigText(badText, cfgPath);
+    EXPECT_TRUE(bad.config.userDictRescore);
+    EXPECT_TRUE(bad.config.learningRescore);
+    EXPECT_EQ(bad.warnings.size(), size_t{2u});
+
+    // 4. ファイル未存在時の patch 生成 & 既存ファイル更新時のコメント・他キー保持
+    mokz::ConfigPatch createPatch;
+    createPatch.userDictRescore = false;
+    std::string err;
+    EXPECT_TRUE(mokz::updateConfigFileAtomically(cfgPath, createPatch, &err));
+    const auto createdLoaded = mokz::loadConfigFile(cfgPath);
+    EXPECT_TRUE(createdLoaded.warnings.empty());
+    EXPECT_FALSE(createdLoaded.config.userDictRescore);
+    EXPECT_TRUE(createdLoaded.config.learningRescore);
+
+    {
+        std::ofstream ofs(cfgPath, std::ios::binary | std::ios::trunc);
+        ofs << "# keep header\n"
+            << "profile = msime\n"
+            << "user_dict = true\n"
+            << "user_dict_rescore = true # child comment\n"
+            << "learning = true\n"
+            << "learning_rescore = false\n"
+            << "commit_on_segment_move = true\n";
+    }
+    mokz::ConfigPatch parentOnly;
+    parentOnly.userDict = false;
+    EXPECT_TRUE(mokz::updateConfigFileAtomically(cfgPath, parentOnly, &err));
+    const auto afterParent = mokz::loadConfigFile(cfgPath);
+    EXPECT_FALSE(afterParent.config.userDict);
+    EXPECT_TRUE(afterParent.config.userDictRescore);
+    EXPECT_FALSE(afterParent.config.learningRescore);
+    EXPECT_TRUE(afterParent.config.commitOnSegmentMove);
+
+    std::ifstream ifs(cfgPath, std::ios::binary);
+    const std::string raw((std::istreambuf_iterator<char>(ifs)),
+                          std::istreambuf_iterator<char>());
+    EXPECT_TRUE(raw.find("# keep header") != std::string::npos);
+    EXPECT_TRUE(raw.find("# child comment") != std::string::npos);
+}
+
+void writeFileBumpTime(const fs::path& path, const std::string& content, int bumpSeconds) {
+    {
+        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+        ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+    }
+    std::error_code ec;
+    const auto now = fs::last_write_time(path, ec);
+    if (!ec) {
+        fs::last_write_time(path, now + std::chrono::seconds(bumpSeconds), ec);
+    }
+}
+
+void testParentChildToggleTruthTableAndHotReload() {
+    TempDirGuard tmp("cfg_matrix");
+    const fs::path userDir = tmp.dir / "user";
+    const fs::path cfgPath = tmp.dir / "config.ini";
+    const fs::path tsvPath = userDir / "user_dict.tsv";
+    fs::create_directories(userDir);
+
+    // 事前シード: user_dict.tsv と history.bin
+    {
+        std::ofstream ofs(tsvPath);
+        ofs << "もくず\tMokz\t名詞\n";
+    }
+    {
+        mokz::HistoryManager seed;
+        seed.initFromDirectory(userDir);
+        seed.recordCommit("かんじ", "漢字");
+        seed.save();
+    }
+
+    // 1. 4x2 真理値表（親 false 時は子値に関わらず全遮断、親 true + 子 false は子のみ false 伝播）
+    {
+        mokz::EngineRuntime rt;
+        rt.initHistoryOnly(userDir);
+        EXPECT_TRUE(rt.loadUserDictFile(tsvPath).empty());
+
+        const bool boolVals[2] = {false, true};
+        for (bool parent : boolVals) {
+            for (bool child : boolVals) {
+                mokz::MokzConfig cfg;
+                cfg.userDict        = parent;
+                cfg.userDictRescore = child;
+                cfg.learning        = parent;
+                cfg.learningRescore = child;
+                rt.applyConfig(cfg);
+
+                EXPECT_EQ(rt.userDictEnabled(), parent);
+                EXPECT_EQ(rt.userDictRescoreEnabled(), child);
+                EXPECT_EQ(rt.effectiveUserDictRescore(), parent && child);
+
+                EXPECT_EQ(rt.learningEnabled(), parent);
+                EXPECT_EQ(rt.learningRescoreEnabled(), child);
+                EXPECT_EQ(rt.effectiveLearningRescore(), parent && child);
+
+                if (!parent) {
+                    EXPECT_TRUE(rt.userDict().mappedSnapshot() == nullptr);
+                    EXPECT_FALSE(rt.history().lookupHistoryBin("かんじ", "漢字").found);
+                } else {
+                    EXPECT_TRUE(rt.userDict().mappedSnapshot() != nullptr);
+                    EXPECT_TRUE(rt.history().lookupHistoryBin("かんじ", "漢字").found);
+                }
+            }
+        }
+
+        // 個別 setter も atomic / config 双方を更新すること
+        rt.applyConfig(mokz::MokzConfig{});
+        rt.setUserDictRescoreEnabled(false);
+        rt.setLearningRescoreEnabled(false);
+        EXPECT_FALSE(rt.userDictRescoreEnabled());
+        EXPECT_FALSE(rt.learningRescoreEnabled());
+        EXPECT_FALSE(rt.effectiveUserDictRescore());
+        EXPECT_FALSE(rt.effectiveLearningRescore());
+        EXPECT_FALSE(rt.config().userDictRescore);
+        EXPECT_FALSE(rt.config().learningRescore);
+        // 既存互換: formatConfigSummary() は 3 項目固定を維持
+        EXPECT_EQ(rt.formatConfigSummary(),
+                  std::string("profile=mozc user_dict=true learning=true"));
+        EXPECT_TRUE(rt.formatDetailedConfigSummary().find("user_dict_rescore=false") !=
+                    std::string::npos);
+        EXPECT_TRUE(rt.formatDetailedConfigSummary().find("learning_rescore=false") !=
+                    std::string::npos);
+    }
+
+    // 2. ホットリロード伝播（mtime / size 変化検知）
+    {
+        writeFileBumpTime(
+            cfgPath,
+            "profile = mozc\n"
+            "user_dict = true\n"
+            "user_dict_rescore = true\n"
+            "learning = true\n"
+            "learning_rescore = true\n",
+            1);
+
+        mokz::EngineRuntime rt;
+        EXPECT_TRUE(rt.loadAndApplyConfigFile(cfgPath).empty());
+        rt.initHistoryOnly(userDir);
+        EXPECT_TRUE(rt.loadUserDictFile(tsvPath).empty());
+        EXPECT_TRUE(rt.effectiveUserDictRescore());
+        EXPECT_TRUE(rt.effectiveLearningRescore());
+
+        // 親 true のまま子のみ false へホットリロード
+        writeFileBumpTime(
+            cfgPath,
+            "profile = mozc\n"
+            "user_dict = true\n"
+            "user_dict_rescore = false\n"
+            "learning = true\n"
+            "learning_rescore = false\n",
+            3);
+        const auto rel1 = rt.reloadConfigAndUserDictIfChanged();
+        EXPECT_TRUE(rel1.configChanged);
+        EXPECT_TRUE(rel1.warnings.empty());
+        EXPECT_TRUE(rt.userDictEnabled());
+        EXPECT_FALSE(rt.userDictRescoreEnabled());
+        EXPECT_FALSE(rt.effectiveUserDictRescore());
+        EXPECT_TRUE(rt.learningEnabled());
+        EXPECT_FALSE(rt.learningRescoreEnabled());
+        EXPECT_FALSE(rt.effectiveLearningRescore());
+        EXPECT_EQ(rt.formatConfigSummary(),
+                  std::string("profile=mozc user_dict=true learning=true"));
+        EXPECT_TRUE(rt.userDict().mappedSnapshot() != nullptr);
+        EXPECT_TRUE(rt.history().lookupHistoryBin("かんじ", "漢字").found);
+
+        // 親 false / 子 true へホットリロード -> 実効値は false かつ参照遮断
+        writeFileBumpTime(
+            cfgPath,
+            "profile = mozc\n"
+            "user_dict = false\n"
+            "user_dict_rescore = true\n"
+            "learning = false\n"
+            "learning_rescore = true\n",
+            5);
+        const auto rel2 = rt.reloadConfigAndUserDictIfChanged();
+        EXPECT_TRUE(rel2.configChanged);
+        EXPECT_FALSE(rt.userDictEnabled());
+        EXPECT_TRUE(rt.userDictRescoreEnabled());
+        EXPECT_FALSE(rt.effectiveUserDictRescore());
+        EXPECT_FALSE(rt.learningEnabled());
+        EXPECT_TRUE(rt.learningRescoreEnabled());
+        EXPECT_FALSE(rt.effectiveLearningRescore());
+        EXPECT_TRUE(rt.userDict().mappedSnapshot() == nullptr);
+        EXPECT_FALSE(rt.history().lookupHistoryBin("かんじ", "漢字").found);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -342,6 +566,8 @@ int main() {
     testUserDictCompilesMappedBinary();
     testHistoryBinCoreUndoSeqlockAndRecovery();
     testHistoryBinGcAndLegacySeed();
+    testConfigChildTogglesParseAndUpdate();
+    testParentChildToggleTruthTableAndHotReload();
 
     if (gFailures != 0) {
         std::cerr << "FAILURES=" << gFailures << "\n";

@@ -110,6 +110,8 @@ void EngineRuntime::applyConfig(const MokzConfig& config) {
     config_ = config;
     profileAtomic_.store(static_cast<uint8_t>(config_.profile), std::memory_order_release);
     userDictEnabled_.store(config_.userDict, std::memory_order_release);
+    userDictRescoreEnabled_.store(config_.userDictRescore, std::memory_order_release);
+    learningRescoreEnabled_.store(config_.learningRescore, std::memory_order_release);
     userDict_.setEnabled(config_.userDict);
     history_.setLearningEnabled(config_.learning);
 }
@@ -132,6 +134,23 @@ std::string EngineRuntime::formatConfigSummary() const {
     return out;
 }
 
+std::string EngineRuntime::formatDetailedConfigSummary() const {
+    const MokzConfig cfg = config();
+    std::string out;
+    out.reserve(128);
+    out += "profile=";
+    out += toString(cfg.profile);
+    out += " user_dict=";
+    out += toBoolString(cfg.userDict);
+    out += " user_dict_rescore=";
+    out += toBoolString(cfg.userDictRescore);
+    out += " learning=";
+    out += toBoolString(cfg.learning);
+    out += " learning_rescore=";
+    out += toBoolString(cfg.learningRescore);
+    return out;
+}
+
 std::vector<std::string> EngineRuntime::loadAndApplyConfigFile(
     const std::filesystem::path& configPath) {
     std::lock_guard<std::mutex> lock(configMutex_);
@@ -150,6 +169,8 @@ std::vector<std::string> EngineRuntime::loadAndApplyConfigFile(
     config_ = loaded.config;
     profileAtomic_.store(static_cast<uint8_t>(config_.profile), std::memory_order_release);
     userDictEnabled_.store(config_.userDict, std::memory_order_release);
+    userDictRescoreEnabled_.store(config_.userDictRescore, std::memory_order_release);
+    learningRescoreEnabled_.store(config_.learningRescore, std::memory_order_release);
     userDict_.setEnabledNoLoad(config_.userDict);
     if (!config_.userDict) {
         lastUserDictStamp_ = {};
@@ -181,6 +202,8 @@ EngineRuntime::ConfigReloadResult EngineRuntime::reloadConfigAndUserDictIfChange
             config_          = loaded.config;
             profileAtomic_.store(static_cast<uint8_t>(config_.profile), std::memory_order_release);
             userDictEnabled_.store(config_.userDict, std::memory_order_release);
+            userDictRescoreEnabled_.store(config_.userDictRescore, std::memory_order_release);
+            learningRescoreEnabled_.store(config_.learningRescore, std::memory_order_release);
             history_.setLearningEnabled(config_.learning);
 
             if (!config_.userDict) {
@@ -250,6 +273,18 @@ void EngineRuntime::setUserDictEnabled(bool enabled) {
             lastUserDictStamp_ = probeFileStamp(udTarget);
         }
     }
+}
+
+void EngineRuntime::setUserDictRescoreEnabled(bool enabled) {
+    std::lock_guard<std::mutex> lock(configMutex_);
+    config_.userDictRescore = enabled;
+    userDictRescoreEnabled_.store(enabled, std::memory_order_release);
+}
+
+void EngineRuntime::setLearningRescoreEnabled(bool enabled) {
+    std::lock_guard<std::mutex> lock(configMutex_);
+    config_.learningRescore = enabled;
+    learningRescoreEnabled_.store(enabled, std::memory_order_release);
 }
 
 std::vector<std::string> EngineRuntime::loadUserDictFile(

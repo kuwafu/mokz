@@ -22,6 +22,8 @@ struct MokzConfig {
 
     // 上級者向け非公開項目（UI には表示しない）
     bool commitOnSegmentMove = false;
+    bool userDictRescore     = true;
+    bool learningRescore     = true;
 
     friend bool operator==(const MokzConfig&, const MokzConfig&) = default;
 };
@@ -31,12 +33,16 @@ struct ConfigPatch {
     std::optional<bool>          userDict;
     std::optional<bool>          learning;
     std::optional<bool>          commitOnSegmentMove;
+    std::optional<bool>          userDictRescore;
+    std::optional<bool>          learningRescore;
 
     bool empty() const noexcept {
         return !profile.has_value() &&
                !userDict.has_value() &&
                !learning.has_value() &&
-               !commitOnSegmentMove.has_value();
+               !commitOnSegmentMove.has_value() &&
+               !userDictRescore.has_value() &&
+               !learningRescore.has_value();
     }
 };
 

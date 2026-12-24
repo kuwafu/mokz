@@ -62,12 +62,14 @@ std::string toLowerAscii(std::string_view sv) {
 
 void printUsage(std::ostream& os) {
     os << "Usage:\n"
-       << "  mokz config                         Interactive wizard (TTY only)\n"
-       << "  mokz config --profile <mozc|msime>  Update keymap profile\n"
-       << "  mokz config --user-dict <on|off>    Update manual TSV user dictionary setting\n"
-       << "  mokz config --learning <on|off>     Update learning/history setting\n"
-       << "  mokz config --show                  Show effective settings and config.ini path\n"
-       << "  mokz config --reset                 Regenerate config.ini with default values\n";
+       << "  mokz config                              Interactive wizard (TTY only)\n"
+       << "  mokz config --profile <mozc|msime>       Update keymap profile\n"
+       << "  mokz config --user-dict <on|off>         Update manual TSV user dictionary setting\n"
+       << "  mokz config --user-dict-rescore <on|off> Update user dictionary rescoring setting\n"
+       << "  mokz config --learning <on|off>          Update learning/history setting\n"
+       << "  mokz config --learning-rescore <on|off>  Update learning/history rescoring setting\n"
+       << "  mokz config --show                       Show effective settings and config.ini path\n"
+       << "  mokz config --reset                      Regenerate config.ini with default values\n";
 }
 
 void printWarnings(const mokz::ConfigLoadResult& loaded) {
@@ -81,7 +83,9 @@ void printEffectiveConfig(const mokz::ConfigLoadResult& loaded) {
               << "exists = " << (loaded.fileExists ? "true" : "false") << "\n"
               << "profile = " << mokz::toString(loaded.config.profile) << "\n"
               << "user_dict = " << mokz::toBoolString(loaded.config.userDict) << "\n"
+              << "user_dict_rescore = " << mokz::toBoolString(loaded.config.userDictRescore) << "\n"
               << "learning = " << mokz::toBoolString(loaded.config.learning) << "\n"
+              << "learning_rescore = " << mokz::toBoolString(loaded.config.learningRescore) << "\n"
               << "commit_on_segment_move = "
               << mokz::toBoolString(loaded.config.commitOnSegmentMove) << "\n";
 }
@@ -276,6 +280,20 @@ int runConfigCommand(int argc, char** argv) {
             patch.userDict = *parsed;
             continue;
         }
+        if (arg == "--user-dict-rescore") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --user-dict-rescore requires a value (on|off).\n";
+                return kExitBadUsage;
+            }
+            const auto parsed = mokz::parseCliToggleValue(argv[++i]);
+            if (!parsed.has_value()) {
+                std::cerr << "Error: invalid --user-dict-rescore value '" << argv[i]
+                          << "' (expected on or off).\n";
+                return kExitBadUsage;
+            }
+            patch.userDictRescore = *parsed;
+            continue;
+        }
         if (arg == "--learning") {
             if (i + 1 >= argc) {
                 std::cerr << "Error: --learning requires a value (on|off).\n";
@@ -288,6 +306,20 @@ int runConfigCommand(int argc, char** argv) {
                 return kExitBadUsage;
             }
             patch.learning = *parsed;
+            continue;
+        }
+        if (arg == "--learning-rescore") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --learning-rescore requires a value (on|off).\n";
+                return kExitBadUsage;
+            }
+            const auto parsed = mokz::parseCliToggleValue(argv[++i]);
+            if (!parsed.has_value()) {
+                std::cerr << "Error: invalid --learning-rescore value '" << argv[i]
+                          << "' (expected on or off).\n";
+                return kExitBadUsage;
+            }
+            patch.learningRescore = *parsed;
             continue;
         }
 

@@ -560,7 +560,7 @@ std::filesystem::path resolveDefaultConfigPath() {
 
 std::string formatDefaultConfigFile(const MokzConfig& config) {
     std::string out;
-    out.reserve(320);
+    out.reserve(384);
     out += "# UI 公開項目（3項目固定）\n";
     out += "profile = ";
     out += toString(config.profile);
@@ -575,6 +575,13 @@ std::string formatDefaultConfigFile(const MokzConfig& config) {
     out += "# パターンB: → で先頭文節を Δ 部分確定して進む\n";
     out += "commit_on_segment_move = ";
     out += toBoolString(config.commitOnSegmentMove);
+    out += "\n";
+    out += "# Stage 2 後段の対数オッズ再算出（親トグル false 時は無効）\n";
+    out += "user_dict_rescore = ";
+    out += toBoolString(config.userDictRescore);
+    out += "\n";
+    out += "learning_rescore = ";
+    out += toBoolString(config.learningRescore);
     out += "\n";
     return out;
 }
@@ -670,6 +677,28 @@ ConfigLoadResult parseConfigText(std::string_view text,
                                   "config.ini line " + std::to_string(lineNo) +
                                   ": invalid commit_on_segment_move '" + val + "', falling back to '" +
                                   std::string(toBoolString(defaults.commitOnSegmentMove)) + "'");
+            }
+        } else if (key == "user_dict_rescore") {
+            const auto parsed = parseIniBoolValue(val);
+            if (parsed.has_value()) {
+                result.config.userDictRescore = *parsed;
+            } else {
+                result.config.userDictRescore = defaults.userDictRescore;
+                addBoundedWarning(result.warnings, suppressedWarnings,
+                                  "config.ini line " + std::to_string(lineNo) +
+                                  ": invalid user_dict_rescore '" + val + "', falling back to '" +
+                                  std::string(toBoolString(defaults.userDictRescore)) + "'");
+            }
+        } else if (key == "learning_rescore") {
+            const auto parsed = parseIniBoolValue(val);
+            if (parsed.has_value()) {
+                result.config.learningRescore = *parsed;
+            } else {
+                result.config.learningRescore = defaults.learningRescore;
+                addBoundedWarning(result.warnings, suppressedWarnings,
+                                  "config.ini line " + std::to_string(lineNo) +
+                                  ": invalid learning_rescore '" + val + "', falling back to '" +
+                                  std::string(toBoolString(defaults.learningRescore)) + "'");
             }
         } else if (key.empty()) {
             addBoundedWarning(result.warnings, suppressedWarnings,
@@ -909,6 +938,8 @@ bool updateConfigFileAtomically(const std::filesystem::path& targetPath,
             if (patch.userDict.has_value())            cfg.userDict            = *patch.userDict;
             if (patch.learning.has_value())            cfg.learning            = *patch.learning;
             if (patch.commitOnSegmentMove.has_value()) cfg.commitOnSegmentMove = *patch.commitOnSegmentMove;
+            if (patch.userDictRescore.has_value())     cfg.userDictRescore     = *patch.userDictRescore;
+            if (patch.learningRescore.has_value())     cfg.learningRescore     = *patch.learningRescore;
             return writeConfigFileAtomically(targetPath, cfg, outError);
         }
 
@@ -924,6 +955,8 @@ bool updateConfigFileAtomically(const std::filesystem::path& targetPath,
         bool updatedUserDict = false;
         bool updatedLearning = false;
         bool updatedCommitOnMove = false;
+        bool updatedUserDictRescore = false;
+        bool updatedLearningRescore = false;
 
         for (std::string& line : lines) {
             const std::string_view body = trimAscii(stripComment(line));
@@ -944,6 +977,12 @@ bool updateConfigFileAtomically(const std::filesystem::path& targetPath,
             } else if (key == "commit_on_segment_move" && patch.commitOnSegmentMove.has_value()) {
                 line = replaceValuePreservingComment(line, toBoolString(*patch.commitOnSegmentMove));
                 updatedCommitOnMove = true;
+            } else if (key == "user_dict_rescore" && patch.userDictRescore.has_value()) {
+                line = replaceValuePreservingComment(line, toBoolString(*patch.userDictRescore));
+                updatedUserDictRescore = true;
+            } else if (key == "learning_rescore" && patch.learningRescore.has_value()) {
+                line = replaceValuePreservingComment(line, toBoolString(*patch.learningRescore));
+                updatedLearningRescore = true;
             }
         }
 
@@ -958,6 +997,12 @@ bool updateConfigFileAtomically(const std::filesystem::path& targetPath,
         }
         if (patch.commitOnSegmentMove.has_value() && !updatedCommitOnMove) {
             lines.push_back(formatKeyLine("commit_on_segment_move", toBoolString(*patch.commitOnSegmentMove)));
+        }
+        if (patch.userDictRescore.has_value() && !updatedUserDictRescore) {
+            lines.push_back(formatKeyLine("user_dict_rescore", toBoolString(*patch.userDictRescore)));
+        }
+        if (patch.learningRescore.has_value() && !updatedLearningRescore) {
+            lines.push_back(formatKeyLine("learning_rescore", toBoolString(*patch.learningRescore)));
         }
 
         const std::string_view eol = hasCrlf ? "\r\n" : "\n";

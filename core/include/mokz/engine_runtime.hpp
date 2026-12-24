@@ -79,6 +79,7 @@ public:
         return static_cast<KeymapProfile>(profileAtomic_.load(std::memory_order_acquire));
     }
     std::string formatConfigSummary() const;
+    std::string formatDetailedConfigSummary() const;
 
     // config.ini（空指定時は resolveDefaultConfigPath()）を読み込んで適用し、監視対象パスと
     // ファイル署名（mtime / size）を記録して診断警告を返す。欠損時は自動作成しない。
@@ -94,6 +95,24 @@ public:
     void setUserDictEnabled(bool enabled);
     bool userDictEnabled() const noexcept {
         return userDictEnabled_.load(std::memory_order_acquire);
+    }
+
+    void setUserDictRescoreEnabled(bool enabled);
+    bool userDictRescoreEnabled() const noexcept {
+        return userDictRescoreEnabled_.load(std::memory_order_acquire);
+    }
+
+    void setLearningRescoreEnabled(bool enabled);
+    bool learningRescoreEnabled() const noexcept {
+        return learningRescoreEnabled_.load(std::memory_order_acquire);
+    }
+
+    // 親トグル false 時は子トグルが true でも再算出を遮断する実効値ヘルパー
+    bool effectiveUserDictRescore() const noexcept {
+        return userDictEnabled() && userDictRescoreEnabled();
+    }
+    bool effectiveLearningRescore() const noexcept {
+        return learningEnabled() && learningRescoreEnabled();
     }
 
     // user_dict.tsv（空指定時は init 時データディレクトリ直下、未設定時は defaultUserDataDir() 直下）を読み込む。
@@ -145,6 +164,8 @@ private:
     MokzConfig               config_;
     std::atomic<uint8_t>     profileAtomic_{static_cast<uint8_t>(KeymapProfile::Mozc)};
     std::atomic<bool>        userDictEnabled_{true};
+    std::atomic<bool>        userDictRescoreEnabled_{true};
+    std::atomic<bool>        learningRescoreEnabled_{true};
     // Stage 6 厳格 A/B ゲート突破済みのため既定は CnnGbdtV2（reranker_v2.bin 未ロード時は自動で GruV1 へフォールバック）
     std::atomic<uint8_t>     preferredRerankerBackend_{static_cast<uint8_t>(RerankerBackend::CnnGbdtV2)};
     bool                     enginesReady_ = false;

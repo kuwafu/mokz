@@ -455,7 +455,9 @@ MOKZ_TEST(MokzConfigCliFlagsNonTtyAndPreservation) {
         EXPECT_EQ(runCli(cfgPath, {"config", "--profile", "invalid"}).exitCode, 2);
         EXPECT_EQ(runCli(cfgPath, {"config", "--profile"}).exitCode, 2);
         EXPECT_EQ(runCli(cfgPath, {"config", "--user-dict", "true"}).exitCode, 2);
+        EXPECT_EQ(runCli(cfgPath, {"config", "--user-dict-rescore", "true"}).exitCode, 2);
         EXPECT_EQ(runCli(cfgPath, {"config", "--learning", "maybe"}).exitCode, 2);
+        EXPECT_EQ(runCli(cfgPath, {"config", "--learning-rescore", "maybe"}).exitCode, 2);
         EXPECT_EQ(runCli(cfgPath, {"config", "--unknown"}).exitCode, 2);
         EXPECT_EQ(runCli(cfgPath, {"config", "--reset", "--profile", "msime"}).exitCode, 2);
         EXPECT_FALSE(fs::exists(cfgPath));
@@ -464,11 +466,15 @@ MOKZ_TEST(MokzConfigCliFlagsNonTtyAndPreservation) {
     // 3. 複数フラグ同時指定 + --show
     {
         const auto r = runCli(
-            cfgPath, {"config", "--profile", "msime", "--user-dict", "off", "--learning", "off", "--show"});
+            cfgPath, {"config", "--profile", "msime", "--user-dict", "off",
+                      "--user-dict-rescore", "off", "--learning", "off",
+                      "--learning-rescore", "off", "--show"});
         EXPECT_EQ(r.exitCode, 0);
         EXPECT_TRUE(r.stdoutText.find("profile = msime") != std::string::npos);
         EXPECT_TRUE(r.stdoutText.find("user_dict = false") != std::string::npos);
+        EXPECT_TRUE(r.stdoutText.find("user_dict_rescore = false") != std::string::npos);
         EXPECT_TRUE(r.stdoutText.find("learning = false") != std::string::npos);
+        EXPECT_TRUE(r.stdoutText.find("learning_rescore = false") != std::string::npos);
     }
 
     // 4. commit_on_segment_move = true を手書きした状態で --profile のみ更新しても保持される
