@@ -9,9 +9,15 @@ set(MOKZ_CORE_SOURCES
 )
 
 if(WIN32)
-    list(APPEND MOKZ_CORE_SOURCES src/platform/storage_paths_win32.cpp)
+    list(APPEND MOKZ_CORE_SOURCES
+        src/platform/rw_mapped_file_win32.cpp
+        src/platform/storage_paths_win32.cpp
+    )
 else()
-    list(APPEND MOKZ_CORE_SOURCES src/platform/storage_paths_posix.cpp)
+    list(APPEND MOKZ_CORE_SOURCES
+        src/platform/rw_mapped_file_posix.cpp
+        src/platform/storage_paths_posix.cpp
+    )
 endif()
 
 add_library(mokz_core STATIC ${MOKZ_CORE_SOURCES})
