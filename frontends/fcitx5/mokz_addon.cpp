@@ -260,16 +260,21 @@ struct MokzKeymapProfileAnnotation {
 };
 
 // fcitx5-configtool 連携用スキーマ（正本は config.ini 1 枚のみ。conf/mokz.conf へは保存しない）。
-// 公開項目は Windows configure.bat と対称の 3 項目に限定し、commit_on_segment_move 等の
+// Windows 初期設定 / mokz_settings と対称の 5 項目を公開し、commit_on_segment_move 等の
 // 非表示・未知キーは setConfig() 時に updateConfigFileAtomically() で温存する。
+// 親トグル (user_dict / learning) OFF 時も子トグル値は非破壊のまま保持され、実行時は親 OFF が優先される。
 FCITX_CONFIGURATION(
     MokzAddonConfig,
     OptionWithAnnotation<MokzKeymapProfile, MokzKeymapProfileAnnotation> profile{
         this, "profile", "Keymap Profile", MokzKeymapProfile::Mozc};
     Option<bool> userDict{
         this, "user_dict", "User Dictionary (user_dict.tsv)", true};
+    Option<bool> userDictRescore{
+        this, "user_dict_rescore", "Apply User Dictionary to Rescoring (user_dict_rescore)", true};
     Option<bool> learning{
-        this, "learning", "Learning History", true};);
+        this, "learning", "Learning History", true};
+    Option<bool> learningRescore{
+        this, "learning_rescore", "Apply Learning History to Rescoring (learning_rescore)", true};);
 
 } // namespace fcitx
 
@@ -384,12 +389,30 @@ public:
                              << node->value() << "'";
             }
         }
+        if (const auto node = raw.get("user_dict_rescore")) {
+            if (const auto parsed = mokz::parseIniBoolValue(node->value())) {
+                patch.userDictRescore = *parsed;
+            } else {
+                hasInvalid = true;
+                FCITX_WARN() << "[MokzAddon] Ignoring invalid user_dict_rescore value in setConfig: '"
+                             << node->value() << "'";
+            }
+        }
         if (const auto node = raw.get("learning")) {
             if (const auto parsed = mokz::parseIniBoolValue(node->value())) {
                 patch.learning = *parsed;
             } else {
                 hasInvalid = true;
                 FCITX_WARN() << "[MokzAddon] Ignoring invalid learning value in setConfig: '"
+                             << node->value() << "'";
+            }
+        }
+        if (const auto node = raw.get("learning_rescore")) {
+            if (const auto parsed = mokz::parseIniBoolValue(node->value())) {
+                patch.learningRescore = *parsed;
+            } else {
+                hasInvalid = true;
+                FCITX_WARN() << "[MokzAddon] Ignoring invalid learning_rescore value in setConfig: '"
                              << node->value() << "'";
             }
         }
@@ -593,7 +616,9 @@ private:
                 ? fcitx::MokzKeymapProfile::MsIme
                 : fcitx::MokzKeymapProfile::Mozc);
         uiConfig_.userDict.setValue(cfg.userDict);
+        uiConfig_.userDictRescore.setValue(cfg.userDictRescore);
         uiConfig_.learning.setValue(cfg.learning);
+        uiConfig_.learningRescore.setValue(cfg.learningRescore);
     }
 
     void syncIdleSessionsProfile() {

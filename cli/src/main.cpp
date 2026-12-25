@@ -1,12 +1,15 @@
 #include "mokz/config/mokz_config.hpp"
+#include "mokz/storage/user_dict_import.hpp"
 
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -69,7 +72,8 @@ void printUsage(std::ostream& os) {
        << "  mokz config --learning <on|off>          Update learning/history setting\n"
        << "  mokz config --learning-rescore <on|off>  Update learning/history rescoring setting\n"
        << "  mokz config --show                       Show effective settings and config.ini path\n"
-       << "  mokz config --reset                      Regenerate config.ini with default values\n";
+       << "  mokz config --reset                      Regenerate config.ini with default values\n"
+       << "  mokz dict import <file...>               Import TSV user dictionary file(s)\n";
 }
 
 void printWarnings(const mokz::ConfigLoadResult& loaded) {
@@ -132,7 +136,7 @@ int runInteractiveWizard(const std::filesystem::path& configPath) {
         std::cout << "Please enter 1 (mozc) or 2 (msime).\n";
     }
 
-    // 2. user_dict
+    // 2. user_dict (+ user_dict_rescore: 親 OFF 時は既存値を非破壊で保持)
     bool chosenUserDict = current.config.userDict;
     for (;;) {
         const auto lineOpt = readLinePrompt(
@@ -153,7 +157,29 @@ int runInteractiveWizard(const std::filesystem::path& configPath) {
         std::cout << "Please enter 'on' or 'off'.\n";
     }
 
-    // 3. learning
+    bool chosenUserDictRescore = current.config.userDictRescore;
+    if (chosenUserDict) {
+        for (;;) {
+            const auto lineOpt = readLinePrompt(
+                "Enable user_dict_rescore (on/off) [default: " +
+                std::string(current.config.userDictRescore ? "on" : "off") + "]: ");
+            if (!lineOpt.has_value()) {
+                std::cerr << "Error: input closed before completing wizard.\n";
+                return kExitBadUsage;
+            }
+            const std::string ans = toLowerAscii(trimAscii(*lineOpt));
+            if (ans.empty()) {
+                break;
+            }
+            if (const auto parsed = mokz::parseCliToggleValue(ans); parsed.has_value()) {
+                chosenUserDictRescore = *parsed;
+                break;
+            }
+            std::cout << "Please enter 'on' or 'off'.\n";
+        }
+    }
+
+    // 3. learning (+ learning_rescore: 親 OFF 時は既存値を非破壊で保持)
     bool chosenLearning = current.config.learning;
     for (;;) {
         const auto lineOpt = readLinePrompt(
@@ -174,11 +200,35 @@ int runInteractiveWizard(const std::filesystem::path& configPath) {
         std::cout << "Please enter 'on' or 'off'.\n";
     }
 
+    bool chosenLearningRescore = current.config.learningRescore;
+    if (chosenLearning) {
+        for (;;) {
+            const auto lineOpt = readLinePrompt(
+                "Enable learning_rescore (on/off) [default: " +
+                std::string(current.config.learningRescore ? "on" : "off") + "]: ");
+            if (!lineOpt.has_value()) {
+                std::cerr << "Error: input closed before completing wizard.\n";
+                return kExitBadUsage;
+            }
+            const std::string ans = toLowerAscii(trimAscii(*lineOpt));
+            if (ans.empty()) {
+                break;
+            }
+            if (const auto parsed = mokz::parseCliToggleValue(ans); parsed.has_value()) {
+                chosenLearningRescore = *parsed;
+                break;
+            }
+            std::cout << "Please enter 'on' or 'off'.\n";
+        }
+    }
+
     // 4. Save confirmation
     std::cout << "\nSelected settings:\n"
-              << "  profile   = " << mokz::toString(chosenProfile) << "\n"
-              << "  user_dict = " << (chosenUserDict ? "on" : "off") << "\n"
-              << "  learning  = " << (chosenLearning ? "on" : "off") << "\n";
+              << "  profile           = " << mokz::toString(chosenProfile) << "\n"
+              << "  user_dict         = " << (chosenUserDict ? "on" : "off") << "\n"
+              << "  user_dict_rescore = " << (chosenUserDictRescore ? "on" : "off") << "\n"
+              << "  learning          = " << (chosenLearning ? "on" : "off") << "\n"
+              << "  learning_rescore  = " << (chosenLearningRescore ? "on" : "off") << "\n";
 
     bool shouldSave = true;
     for (;;) {
@@ -205,9 +255,11 @@ int runInteractiveWizard(const std::filesystem::path& configPath) {
     }
 
     mokz::ConfigPatch patch;
-    patch.profile  = chosenProfile;
-    patch.userDict = chosenUserDict;
-    patch.learning = chosenLearning;
+    patch.profile         = chosenProfile;
+    patch.userDict        = chosenUserDict;
+    patch.userDictRescore = chosenUserDictRescore;
+    patch.learning        = chosenLearning;
+    patch.learningRescore = chosenLearningRescore;
 
     std::string err;
     if (!mokz::updateConfigFileAtomically(configPath, patch, &err)) {
@@ -355,6 +407,111 @@ int runConfigCommand(int argc, char** argv) {
     return kExitOk;
 }
 
+std::filesystem::path resolveDefaultUserDictPath() {
+#if defined(_WIN32)
+    if (const wchar_t* overridePath = ::_wgetenv(L"MOKZ_USER_DICT_PATH");
+        overridePath && *overridePath) {
+        return std::filesystem::path(overridePath);
+    }
+    const std::filesystem::path cfgPath = mokz::resolveDefaultConfigPath();
+    if (cfgPath.empty()) return {};
+    return cfgPath.parent_path() / L"user_dict.tsv";
+#else
+    if (const char* overridePath = std::getenv("MOKZ_USER_DICT_PATH");
+        overridePath && *overridePath) {
+        return std::filesystem::path(overridePath);
+    }
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        return std::filesystem::path(home) / ".local" / "share" / "fcitx5" / "mokz" / "user_dict.tsv";
+    }
+    return {};
+#endif
+}
+
+int runDictCommand(int argc, char** argv) {
+    if (argc < 3) {
+        printUsage(std::cerr);
+        return kExitBadUsage;
+    }
+    const std::string_view sub(argv[2]);
+    if (sub == "--help" || sub == "-h") {
+        printUsage(std::cout);
+        return kExitOk;
+    }
+    if (sub != "import" || argc < 4) {
+        printUsage(std::cerr);
+        return kExitBadUsage;
+    }
+
+    const std::filesystem::path targetDictPath = resolveDefaultUserDictPath();
+    if (targetDictPath.empty()) {
+        std::cerr << "Error: could not determine user_dict.tsv path.\n";
+        return kExitIoError;
+    }
+
+    const bool multiFile = (argc - 3 > 1);
+    bool   anySucceeded  = false;
+    size_t totalAdded    = 0u;
+    size_t totalDup      = 0u;
+    size_t totalInvalid  = 0u;
+    std::vector<std::string> failedLines;
+    std::vector<std::string> sampleLines;
+
+    for (int i = 3; i < argc; ++i) {
+        const std::filesystem::path srcPath(argv[i]);
+        const mokz::UserDictImportResult res = mokz::importUserDictFile(srcPath, targetDictPath);
+        const std::string name = pathToUtf8(srcPath.filename());
+        if (!res.ok) {
+            std::string line;
+            if (multiFile && !name.empty()) {
+                line = name + ": ";
+            }
+            line += res.errorReason;
+            failedLines.push_back(std::move(line));
+            continue;
+        }
+        anySucceeded = true;
+        totalAdded   += res.addedCount;
+        totalDup     += res.duplicateCount;
+        totalInvalid += res.invalidCount;
+        for (const auto& sample : res.invalidSamples) {
+            if (sampleLines.size() >= mokz::kUserDictImportMaxSamples) break;
+            std::string sLine = "  ";
+            if (multiFile && !name.empty()) {
+                sLine += name + " ";
+            }
+            sLine += "L" + std::to_string(sample.lineNo) + ": " + sample.reason;
+            sampleLines.push_back(std::move(sLine));
+        }
+    }
+
+    if (!anySucceeded) {
+        for (const auto& line : failedLines) {
+            std::cout << line << "\n";
+        }
+        std::cout << "既存の user_dict.tsv は変更されていません。\n";
+        return kExitIoError;
+    }
+
+    std::cout << "追加 " << totalAdded
+              << " 件 / 重複スキップ " << totalDup
+              << " 件 / 読み込み不可 " << totalInvalid << " 件\n";
+    if (totalInvalid > 0u && !sampleLines.empty()) {
+        std::cout << "\n読み込み不可（先頭 " << sampleLines.size() << " 件）:\n";
+        for (const auto& sLine : sampleLines) {
+            std::cout << sLine << "\n";
+        }
+    }
+    if (!failedLines.empty()) {
+        std::cout << "\n取り込めなかったファイル:\n";
+        for (const auto& fLine : failedLines) {
+            std::cout << "  " << fLine << "\n";
+        }
+        return kExitIoError;
+    }
+    return kExitOk;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -375,6 +532,9 @@ int main(int argc, char** argv) {
     }
     if (cmd == "config") {
         return runConfigCommand(argc, argv);
+    }
+    if (cmd == "dict") {
+        return runDictCommand(argc, argv);
     }
 
     std::cerr << "Error: unknown command '" << cmd << "'.\n";

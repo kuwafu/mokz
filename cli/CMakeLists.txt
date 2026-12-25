@@ -8,6 +8,7 @@ set_target_properties(mokz_cli PROPERTIES
 
 target_link_libraries(mokz_cli PRIVATE
     mokz_config
+    mokz_user_dict_import
 )
 
 if(MSVC)
