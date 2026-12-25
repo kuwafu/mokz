@@ -83,6 +83,7 @@ jobs:
                 cmake \
                 make \
                 pkgconf-pkg-config \
+                glibc-gconv-extra \
                 fcitx5 \
                 fcitx5-devel \
                 ibus-devel \
