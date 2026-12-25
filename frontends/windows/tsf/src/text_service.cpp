@@ -127,6 +127,34 @@ LONG measureUtf8AsUtf16Length(std::string_view utf8) noexcept {
     return needed > 0 ? static_cast<LONG>(needed) : 0;
 }
 
+// Opt-in diagnostic trace (disabled by default; enable via MOKZ_TSF_TRACE=1 + DebugView).
+bool isTsfTraceEnabled() noexcept {
+    static const bool enabled = []() noexcept {
+        wchar_t buf[8]{};
+        const DWORD len = ::GetEnvironmentVariableW(L"MOKZ_TSF_TRACE", buf, 8u);
+        return len == 1u && buf[0] == L'1';
+    }();
+    return enabled;
+}
+
+std::size_t sumPreeditBytes(const ipc::SessionSnapshot& snap) noexcept {
+    std::size_t total = 0u;
+    for (const auto& seg : snap.preedit) {
+        total += seg.text.size();
+    }
+    return total;
+}
+
+const wchar_t* keyDecisionName(KeyDecision d) noexcept {
+    switch (d) {
+    case KeyDecision::PassThrough:        return L"pass";
+    case KeyDecision::ToggleImeOpenClose: return L"toggle";
+    case KeyDecision::EatLocallyThenKey:  return L"eat_local";
+    case KeyDecision::QueryServerTestKey: return L"query";
+    }
+    return L"unknown";
+}
+
 void setCaretToEndOfRange(ITfContext* pic, TfEditCookie ec, ITfRange* range) noexcept {
     if (pic == nullptr || range == nullptr) return;
     ComPtr<ITfRange> caret;
@@ -140,19 +168,22 @@ void setCaretToEndOfRange(ITfContext* pic, TfEditCookie ec, ITfRange* range) noe
     (void)pic->SetSelection(ec, 1, &sel);
 }
 
-void setCaretAtUtf16Offset(ITfContext* pic,
-                           TfEditCookie ec,
-                           ITfRange* range,
-                           std::uint32_t utf16Offset,
-                           std::uint32_t totalUtf16Len) noexcept {
-    if (pic == nullptr || range == nullptr) return;
+HRESULT setCaretAtUtf16Offset(ITfContext* pic,
+                              TfEditCookie ec,
+                              ITfRange* range,
+                              std::uint32_t utf16Offset,
+                              std::uint32_t totalUtf16Len) noexcept {
+    if (pic == nullptr || range == nullptr) return E_INVALIDARG;
     ComPtr<ITfRange> caret;
-    if (FAILED(range->Clone(caret.put())) || !caret) return;
+    HRESULT hr = range->Clone(caret.put());
+    if (FAILED(hr) || !caret) return FAILED(hr) ? hr : E_FAIL;
 
     if (utf16Offset >= totalUtf16Len) {
-        if (FAILED(caret->Collapse(ec, TF_ANCHOR_END))) return;
+        hr = caret->Collapse(ec, TF_ANCHOR_END);
+        if (FAILED(hr)) return hr;
     } else {
-        if (FAILED(caret->Collapse(ec, TF_ANCHOR_START))) return;
+        hr = caret->Collapse(ec, TF_ANCHOR_START);
+        if (FAILED(hr)) return hr;
         if (utf16Offset > 0) {
             LONG shifted = 0;
             (void)caret->ShiftEnd(ec, static_cast<LONG>(utf16Offset), &shifted, nullptr);
@@ -164,10 +195,35 @@ void setCaretAtUtf16Offset(ITfContext* pic,
     sel.range              = caret.get();
     sel.style.ase          = TF_AE_NONE;
     sel.style.fInterimChar = FALSE;
-    (void)pic->SetSelection(ec, 1, &sel);
+    return pic->SetSelection(ec, 1, &sel);
 }
 
 } // namespace
+
+void CTextService::traceLog(ITfContext* ctx, const wchar_t* tag, const wchar_t* detail) const noexcept {
+    if (!isTsfTraceEnabled()) return;
+    wchar_t line[512]{};
+    std::swprintf(
+        line,
+        512u,
+        L"[mokz-tsf] t=%llu tid=%lu ctx=%p comp=%p mirror=(open=%d,has=%d,m=%u,cand=%d,tmpAsc=%d) q=(fly=%d,n=%llu,tok=%llu) %ls %ls\n",
+        static_cast<unsigned long long>(::GetTickCount64()),
+        static_cast<unsigned long>(::GetCurrentThreadId()),
+        static_cast<const void*>(ctx),
+        static_cast<const void*>(composition_.get()),
+        mirror_.imeOpen ? 1 : 0,
+        mirror_.hasComposition ? 1 : 0,
+        static_cast<unsigned int>(mirror_.mode),
+        mirror_.candidateVisible ? 1 : 0,
+        mirror_.tempAsciiMode ? 1 : 0,
+        editQueue_.inFlight() ? 1 : 0,
+        static_cast<unsigned long long>(editQueue_.pendingCount()),
+        static_cast<unsigned long long>(editQueue_.inFlightToken()),
+        tag != nullptr ? tag : L"",
+        detail != nullptr ? detail : L"");
+    line[511] = L'\0';
+    ::OutputDebugStringW(line);
+}
 
 CTextService::CTextService() {
     dllAddRef();
@@ -761,6 +817,15 @@ STDMETHODIMP CTextService::OnUninitDocumentMgr(ITfDocumentMgr*) {
 
 STDMETHODIMP CTextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* pdimPrevFocus) {
     try {
+        if (isTsfTraceEnabled()) {
+            wchar_t detail[160]{};
+            std::swprintf(detail, 160u, L"pdimFocus=%p pdimPrev=%p focusedCtx=%p",
+                          static_cast<const void*>(pdimFocus),
+                          static_cast<const void*>(pdimPrevFocus),
+                          static_cast<const void*>(focusedContext_.get()));
+            detail[159] = L'\0';
+            traceLog(focusedContext_.get(), L"OnSetFocus", detail);
+        }
         if (pdimPrevFocus != nullptr && pdimPrevFocus != pdimFocus) {
             ComPtr<ITfContext> prevCtx;
             if (SUCCEEDED(pdimPrevFocus->GetTop(prevCtx.put())) && prevCtx) {
@@ -787,6 +852,14 @@ STDMETHODIMP CTextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr*
 
 STDMETHODIMP CTextService::OnPushContext(ITfContext* pic) {
     try {
+        if (isTsfTraceEnabled()) {
+            wchar_t detail[128]{};
+            std::swprintf(detail, 128u, L"pic=%p focusedCtx=%p",
+                          static_cast<const void*>(pic),
+                          static_cast<const void*>(focusedContext_.get()));
+            detail[127] = L'\0';
+            traceLog(pic, L"OnPushContext", detail);
+        }
         if (pic != nullptr) {
             focusedContext_ = ComPtr<ITfContext>(pic, true);
             syncStateFromCompartments(true);
@@ -801,6 +874,14 @@ STDMETHODIMP CTextService::OnPushContext(ITfContext* pic) {
 
 STDMETHODIMP CTextService::OnPopContext(ITfContext* pic) {
     try {
+        if (isTsfTraceEnabled()) {
+            wchar_t detail[128]{};
+            std::swprintf(detail, 128u, L"pic=%p focusedCtx=%p",
+                          static_cast<const void*>(pic),
+                          static_cast<const void*>(focusedContext_.get()));
+            detail[127] = L'\0';
+            traceLog(pic, L"OnPopContext", detail);
+        }
         if (pic != nullptr && focusedContext_.get() == pic) {
             commitOnFocusLoss(pic);
             focusedContext_.reset();
@@ -820,12 +901,29 @@ STDMETHODIMP CTextService::OnPopContext(ITfContext* pic) {
 STDMETHODIMP CTextService::OnChange(REFGUID rguid) {
     try {
         if (syncingCompartments_) {
+            if (isTsfTraceEnabled()) {
+                const wchar_t* gname = ::IsEqualGUID(rguid, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)
+                                           ? L"openclose"
+                                           : (::IsEqualGUID(rguid, guids::kCompartmentInputModeConversion)
+                                                  ? L"conv"
+                                                  : L"other");
+                wchar_t detail[96]{};
+                std::swprintf(detail, 96u, L"rguid=%ls syncing=1", gname);
+                detail[95] = L'\0';
+                traceLog(focusedContext_.get(), L"OnChange", detail);
+            }
             return S_OK;
         }
 
         if (::IsEqualGUID(rguid, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)) {
             bool open = false;
             if (readKeyboardOpenClose(open)) {
+                if (isTsfTraceEnabled()) {
+                    wchar_t detail[128]{};
+                    std::swprintf(detail, 128u, L"rguid=openclose val=%d syncing=0", open ? 1 : 0);
+                    detail[127] = L'\0';
+                    traceLog(focusedContext_.get(), L"OnChange", detail);
+                }
                 // 一時英数モード遷移に伴う自身の OPENCLOSE=0 書込の非同期エコーで
                 // ユーザーの手動 imeOpen 状態を OFF 上書きしないよう保護する。
                 if (!open && mirror_.tempAsciiMode && mirror_.hasComposition) {
@@ -837,6 +935,13 @@ STDMETHODIMP CTextService::OnChange(REFGUID rguid) {
             LONG conv = 0;
             if (readConversionMode(conv)) {
                 const bool open = (static_cast<std::uint32_t>(conv) & kConvModeNative) != 0u;
+                if (isTsfTraceEnabled()) {
+                    wchar_t detail[128]{};
+                    std::swprintf(detail, 128u, L"rguid=conv val=0x%lX syncing=0",
+                                  static_cast<unsigned long>(conv));
+                    detail[127] = L'\0';
+                    traceLog(focusedContext_.get(), L"OnChange", detail);
+                }
                 if (!open && mirror_.tempAsciiMode && mirror_.hasComposition) {
                     return S_OK;
                 }
@@ -857,10 +962,23 @@ STDMETHODIMP CTextService::OnChange(REFGUID rguid) {
 
 STDMETHODIMP CTextService::OnCompositionTerminated(TfEditCookie, ITfComposition* pComposition) {
     try {
+        auto logTerm = [&](const wchar_t* ignored) noexcept {
+            if (!isTsfTraceEnabled()) return;
+            wchar_t detail[192]{};
+            std::swprintf(detail, 192u, L"pComp=%p ending=%d syncing=%d ignored=%ls",
+                          static_cast<const void*>(pComposition),
+                          endingComposition_ ? 1 : 0,
+                          syncingCompartments_ ? 1 : 0,
+                          ignored);
+            detail[191] = L'\0';
+            traceLog(focusedContext_.get(), L"OnCompositionTerminated", detail);
+        };
         if (endingComposition_) {
+            logTerm(L"ending");
             return S_OK;
         }
         if (syncingCompartments_) {
+            logTerm(L"syncing");
             // コンパートメント書換え中（一時英数モード遷移等）にホストが既存 Composition を閉じた場合は
             // セッション・ミラーを破棄せず、直後の EditSession (scheduleApplySnapshot) で未確定を再描画する。
             if (composition_ && (pComposition == nullptr || composition_.get() == pComposition)) {
@@ -869,9 +987,11 @@ STDMETHODIMP CTextService::OnCompositionTerminated(TfEditCookie, ITfComposition*
             return S_OK;
         }
         if (pComposition != nullptr && (!composition_ || pComposition != composition_.get())) {
+            logTerm(L"stale_comp");
             // 既に閉じた旧 Composition の遅延通知で新規未確定を誤破棄しない
             return S_OK;
         }
+        logTerm(L"none");
 
         if (composition_ && (pComposition == nullptr || composition_.get() == pComposition)) {
             composition_.reset();
@@ -1130,20 +1250,35 @@ void CTextService::commitOnFocusLoss(ITfContext* prevContext) {
     candidateWindow_.hide();
     mirror_.canUndoLastCommit = false;
 
+    auto logFocusCommit = [&](const wchar_t* branch, int ipcErr, int status) noexcept {
+        if (!isTsfTraceEnabled()) return;
+        wchar_t detail[160]{};
+        std::swprintf(detail, 160u, L"prevCtx=%p branch=%ls ipcErr=%d status=%d",
+                      static_cast<const void*>(prevContext), branch, ipcErr, status);
+        detail[159] = L'\0';
+        traceLog(prevContext, L"commitOnFocusLoss", detail);
+    };
+
     if (!mirror_.hasComposition && !composition_) {
         // Stage 6: 未確定文字列が無い場合でも、別テキストボックス・ウィンドウへのフォーカス移動時に
         // サーバー側の確定済み左文脈バッファ (LeftContextBuffer) が他コンテキストへ漏洩しないようクリアする。
         if (pipeClient_ && sessionId_ != 0 && pipeClient_->isConnected()) {
             const auto res = pipeClient_->commitAction(sessionId_, ipc::CommitActionKind::Commit);
+            logFocusCommit(L"no_comp", static_cast<int>(res.error),
+                           res.ok() ? static_cast<int>(res.value.status) : -1);
             if (res.ok() && res.value.status == ipc::Status::UnknownSession) {
                 sessionId_ = 0;
             }
+        } else {
+            logFocusCommit(L"no_comp_disc", -1, -1);
         }
         return;
     }
 
     if (pipeClient_ && sessionId_ != 0 && pipeClient_->isConnected()) {
         const auto res = pipeClient_->commitAction(sessionId_, ipc::CommitActionKind::Commit);
+        logFocusCommit(L"ipc_commit", static_cast<int>(res.error),
+                       res.ok() ? static_cast<int>(res.value.status) : -1);
         if (res.ok() && res.value.status == ipc::Status::Ok) {
             mirror_.updateFromSnapshot(res.value.snapshot);
             updateLangBar();
@@ -1154,6 +1289,7 @@ void CTextService::commitOnFocusLoss(ITfContext* prevContext) {
         }
     }
 
+    logFocusCommit(L"failsafe", -1, -1);
     // サーバー不在・切断時は既存テキストを残して安全に Composition を閉じる
     sessionId_ = 0;
     mirror_.clearComposition();
@@ -1164,7 +1300,15 @@ void CTextService::commitOnFocusLoss(ITfContext* prevContext) {
     }
 }
 
-void CTextService::handleServerFailure(ITfContext* pic) noexcept {
+void CTextService::handleServerFailure(ITfContext* pic, const wchar_t* caller) noexcept {
+    if (isTsfTraceEnabled()) {
+        wchar_t detail[128]{};
+        std::swprintf(detail, 128u, L"sid=%llu caller=%ls",
+                      static_cast<unsigned long long>(sessionId_),
+                      caller != nullptr ? caller : L"unknown");
+        detail[127] = L'\0';
+        traceLog(pic, L"handleServerFailure", detail);
+    }
     sessionId_ = 0;
     mirror_.clearComposition();
     candidateWindow_.hide();
@@ -1231,17 +1375,34 @@ STDMETHODIMP CTextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM 
         case KeyDecision::QueryServerTestKey: {
             const auto res = sendTestKeyWithRecovery(ipcKey);
             if (!res.ok() || res.value.status != ipc::Status::Ok) {
-                handleServerFailure(pic);
+                handleServerFailure(pic, L"test_key_ipc");
                 *pfEaten = FALSE;
                 return S_OK;
             }
             *pfEaten = res.value.snapshot.consumed ? TRUE : FALSE;
+            if (isTsfTraceEnabled()) {
+                wchar_t detail[192]{};
+                std::swprintf(detail, 192u,
+                              L"vk=0x%X dec=%ls ipcErr=%d status=%d snap=(c=%d,has=%d,m=%u,com=%llu,pre=%llu,cand=%d)",
+                              static_cast<unsigned int>(raw.vk),
+                              keyDecisionName(decision),
+                              static_cast<int>(res.error),
+                              static_cast<int>(res.value.status),
+                              res.value.snapshot.consumed ? 1 : 0,
+                              res.value.snapshot.hasComposition ? 1 : 0,
+                              static_cast<unsigned int>(res.value.snapshot.mode),
+                              static_cast<unsigned long long>(res.value.snapshot.committedText.size()),
+                              static_cast<unsigned long long>(sumPreeditBytes(res.value.snapshot)),
+                              res.value.snapshot.candidates.visible ? 1 : 0);
+                detail[191] = L'\0';
+                traceLog(pic, L"OnTestKeyDown", detail);
+            }
             return S_OK;
         }
         }
         return S_OK;
     } catch (...) {
-        handleServerFailure(pic);
+        handleServerFailure(pic, L"test_key_exc");
         *pfEaten = FALSE;
         return S_OK;
     }
@@ -1294,9 +1455,27 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
 
         const auto res = sendKeyWithRecovery(ipcKey);
         if (!res.ok() || res.value.status != ipc::Status::Ok) {
-            handleServerFailure(pic);
+            handleServerFailure(pic, L"key_ipc");
             *pfEaten = FALSE;
             return S_OK;
+        }
+
+        if (isTsfTraceEnabled()) {
+            wchar_t detail[192]{};
+            std::swprintf(detail, 192u,
+                          L"vk=0x%X dec=%ls ipcErr=%d status=%d snap=(c=%d,has=%d,m=%u,com=%llu,pre=%llu,cand=%d)",
+                          static_cast<unsigned int>(raw.vk),
+                          keyDecisionName(decision),
+                          static_cast<int>(res.error),
+                          static_cast<int>(res.value.status),
+                          res.value.snapshot.consumed ? 1 : 0,
+                          res.value.snapshot.hasComposition ? 1 : 0,
+                          static_cast<unsigned int>(res.value.snapshot.mode),
+                          static_cast<unsigned long long>(res.value.snapshot.committedText.size()),
+                          static_cast<unsigned long long>(sumPreeditBytes(res.value.snapshot)),
+                          res.value.snapshot.candidates.visible ? 1 : 0);
+            detail[191] = L'\0';
+            traceLog(pic, L"OnKeyDown", detail);
         }
 
         const bool prevEffectiveOpen = mirror_.effectiveImeOpen();
@@ -1317,7 +1496,7 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
         }
         return S_OK;
     } catch (...) {
-        handleServerFailure(pic);
+        handleServerFailure(pic, L"key_exc");
         *pfEaten = FALSE;
         return S_OK;
     }
@@ -1410,7 +1589,7 @@ void CTextService::onCandidateClicked(std::uint32_t globalIndex) {
             return;
         }
         if (!res.ok() || res.value.status != ipc::Status::Ok) {
-            handleServerFailure(ctxRef.get());
+            handleServerFailure(ctxRef.get(), L"cand_click_ipc");
             return;
         }
 
@@ -1432,7 +1611,7 @@ void CTextService::onCandidateClicked(std::uint32_t globalIndex) {
         }
     } catch (...) {
         if (active_) {
-            handleServerFailure(ctxRef.get());
+            handleServerFailure(ctxRef.get(), L"cand_click_exc");
         }
     }
 }
@@ -1490,6 +1669,19 @@ void CTextService::dispatchEditSession(ComPtr<ITfContext> ctx) noexcept {
                 &hrSession);
             const bool executed = session->wasExecuted();
 
+            if (isTsfTraceEnabled()) {
+                wchar_t detail[160]{};
+                std::swprintf(detail, 160u,
+                              L"hr=0x%08lX hrSession=0x%08lX exec=%d dropped=%llu aborted=0 reqTok=%llu",
+                              static_cast<unsigned long>(hr),
+                              static_cast<unsigned long>(hrSession),
+                              executed ? 1 : 0,
+                              static_cast<unsigned long long>(editQueue_.droppedCount()),
+                              static_cast<unsigned long long>(sessionToken));
+                detail[159] = L'\0';
+                traceLog(ctx.get(), L"dispatchEditSession", detail);
+            }
+
             // DoEditSession 未実行のまま同期失敗した場合のみ未実行破棄フックを無効化し、
             // ここで即座に onRequestFailed() へフォールバックする。
             // 既に DoEditSession が実行済みの場合は ScopedFinish が finishEditSession() を処理済み。
@@ -1513,6 +1705,14 @@ void CTextService::dispatchEditSession(ComPtr<ITfContext> ctx) noexcept {
 }
 
 void CTextService::onEditSessionAborted(ComPtr<ITfContext> ctx, std::uint64_t expectedToken) noexcept {
+    if (isTsfTraceEnabled()) {
+        wchar_t detail[128]{};
+        std::swprintf(detail, 128u, L"aborted=1 expTok=%llu dropped=%llu",
+                      static_cast<unsigned long long>(expectedToken),
+                      static_cast<unsigned long long>(editQueue_.droppedCount()));
+        detail[127] = L'\0';
+        traceLog(ctx.get(), L"onEditSessionAborted", detail);
+    }
     if (!active_) {
         editQueue_.clear();
         return;
@@ -1676,6 +1876,16 @@ HRESULT CTextService::applySnapshotInEditSession(ITfContext* pic,
                                                  bool updateCandidateUi) {
     if (!active_ || pic == nullptr) return S_OK;
 
+    constexpr HRESULT kHrUnset = static_cast<HRESULT>(0x7FFFFFFFL);
+    HRESULT hrQuery    = kHrUnset;
+    HRESULT hrStart    = kHrUnset;
+    HRESULT hrGetRange = kHrUnset;
+    HRESULT hrSetText  = kHrUnset;
+    HRESULT hrSel      = kHrUnset;
+    HRESULT hrEnd      = kHrUnset;
+    RECT    showRect{};
+    bool    didShow    = false;
+
     // ステップ 0: Ctrl+BackSpace 確定取消 (Undo) の安全周囲削除
     // 書込可能・選択なし・直前テキストが expectedText と完全一致する場合のみ削除して未確定を復元する。
     if (snap.undoCommit.active) {
@@ -1742,22 +1952,23 @@ HRESULT CTextService::applySnapshotInEditSession(ITfContext* pic,
         const std::wstring committedW = ipc::utf8ToWide(snap.committedText);
         if (composition_) {
             ComPtr<ITfRange> compRange;
-            if (SUCCEEDED(composition_->GetRange(compRange.put())) && compRange) {
+            hrGetRange = composition_->GetRange(compRange.put());
+            if (SUCCEEDED(hrGetRange) && compRange) {
                 clearDisplayAttribute(pic, ec, compRange.get());
-                (void)compRange->SetText(ec, 0, committedW.c_str(), static_cast<LONG>(committedW.size()));
+                hrSetText = compRange->SetText(ec, 0, committedW.c_str(), static_cast<LONG>(committedW.size()));
                 setCaretToEndOfRange(pic, ec, compRange.get());
             }
             endingComposition_ = true;
-            (void)composition_->EndComposition(ec);
+            hrEnd = composition_->EndComposition(ec);
             composition_.reset();
             endingComposition_ = false;
         } else {
             ComPtr<ITfInsertAtSelection> insertAtSel;
             if (SUCCEEDED(pic->QueryInterface(IID_ITfInsertAtSelection, insertAtSel.putVoid())) && insertAtSel) {
                 ComPtr<ITfRange> insertedRange;
-                if (SUCCEEDED(insertAtSel->InsertTextAtSelection(
-                        ec, 0, committedW.c_str(), static_cast<LONG>(committedW.size()), insertedRange.put())) &&
-                    insertedRange) {
+                hrSetText = insertAtSel->InsertTextAtSelection(
+                    ec, 0, committedW.c_str(), static_cast<LONG>(committedW.size()), insertedRange.put());
+                if (SUCCEEDED(hrSetText) && insertedRange) {
                     setCaretToEndOfRange(pic, ec, insertedRange.get());
                 }
             }
@@ -1776,7 +1987,7 @@ HRESULT CTextService::applySnapshotInEditSession(ITfContext* pic,
             ComPtr<ITfRange> insertRange;
             ComPtr<ITfInsertAtSelection> insertAtSel;
             if (SUCCEEDED(pic->QueryInterface(IID_ITfInsertAtSelection, insertAtSel.putVoid())) && insertAtSel) {
-                (void)insertAtSel->InsertTextAtSelection(
+                hrQuery = insertAtSel->InsertTextAtSelection(
                     ec, TF_IAS_QUERYONLY, nullptr, 0, insertRange.put());
             }
             if (!insertRange) {
@@ -1791,7 +2002,7 @@ HRESULT CTextService::applySnapshotInEditSession(ITfContext* pic,
             ComPtr<ITfContextComposition> ctxComp;
             if (insertRange &&
                 SUCCEEDED(pic->QueryInterface(IID_ITfContextComposition, ctxComp.putVoid())) && ctxComp) {
-                (void)ctxComp->StartComposition(
+                hrStart = ctxComp->StartComposition(
                     ec,
                     insertRange.get(),
                     static_cast<ITfCompositionSink*>(this),
@@ -1801,9 +2012,10 @@ HRESULT CTextService::applySnapshotInEditSession(ITfContext* pic,
 
         if (composition_) {
             ComPtr<ITfRange> compRange;
-            if (SUCCEEDED(composition_->GetRange(compRange.put())) && compRange) {
+            hrGetRange = composition_->GetRange(compRange.put());
+            if (SUCCEEDED(hrGetRange) && compRange) {
                 clearDisplayAttribute(pic, ec, compRange.get());
-                (void)compRange->SetText(
+                hrSetText = compRange->SetText(
                     ec, 0, fullPreeditW.c_str(), static_cast<LONG>(fullPreeditW.size()));
                 applySegmentDisplayAttributes(
                     pic, ec, compRange.get(), snap.mode, snap.activeSegmentIndex,
@@ -1814,7 +2026,7 @@ HRESULT CTextService::applySnapshotInEditSession(ITfContext* pic,
                 // 全フェーズ (1〜3) で長さ 0 (Start == End) の SetSelection のみを設定し、
                 // 文節の強調（太下線など）は Display Attribute (GUID_PROP_ATTRIBUTE) のみで表現する。
                 const PreeditSelectionRange selRange = computePreeditSelectionRange(snap);
-                setCaretAtUtf16Offset(
+                hrSel = setCaretAtUtf16Offset(
                     pic, ec, compRange.get(), selRange.startUtf16,
                     static_cast<std::uint32_t>(fullPreeditW.size()));
             }
@@ -1822,13 +2034,14 @@ HRESULT CTextService::applySnapshotInEditSession(ITfContext* pic,
     } else if (composition_) {
         // ステップ C: 未確定文字列が空になった（Esc キャンセル・全削除等）場合は Composition を閉じる
         ComPtr<ITfRange> compRange;
-        if (SUCCEEDED(composition_->GetRange(compRange.put())) && compRange) {
+        hrGetRange = composition_->GetRange(compRange.put());
+        if (SUCCEEDED(hrGetRange) && compRange) {
             clearDisplayAttribute(pic, ec, compRange.get());
-            (void)compRange->SetText(ec, 0, L"", 0);
+            hrSetText = compRange->SetText(ec, 0, L"", 0);
             setCaretToEndOfRange(pic, ec, compRange.get());
         }
         endingComposition_ = true;
-        (void)composition_->EndComposition(ec);
+        hrEnd = composition_->EndComposition(ec);
         composition_.reset();
         endingComposition_ = false;
     }
@@ -1844,16 +2057,42 @@ HRESULT CTextService::applySnapshotInEditSession(ITfContext* pic,
         if (snap.candidates.visible && !snap.candidates.items.empty()) {
             RECT targetRect{};
             if (queryTargetScreenRect(pic, ec, candidateAnchorRange.get(), targetRect)) {
+                showRect = targetRect;
+                didShow  = true;
                 candidateWindow_.show(snap.candidates, targetRect, nullptr, snap.singleKanjiExpanded);
             } else {
                 POINT pt{};
                 ::GetCursorPos(&pt);
                 targetRect = RECT{pt.x, pt.y, pt.x + 1, pt.y + 20};
+                showRect   = targetRect;
+                didShow    = true;
                 candidateWindow_.show(snap.candidates, targetRect, nullptr, snap.singleKanjiExpanded);
             }
         } else {
             candidateWindow_.hide();
         }
+    }
+
+    if (isTsfTraceEnabled()) {
+        wchar_t detail[256]{};
+        std::swprintf(
+            detail, 256u,
+            L"hrQ=0x%08lX hrS=0x%08lX hrG=0x%08lX hrT=0x%08lX hrSel=0x%08lX hrE=0x%08lX cand=%d ui=%d show=%d rect=(%ld,%ld,%ld,%ld)",
+            static_cast<unsigned long>(hrQuery),
+            static_cast<unsigned long>(hrStart),
+            static_cast<unsigned long>(hrGetRange),
+            static_cast<unsigned long>(hrSetText),
+            static_cast<unsigned long>(hrSel),
+            static_cast<unsigned long>(hrEnd),
+            snap.candidates.visible ? 1 : 0,
+            updateCandidateUi ? 1 : 0,
+            didShow ? 1 : 0,
+            static_cast<long>(showRect.left),
+            static_cast<long>(showRect.top),
+            static_cast<long>(showRect.right),
+            static_cast<long>(showRect.bottom));
+        detail[255] = L'\0';
+        traceLog(pic, L"applySnapshot", detail);
     }
 
     return S_OK;

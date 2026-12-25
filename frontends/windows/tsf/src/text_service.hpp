@@ -113,8 +113,9 @@ private:
     void setImeOpen(bool nextOpen, ITfContext* pic);
     void toggleImeOpenClose(ITfContext* pic);
     void commitOnFocusLoss(ITfContext* prevContext);
-    void handleServerFailure(ITfContext* pic) noexcept;
+    void handleServerFailure(ITfContext* pic, const wchar_t* caller = L"unknown") noexcept;
     void onCandidateClicked(std::uint32_t globalIndex);
+    void traceLog(ITfContext* ctx, const wchar_t* tag, const wchar_t* detail) const noexcept;
 
     // ITfEditSession スケジューリング＆実行（FIFO 直列化 + TF_ES_ASYNCDONTCARE | TF_ES_READWRITE）
     void scheduleApplySnapshot(ITfContext* pic, const ipc::SessionSnapshot& snap);
