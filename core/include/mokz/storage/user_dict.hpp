@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mokz/storage/user_dict_bin.hpp"
+#include "mokz/storage/user_dict_import.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -47,7 +48,7 @@ struct UserDictSnapshot {
 // user_dict = false 時はファイルを破壊せずメモリから除外・読込スキップする。
 class UserDict {
 public:
-    static constexpr size_t   kMaxFileBytes = 2u * 1024u * 1024u; // 2 MiB
+    static constexpr size_t   kMaxFileBytes = kUserDictMaxFileBytes; // 2 MiB (共通上限)
     static constexpr size_t   kMaxEntries   = 20000u;
     static constexpr size_t   kMaxWarnings  = 64u;
     static constexpr uint16_t kDefaultPosId = 1851u; // 名詞,一般

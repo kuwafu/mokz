@@ -1,0 +1,345 @@
+#include "test_framework.hpp"
+
+#include "mokz/storage/user_dict.hpp"
+#include "mokz/storage/user_dict_import.hpp"
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <string_view>
+
+#if !defined(_WIN32)
+#include <iconv.h>
+#endif
+
+namespace {
+
+std::filesystem::path makeTempDir(std::string_view tag) {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("mokz_test_ud_import_" + std::string(tag));
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    return dir;
+}
+
+void writeBytes(const std::filesystem::path& path, std::string_view bytes) {
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    ofs.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+}
+
+std::string readBytes(const std::filesystem::path& path) {
+    std::ifstream ifs(path, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(ifs)),
+                       std::istreambuf_iterator<char>());
+}
+
+std::string encodeUtf8ToCp932(std::string_view utf8) {
+#if defined(_WIN32)
+    return {};
+#else
+    iconv_t cd = ::iconv_open("CP932", "UTF-8");
+    if (cd == reinterpret_cast<iconv_t>(-1)) return {};
+    char*  inPtr  = const_cast<char*>(utf8.data());
+    size_t inLeft = utf8.size();
+    std::string out(utf8.size() * 2u + 32u, '\0');
+    char*  outPtr  = out.data();
+    size_t outLeft = out.size();
+    const size_t rc = ::iconv(cd, &inPtr, &inLeft, &outPtr, &outLeft);
+    ::iconv_close(cd);
+    if (rc == static_cast<size_t>(-1)) return {};
+    out.resize(out.size() - outLeft);
+    return out;
+#endif
+}
+
+size_t countTempFiles(const std::filesystem::path& dir) {
+    size_t count = 0u;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        const std::string name = entry.path().filename().string();
+        if (name.find(".tmp") != std::string::npos) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+} // namespace
+
+MOKZ_TEST(UserDictImportValidUtf8AndLineRules) {
+    const auto dir = makeTempDir("utf8");
+    const auto src = dir / "dict.unknown_ext"; // 拡張子は信用しない
+    const auto dst = dir / "user_dict.tsv";
+
+    std::string input = "\xEF\xBB\xBF";
+    input += "# hash comment\r\n";
+    input += "! bang comment\r";
+    input += "   \n";
+    input += "もくず\t藻屑\t名詞\r\n";
+    input += "やまだ\t山田\t姓\r";
+    input += "おもい\t省略品詞\n";          // 3 列目省略 -> 名詞
+    input += "みち\t未知品詞\t副詞\n";      // 未知品詞 -> 名詞
+    input += "よんれつ\t四列\t固有名詞\t備考コメント\n"; // 4 列目以降は無視
+    input += "tabなし不正行\n";             // 無効 1
+    input += "\t空読み\t名詞\n";            // 無効 2
+    input += "あ\t\t名詞\n";                // 無効 3
+    input += "せいぎょ\t表\x07記\t名詞\n";  // 無効 4 (制御文字)
+    input += std::string(129, 'a') + "\t長すぎ読み\t名詞\n"; // 無効 5 (129 文字)
+    input += std::string("ちょうど\t");
+    for (int i = 0; i < 128; ++i) input += "あ"; // 128 文字ちょうど -> 有効
+    input += "\t名詞\n";
+    writeBytes(src, input);
+
+    const auto res = mokz::importUserDictFile(src, dst);
+    EXPECT_TRUE(res.ok);
+    EXPECT_EQ(res.addedCount, size_t{6});
+    EXPECT_EQ(res.duplicateCount, size_t{0});
+    EXPECT_EQ(res.invalidCount, size_t{5});
+    EXPECT_EQ(res.invalidSamples.size(), mokz::kUserDictImportMaxSamples);
+    EXPECT_EQ(countTempFiles(dir), size_t{0});
+
+    const std::string out = readBytes(dst);
+    EXPECT_TRUE(out.find("もくず\t藻屑\t名詞\n") != std::string::npos);
+    EXPECT_TRUE(out.find("やまだ\t山田\t姓\n") != std::string::npos);
+    EXPECT_TRUE(out.find("おもい\t省略品詞\t名詞\n") != std::string::npos);
+    EXPECT_TRUE(out.find("みち\t未知品詞\t名詞\n") != std::string::npos);
+    EXPECT_TRUE(out.find("よんれつ\t四列\t固有名詞\n") != std::string::npos);
+    EXPECT_TRUE(out.find("ちょうど\t") != std::string::npos);
+
+    // 既存 UserDict::loadFromFile で全件クリーンに読み込めること
+    mokz::UserDict ud;
+    const auto warns = ud.loadFromFile(dst);
+    EXPECT_TRUE(warns.empty());
+    EXPECT_EQ(ud.size(), size_t{6});
+
+    // 共通品詞マップが UserDict::mapPosCategoryToId と一致すること
+    EXPECT_EQ(mokz::mapUserDictPosCategoryToId("名詞").value_or(0),
+              mokz::UserDict::mapPosCategoryToId("名詞").value_or(0));
+    EXPECT_FALSE(mokz::mapUserDictPosCategoryToId("副詞").has_value());
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+MOKZ_TEST(UserDictImportCp932) {
+#if !defined(_WIN32)
+    const auto dir = makeTempDir("cp932");
+    const auto src = dir / "msime_export.txt";
+    const auto dst = dir / "user_dict.tsv";
+
+    const std::string utf8 =
+        "!Microsoft IME Dictionary Tool\r\n"
+        "もくず\t藻屑\t名詞\r\n"
+        "とうきょう\t東京\t地名\r\n"
+        "のーと\tノート\t未知\r\n";
+    const std::string cp932 = encodeUtf8ToCp932(utf8);
+    EXPECT_FALSE(cp932.empty());
+    writeBytes(src, cp932);
+
+    const auto res = mokz::importUserDictFile(src, dst);
+    EXPECT_TRUE(res.ok);
+    EXPECT_EQ(res.addedCount, size_t{3});
+    EXPECT_EQ(res.duplicateCount, size_t{0});
+    EXPECT_EQ(res.invalidCount, size_t{0});
+
+    const std::string out = readBytes(dst);
+    EXPECT_TRUE(out.find("もくず\t藻屑\t名詞\n") != std::string::npos);
+    EXPECT_TRUE(out.find("とうきょう\t東京\t地名\n") != std::string::npos);
+    EXPECT_TRUE(out.find("のーと\tノート\t名詞\n") != std::string::npos);
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+#endif
+}
+
+MOKZ_TEST(UserDictImportRejectsBinaryAndOversizeAndSymlink) {
+    const auto dir = makeTempDir("reject");
+    const auto dst = dir / "user_dict.tsv";
+    const std::string orig = "# original\nきそん\t既存\t名詞\n";
+    writeBytes(dst, orig);
+
+    // 1. バイナリ偽装 (.tsv 拡張子でも先頭 4 KiB に \0 があれば拒否)
+    {
+        const auto binFile = dir / "fake.tsv";
+        std::string bytes(5000, 'a');
+        bytes[100] = '\0';
+        writeBytes(binFile, bytes);
+        const auto res = mokz::importUserDictFile(binFile, dst);
+        EXPECT_FALSE(res.ok);
+        EXPECT_FALSE(res.errorReason.empty());
+        EXPECT_EQ(readBytes(dst), orig);
+    }
+
+    // 2. サイズ超過 (> 10 MiB)
+    {
+        const auto bigFile = dir / "big.tsv";
+        {
+            std::ofstream ofs(bigFile, std::ios::binary | std::ios::trunc);
+            std::string chunk(65536, '#');
+            chunk.back() = '\n';
+            for (size_t i = 0; i < 161u; ++i) { // 10.06 MiB
+                ofs.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+            }
+        }
+        const auto res = mokz::importUserDictFile(bigFile, dst);
+        EXPECT_FALSE(res.ok);
+        EXPECT_FALSE(res.errorReason.empty());
+        EXPECT_EQ(readBytes(dst), orig);
+    }
+
+#if !defined(_WIN32)
+    // 3. シンボリックリンク拒否
+    {
+        const auto realFile = dir / "real.tsv";
+        const auto linkFile = dir / "link.tsv";
+        writeBytes(realFile, "てすと\t試験\t名詞\n");
+        std::error_code ec;
+        std::filesystem::create_symlink(realFile, linkFile, ec);
+        if (!ec) {
+            const auto res = mokz::importUserDictFile(linkFile, dst);
+            EXPECT_FALSE(res.ok);
+            EXPECT_EQ(readBytes(dst), orig);
+        }
+    }
+#endif
+
+    // 4. UTF-8 でも CP932 でもない不正バイト列拒否
+    {
+        const auto badEnc = dir / "bad_enc.tsv";
+        writeBytes(badEnc, "\xFF\xFE\xFD\xFC\t\x80\x81\n");
+        const auto res = mokz::importUserDictFile(badEnc, dst);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(readBytes(dst), orig);
+    }
+
+    EXPECT_EQ(countTempFiles(dir), size_t{0});
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+MOKZ_TEST(UserDictImportFormatGuardNonDestructive) {
+    const auto dir = makeTempDir("guard");
+    const auto dst = dir / "user_dict.tsv";
+    const std::string orig = "きそん\t既存\t名詞\n";
+    writeBytes(dst, orig);
+
+    // 1. 有効行 0 件
+    {
+        const auto zero = dir / "zero.tsv";
+        writeBytes(zero, "# comment only\n\nno_tab_here\n");
+        const auto res = mokz::importUserDictFile(zero, dst);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(readBytes(dst), orig);
+    }
+
+    // 2. 対象 11 行中 10 行不正 (90.9% > 90%) -> リジェクト
+    {
+        const auto mostlyBad = dir / "mostly_bad.tsv";
+        std::string s = "せいかく\t正確\t名詞\n";
+        for (int i = 0; i < 10; ++i) s += "bad_line_no_tab_" + std::to_string(i) + "\n";
+        writeBytes(mostlyBad, s);
+        const auto res = mokz::importUserDictFile(mostlyBad, dst);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(readBytes(dst), orig);
+    }
+
+    // 3. 境界: 対象 10 行中 9 行不正 (ちょうど 90.0%) -> 許可
+    {
+        const auto edgeOk = dir / "edge_ok.tsv";
+        std::string s = "ぎりぎり\t境界\t名詞\n";
+        for (int i = 0; i < 9; ++i) s += "bad_line_" + std::to_string(i) + "\n";
+        writeBytes(edgeOk, s);
+        const auto res = mokz::importUserDictFile(edgeOk, dst);
+        EXPECT_TRUE(res.ok);
+        EXPECT_EQ(res.addedCount, size_t{1});
+        EXPECT_EQ(res.invalidCount, size_t{9});
+        EXPECT_TRUE(readBytes(dst).find("ぎりぎり\t境界\t名詞\n") != std::string::npos);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+MOKZ_TEST(UserDictImportDuplicateSkipAndNoWriteWhenUnchanged) {
+    const auto dir = makeTempDir("dup");
+    const auto dst = dir / "user_dict.tsv";
+    const auto src = dir / "import.tsv";
+
+    // 末尾改行なし + BOM あり既存辞書
+    const std::string orig = "\xEF\xBB\xBF" "あ\t亜\t名詞\nきそん\t既存\t名詞";
+    writeBytes(dst, orig);
+    const auto origMtime = std::filesystem::last_write_time(dst);
+
+    // すべて既存と重複 -> addedCount == 0 なのでファイル内容・構造を触らない
+    writeBytes(src, "あ\t亜\t固有名詞\nきそん\t既存\t名詞\n");
+    const auto res0 = mokz::importUserDictFile(src, dst);
+    EXPECT_TRUE(res0.ok);
+    EXPECT_EQ(res0.addedCount, size_t{0});
+    EXPECT_EQ(res0.duplicateCount, size_t{2});
+    EXPECT_EQ(readBytes(dst), orig);
+    EXPECT_TRUE(std::filesystem::last_write_time(dst) == origMtime);
+
+    // 新規 + ファイル内重複 + 既存重複の混在
+    writeBytes(src,
+               "あ\t亜\t名詞\n"
+               "しんき\t新規\t名詞\n"
+               "しんき\t新規\t固有名詞\n"
+               "べつ\t別表記\t名詞\n");
+    const auto res1 = mokz::importUserDictFile(src, dst);
+    EXPECT_TRUE(res1.ok);
+    EXPECT_EQ(res1.addedCount, size_t{2});
+    EXPECT_EQ(res1.duplicateCount, size_t{2});
+    EXPECT_EQ(res1.invalidCount, size_t{0});
+
+    const std::string merged = readBytes(dst);
+    EXPECT_TRUE(merged.find("きそん\t既存\t名詞\nしんき\t新規\t名詞\nべつ\t別表記\t名詞\n") !=
+                std::string::npos);
+    EXPECT_EQ(countTempFiles(dir), size_t{0});
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+MOKZ_TEST(UserDictImportRejectsMergedOverMaxFileBytes) {
+    const auto dir = makeTempDir("merged_cap");
+    const auto dst = dir / "user_dict.tsv";
+    const auto src = dir / "import.tsv";
+
+    // 定数が UserDict::kMaxFileBytes と同一であることを保証
+    EXPECT_EQ(mokz::kUserDictMaxFileBytes, mokz::UserDict::kMaxFileBytes);
+
+    // 既存 user_dict.tsv を上限 (2 MiB) ちょうど付近まで埋める
+    std::string orig;
+    orig.reserve(mokz::UserDict::kMaxFileBytes);
+    orig.append("きそん\t既存\t名詞\n");
+    const std::string padLine = "# " + std::string(120, 'p') + "\n";
+    while (orig.size() + padLine.size() < mokz::UserDict::kMaxFileBytes) {
+        orig.append(padLine);
+    }
+    writeBytes(dst, orig);
+    const auto origMtime = std::filesystem::last_write_time(dst);
+
+    // 追記で 2 MiB を超える入力 -> 丸ごと拒否され、既存 user_dict.tsv は非破壊
+    std::string tooBigAppend;
+    for (int i = 0; i < 20; ++i) {
+        tooBigAppend += "よみ" + std::to_string(i) + "\t表記" + std::to_string(i) + "\t名詞\n";
+    }
+    EXPECT_TRUE(orig.size() + tooBigAppend.size() > mokz::UserDict::kMaxFileBytes);
+    writeBytes(src, tooBigAppend);
+
+    const auto res = mokz::importUserDictFile(src, dst);
+    EXPECT_FALSE(res.ok);
+    EXPECT_EQ(res.addedCount, size_t{0});
+    EXPECT_TRUE(res.errorReason.find("2 MiB") != std::string::npos);
+    EXPECT_EQ(readBytes(dst), orig);
+    EXPECT_TRUE(std::filesystem::last_write_time(dst) == origMtime);
+    EXPECT_EQ(countTempFiles(dir), size_t{0});
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+MOKZ_TEST_MAIN()

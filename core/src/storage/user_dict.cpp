@@ -1,4 +1,5 @@
 #include "mokz/storage/user_dict.hpp"
+#include "mokz/storage/user_dict_import.hpp"
 #include "mokz/input/kana_utils.hpp"
 #include <stage1_engine.hpp>
 
@@ -254,21 +255,7 @@ hp_ime::UserDictView UserDictSnapshot::makeStage1View() const noexcept {
 }
 
 std::optional<uint16_t> UserDict::mapPosCategoryToId(std::string_view category) noexcept {
-    const std::string_view c = trimAscii(category);
-    if (c.empty()) return kDefaultPosId;
-
-    // リポジトリ内（node_scoring_config.hpp / stage1_engine.hpp）で検証済みの Mozc id.def ID のみ固定マッピングする。
-    // 未検証のカテゴリ（副詞・感動詞・組織 等）は推測 ID を使わず nullopt を返し、呼び出し側で 1851 へフォールバック＋警告する。
-    if (c == "名詞" || c == "一般名詞" || c == "名詞,一般") return uint16_t{1851u};
-    if (c == "サ変名詞" || c == "サ変" || c == "名詞,サ変接続") return uint16_t{1841u};
-    if (c == "固有名詞" || c == "名詞,固有名詞,一般") return uint16_t{1920u};
-    if (c == "人名" || c == "名詞,固有名詞,人名,一般") return uint16_t{1921u};
-    if (c == "名" || c == "名詞,固有名詞,人名,名") return uint16_t{1922u};
-    if (c == "姓" || c == "名詞,固有名詞,人名,姓") return uint16_t{1923u};
-    if (c == "地名" || c == "地域" || c == "名詞,固有名詞,地域,一般") return uint16_t{1924u};
-    if (c == "接尾人名" || c == "名詞,接尾,人名") return uint16_t{1999u};
-    if (c == "数" || c == "数詞" || c == "名詞,数") return uint16_t{2044u};
-    return std::nullopt;
+    return mapUserDictPosCategoryToId(category);
 }
 
 void UserDict::setEnabled(bool enabled) {

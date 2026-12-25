@@ -30,6 +30,7 @@ target_include_directories(mokz_core PUBLIC
 
 target_link_libraries(mokz_core PUBLIC
     mokz_config
+    mokz_user_dict_import
     hp_ime_static
     marisa_static
 )

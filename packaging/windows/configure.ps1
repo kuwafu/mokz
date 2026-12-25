@@ -68,11 +68,13 @@ function Read-CurrentMokzConfig {
     param([string]$ExePath)
 
     $cfg = [PSCustomObject]@{
-        Profile    = "mozc"
-        UserDict   = $true
-        Learning   = $true
-        ConfigPath = (Join-Path $env:LOCALAPPDATA "Mokz\config.ini")
-        Loaded     = $false
+        Profile         = "mozc"
+        UserDict        = $true
+        UserDictRescore = $true
+        Learning        = $true
+        LearningRescore = $true
+        ConfigPath      = (Join-Path $env:LOCALAPPDATA "Mokz\config.ini")
+        Loaded          = $false
     }
 
     if (-not $ExePath) {
@@ -104,10 +106,20 @@ function Read-CurrentMokzConfig {
                     if ($v -eq "true")  { $cfg.UserDict = $true }
                     if ($v -eq "false") { $cfg.UserDict = $false }
                 }
+                "user_dict_rescore" {
+                    $v = $val.ToLowerInvariant()
+                    if ($v -eq "true")  { $cfg.UserDictRescore = $true }
+                    if ($v -eq "false") { $cfg.UserDictRescore = $false }
+                }
                 "learning" {
                     $v = $val.ToLowerInvariant()
                     if ($v -eq "true")  { $cfg.Learning = $true }
                     if ($v -eq "false") { $cfg.Learning = $false }
+                }
+                "learning_rescore" {
+                    $v = $val.ToLowerInvariant()
+                    if ($v -eq "true")  { $cfg.LearningRescore = $true }
+                    if ($v -eq "false") { $cfg.LearningRescore = $false }
                 }
                 "config_path" {
                     if ($val) {
@@ -150,7 +162,7 @@ if ($WizardMode) {
 } else {
     $form.Text = "Mokz 設定"
 }
-$form.ClientSize      = New-Object System.Drawing.Size(390, 260)
+$form.ClientSize      = New-Object System.Drawing.Size(390, 306)
 $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
 $form.MaximizeBox     = $false
 $form.MinimizeBox     = $false
@@ -177,7 +189,7 @@ $radMsIme.AutoSize = $true
 $radMsIme.Checked  = ($current.Profile -eq "msime")
 $grpProfile.Controls.Add($radMsIme)
 
-# 2. ユーザー辞書（ON/OFF）
+# 2. ユーザー辞書（ON/OFF）＋子トグル
 $chkUserDict = New-Object System.Windows.Forms.CheckBox
 $chkUserDict.Text     = "ユーザー辞書を有効にする (user_dict)"
 $chkUserDict.Location = New-Object System.Drawing.Point(20, 102)
@@ -185,18 +197,41 @@ $chkUserDict.AutoSize = $true
 $chkUserDict.Checked  = [bool]$current.UserDict
 $form.Controls.Add($chkUserDict)
 
-# 3. 学習機能（ON/OFF）
+$chkUserDictRescore = New-Object System.Windows.Forms.CheckBox
+$chkUserDictRescore.Text     = "スコア再計算に反映する (user_dict_rescore)"
+$chkUserDictRescore.Location = New-Object System.Drawing.Point(40, 126)
+$chkUserDictRescore.AutoSize = $true
+$chkUserDictRescore.Checked  = [bool]$current.UserDictRescore
+$form.Controls.Add($chkUserDictRescore)
+
+# 3. 学習機能（ON/OFF）＋子トグル
 $chkLearning = New-Object System.Windows.Forms.CheckBox
 $chkLearning.Text     = "学習機能を有効にする (learning)"
-$chkLearning.Location = New-Object System.Drawing.Point(20, 132)
+$chkLearning.Location = New-Object System.Drawing.Point(20, 156)
 $chkLearning.AutoSize = $true
 $chkLearning.Checked  = [bool]$current.Learning
 $form.Controls.Add($chkLearning)
 
+$chkLearningRescore = New-Object System.Windows.Forms.CheckBox
+$chkLearningRescore.Text     = "スコア再計算に反映する (learning_rescore)"
+$chkLearningRescore.Location = New-Object System.Drawing.Point(40, 180)
+$chkLearningRescore.AutoSize = $true
+$chkLearningRescore.Checked  = [bool]$current.LearningRescore
+$form.Controls.Add($chkLearningRescore)
+
+# 親が OFF のときは非破壊グレーアウト（Checked 値は保持）
+$syncRescoreEnabled = {
+    $chkUserDictRescore.Enabled = [bool]$chkUserDict.Checked
+    $chkLearningRescore.Enabled = [bool]$chkLearning.Checked
+}
+$chkUserDict.Add_CheckedChanged($syncRescoreEnabled)
+$chkLearning.Add_CheckedChanged($syncRescoreEnabled)
+& $syncRescoreEnabled
+
 # 4. 設定・辞書フォルダを開くボタン
 $btnOpenDir = New-Object System.Windows.Forms.Button
 $btnOpenDir.Text     = "設定・辞書フォルダを開く"
-$btnOpenDir.Location = New-Object System.Drawing.Point(16, 170)
+$btnOpenDir.Location = New-Object System.Drawing.Point(16, 216)
 $btnOpenDir.Size     = New-Object System.Drawing.Size(200, 30)
 $btnOpenDir.Add_Click({
     try {
@@ -219,7 +254,7 @@ $form.Controls.Add($btnOpenDir)
 # 保存 / キャンセル（ウィザード時はスキップ）
 $btnSave = New-Object System.Windows.Forms.Button
 $btnSave.Text         = "保存"
-$btnSave.Location     = New-Object System.Drawing.Point(198, 214)
+$btnSave.Location     = New-Object System.Drawing.Point(198, 260)
 $btnSave.Size         = New-Object System.Drawing.Size(84, 30)
 $btnSave.DialogResult = [System.Windows.Forms.DialogResult]::OK
 $form.AcceptButton    = $btnSave
@@ -231,7 +266,7 @@ if ($WizardMode) {
 } else {
     $btnCancel.Text = "キャンセル"
 }
-$btnCancel.Location     = New-Object System.Drawing.Point(290, 214)
+$btnCancel.Location     = New-Object System.Drawing.Point(290, 260)
 $btnCancel.Size         = New-Object System.Drawing.Size(84, 30)
 $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
 $form.CancelButton      = $btnCancel
@@ -243,12 +278,14 @@ if ($dialogResult -ne [System.Windows.Forms.DialogResult]::OK) {
     exit 0
 }
 
-$selectedProfile  = if ($radMsIme.Checked) { "msime" } else { "mozc" }
-$selectedUserDict = if ($chkUserDict.Checked) { "on" } else { "off" }
-$selectedLearning = if ($chkLearning.Checked) { "on" } else { "off" }
+$selectedProfile         = if ($radMsIme.Checked) { "msime" } else { "mozc" }
+$selectedUserDict        = if ($chkUserDict.Checked) { "on" } else { "off" }
+$selectedUserDictRescore = if ($chkUserDictRescore.Checked) { "on" } else { "off" }
+$selectedLearning        = if ($chkLearning.Checked) { "on" } else { "off" }
+$selectedLearningRescore = if ($chkLearningRescore.Checked) { "on" } else { "off" }
 $form.Dispose()
 
-$saveArgs = "config --profile $selectedProfile --user-dict $selectedUserDict --learning $selectedLearning"
+$saveArgs = "config --profile $selectedProfile --user-dict $selectedUserDict --user-dict-rescore $selectedUserDictRescore --learning $selectedLearning --learning-rescore $selectedLearningRescore"
 $saveRes = Invoke-MokzConfigCli -ExePath $resolvedCli -Arguments $saveArgs
 if ($saveRes.ExitCode -ne 0) {
     $detail = if ($saveRes.StdErr) { $saveRes.StdErr.Trim() } else { "終了コード: $($saveRes.ExitCode)" }

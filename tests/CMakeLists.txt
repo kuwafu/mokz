@@ -63,6 +63,12 @@ if(MOKZ_BUILD_CORE)
         target_compile_options(test_phase3_msime_and_user_dict PRIVATE -Wstack-usage=8192)
     endif()
 
+    # ユーザー辞書取り込みパーサ / マージ単体テスト
+    mokz_add_core_test(test_user_dict_import test_user_dict_import.cpp)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(test_user_dict_import PRIVATE -Wstack-usage=8192)
+    endif()
+
     # Issue #34: Linux フロントエンド（IBus / Fcitx5）の境界ガード・IC 分離ロジック単体テスト（全 OS 共通実行）
     add_executable(test_linux_frontend_guards test_linux_frontend_guards.cpp)
     target_include_directories(test_linux_frontend_guards PRIVATE "${CMAKE_SOURCE_DIR}/frontends/ibus")

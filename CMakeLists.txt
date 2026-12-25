@@ -88,6 +88,22 @@ else()
     target_compile_options(mokz_config PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
+# 緩いユーザー辞書 TSV パーサ / マージ共通モジュール（mokz_core / mokz_settings / tests 共有）
+add_library(mokz_user_dict_import STATIC
+    core/src/storage/user_dict_import.cpp
+)
+target_include_directories(mokz_user_dict_import PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/include"
+)
+target_link_libraries(mokz_user_dict_import PUBLIC
+    mokz_config
+)
+if(MSVC)
+    target_compile_options(mokz_user_dict_import PRIVATE /utf-8 /W4 /permissive- /EHsc /Zc:__cplusplus)
+else()
+    target_compile_options(mokz_user_dict_import PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 if(MOKZ_BUILD_CONFIG_CLI)
     add_subdirectory(cli)
 endif()

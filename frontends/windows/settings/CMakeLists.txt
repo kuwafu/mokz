@@ -15,9 +15,11 @@ if(MOKZ_BUILD_WIN_SETTINGS)
 
     target_link_libraries(mokz_settings PRIVATE
         mokz_config
+        mokz_user_dict_import
         user32
         gdi32
         shell32
+        comdlg32
         comctl32
         ole32
         kernel32

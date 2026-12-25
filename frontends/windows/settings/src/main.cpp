@@ -6,15 +6,18 @@
 #endif
 #include <windows.h>
 #include <commctrl.h>
+#include <commdlg.h>
 #include <shellapi.h>
 
 #include "mokz/config/mokz_config.hpp"
+#include "mokz/storage/user_dict_import.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -41,10 +44,11 @@ constexpr int kIdLblWarning    = 1010;
 constexpr int kIdBtnDefaults        = 1011;
 constexpr int kIdChkUserDictRescore = 1012;
 constexpr int kIdChkLearningRescore = 1013;
+constexpr int kIdBtnImportDict      = 1014;
 constexpr int kIdBtnSave            = IDOK;
 constexpr int kIdBtnCancel          = IDCANCEL;
 
-constexpr int kBaseClientW = 440;
+constexpr int kBaseClientW = 468;
 constexpr int kBaseClientH = 354;
 
 using PfnGetDpiForWindow = UINT(WINAPI*)(HWND);
@@ -144,9 +148,10 @@ struct SettingsState {
     HWND chkUserDictRescore = nullptr;
     HWND chkLearning        = nullptr;
     HWND chkLearningRescore = nullptr;
-    HWND btnOpenDir  = nullptr;
-    HWND btnOpenDict = nullptr;
-    HWND lblHint     = nullptr;
+    HWND btnOpenDir    = nullptr;
+    HWND btnOpenDict   = nullptr;
+    HWND btnImportDict = nullptr;
+    HWND lblHint       = nullptr;
     HWND lblWarning  = nullptr;
     HWND btnDefaults = nullptr;
     HWND btnSave     = nullptr;
@@ -182,25 +187,26 @@ void moveChild(HWND child, int x, int y, int w, int h, int dpi) noexcept {
 
 void layoutControls(SettingsState& st) noexcept {
     const int d = st.dpi;
-    moveChild(st.grpProfile,  16,  14, 408,  68, d);
+    moveChild(st.grpProfile,  16,  14, 436,  68, d);
     moveChild(st.radMozc,     34,  40, 160,  26, d);
     moveChild(st.radMsIme,   216,  40, 180,  26, d);
 
-    moveChild(st.grpFeatures,        16,  92, 408, 130, d);
-    moveChild(st.chkUserDict,        34, 114, 372,  24, d);
-    moveChild(st.chkUserDictRescore, 54, 138, 352,  22, d);
-    moveChild(st.chkLearning,        34, 166, 372,  24, d);
-    moveChild(st.chkLearningRescore, 54, 190, 352,  22, d);
+    moveChild(st.grpFeatures,        16,  92, 436, 130, d);
+    moveChild(st.chkUserDict,        34, 114, 400,  24, d);
+    moveChild(st.chkUserDictRescore, 54, 138, 380,  22, d);
+    moveChild(st.chkLearning,        34, 166, 400,  24, d);
+    moveChild(st.chkLearningRescore, 54, 190, 380,  22, d);
 
-    moveChild(st.btnOpenDir,  16, 234, 200,  30, d);
-    moveChild(st.btnOpenDict, 224, 234, 200,  30, d);
+    moveChild(st.btnOpenDir,    16, 234, 168,  30, d);
+    moveChild(st.btnOpenDict,  192, 234, 144,  30, d);
+    moveChild(st.btnImportDict, 344, 234, 108,  30, d);
 
-    moveChild(st.lblHint,     16, 272, 408,  20, d);
-    moveChild(st.lblWarning,  16, 290, 408,  18, d);
+    moveChild(st.lblHint,     16, 272, 436,  20, d);
+    moveChild(st.lblWarning,  16, 290, 436,  18, d);
 
     moveChild(st.btnDefaults, 16, 312, 108,  28, d);
-    moveChild(st.btnSave,    204, 312, 120,  28, d);
-    moveChild(st.btnCancel,  332, 312,  92,  28, d);
+    moveChild(st.btnSave,    232, 312, 120,  28, d);
+    moveChild(st.btnCancel,  360, 312,  92,  28, d);
 }
 
 void calcOuterWindowSize(HWND hwnd, int dpi, int& outW, int& outH) noexcept {
@@ -521,6 +527,100 @@ void openUserDictFile(HWND hwnd, const SettingsState& st) {
     }
 }
 
+void importUserDictFiles(HWND hwnd,
+                         const SettingsState& st,
+                         const std::vector<std::filesystem::path>& paths) {
+    if (paths.empty()) return;
+    if (!ensureDirectoryExists(hwnd, st.dataDir)) {
+        return;
+    }
+
+    const bool multiFile = (paths.size() > 1u);
+    bool   anySucceeded  = false;
+    size_t totalAdded    = 0u;
+    size_t totalDup      = 0u;
+    size_t totalInvalid  = 0u;
+    std::vector<std::wstring> failedLines;
+    std::vector<std::wstring> sampleLines;
+
+    for (const auto& srcPath : paths) {
+        const mokz::UserDictImportResult res = mokz::importUserDictFile(srcPath, st.userDictPath);
+        const std::wstring name = srcPath.filename().wstring();
+        if (!res.ok) {
+            std::wstring line;
+            if (multiFile && !name.empty()) {
+                line = name + L": ";
+            }
+            line += utf8ToWide(res.errorReason);
+            failedLines.push_back(std::move(line));
+            continue;
+        }
+        anySucceeded = true;
+        totalAdded   += res.addedCount;
+        totalDup     += res.duplicateCount;
+        totalInvalid += res.invalidCount;
+        for (const auto& sample : res.invalidSamples) {
+            if (sampleLines.size() >= mokz::kUserDictImportMaxSamples) break;
+            std::wstring sLine = L"  ";
+            if (multiFile && !name.empty()) {
+                sLine += name + L" ";
+            }
+            sLine += L"L" + std::to_wstring(sample.lineNo) + L": " + utf8ToWide(sample.reason);
+            sampleLines.push_back(std::move(sLine));
+        }
+    }
+
+    if (!anySucceeded) {
+        std::wstring msg;
+        for (size_t i = 0; i < failedLines.size(); ++i) {
+            if (i > 0u) msg += L"\n";
+            msg += failedLines[i];
+        }
+        msg += L"\n既存の user_dict.tsv は変更されていません。";
+        ::MessageBoxW(hwnd, msg.c_str(), kAppTitle, MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    std::wstring msg =
+        L"追加 " + std::to_wstring(totalAdded) +
+        L" 件 / 重複スキップ " + std::to_wstring(totalDup) +
+        L" 件 / 読み込み不可 " + std::to_wstring(totalInvalid) + L" 件";
+    if (totalInvalid > 0u && !sampleLines.empty()) {
+        msg += L"\n\n読み込み不可（先頭 " + std::to_wstring(sampleLines.size()) + L" 件）:";
+        for (const auto& sLine : sampleLines) {
+            msg += L"\n" + sLine;
+        }
+    }
+    if (!failedLines.empty()) {
+        msg += L"\n\n取り込めなかったファイル:";
+        for (const auto& fLine : failedLines) {
+            msg += L"\n  " + fLine;
+        }
+    }
+
+    const UINT icon = failedLines.empty() ? MB_ICONINFORMATION : MB_ICONWARNING;
+    ::MessageBoxW(hwnd, msg.c_str(), kAppTitle, MB_OK | icon);
+}
+
+void promptAndImportUserDict(HWND hwnd, const SettingsState& st) {
+    std::vector<wchar_t> fileBuf(4096u, L'\0');
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner   = hwnd;
+    ofn.lpstrFilter =
+        L"辞書ファイル (*.tsv;*.txt)\0*.tsv;*.txt\0すべてのファイル (*.*)\0*.*\0\0";
+    ofn.lpstrFile   = fileBuf.data();
+    ofn.nMaxFile    = static_cast<DWORD>(fileBuf.size());
+    ofn.lpstrTitle  = L"ユーザー辞書に取り込むファイルを選択";
+    ofn.Flags       = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+
+    if (::GetOpenFileNameW(&ofn) == FALSE) {
+        return;
+    }
+    const std::vector<std::filesystem::path> paths{std::filesystem::path(fileBuf.data())};
+    importUserDictFiles(hwnd, st, paths);
+}
+
 bool saveSettings(HWND hwnd, const SettingsState& st) {
     mokz::ConfigPatch patch;
     const bool isMsIme = (::SendMessageW(st.radMsIme, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -588,6 +688,9 @@ bool createAllControls(HWND hwnd, SettingsState& st, HINSTANCE hInst) noexcept {
     st.btnOpenDict = createCtrl(
         hwnd, L"BUTTON", L"user_dict.tsv を開く",
         BS_PUSHBUTTON | WS_TABSTOP, kIdBtnOpenDict, hInst);
+    st.btnImportDict = createCtrl(
+        hwnd, L"BUTTON", L"辞書を取り込む",
+        BS_PUSHBUTTON | WS_TABSTOP, kIdBtnImportDict, hInst);
 
     st.lblHint = createCtrl(
         hwnd, L"STATIC", L"設定は再インストール不要で自動反映されます。",
@@ -611,6 +714,7 @@ bool createAllControls(HWND hwnd, SettingsState& st, HINSTANCE hInst) noexcept {
            st.chkUserDictRescore != nullptr && st.chkLearning != nullptr &&
            st.chkLearningRescore != nullptr &&
            st.btnOpenDir != nullptr && st.btnOpenDict != nullptr &&
+           st.btnImportDict != nullptr &&
            st.lblHint != nullptr && st.lblWarning != nullptr &&
            st.btnDefaults != nullptr && st.btnSave != nullptr && st.btnCancel != nullptr;
 }
@@ -636,6 +740,7 @@ LRESULT CALLBACK settingsWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         applyFontToChildren(hwnd, st->uiFont);
         layoutControls(*st);
         applyConfigToControls(*st, st->initialConfig);
+        ::DragAcceptFiles(hwnd, TRUE);
 
         int winW = 0;
         int winH = 0;
@@ -697,6 +802,9 @@ LRESULT CALLBACK settingsWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         case kIdBtnOpenDict:
             openUserDictFile(hwnd, *st);
             return 0;
+        case kIdBtnImportDict:
+            promptAndImportUserDict(hwnd, *st);
+            return 0;
         case kIdBtnDefaults:
             applyConfigToControls(*st, mokz::MokzConfig{});
             return 0;
@@ -713,11 +821,36 @@ LRESULT CALLBACK settingsWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
     }
 
+    case WM_DROPFILES: {
+        const HDROP hDrop = reinterpret_cast<HDROP>(wParam);
+        std::vector<std::filesystem::path> paths;
+        if (st != nullptr) {
+            const UINT fileCount = ::DragQueryFileW(hDrop, 0xFFFFFFFFu, nullptr, 0);
+            paths.reserve(fileCount);
+            for (UINT i = 0; i < fileCount; ++i) {
+                const UINT len = ::DragQueryFileW(hDrop, i, nullptr, 0);
+                if (len == 0u) continue;
+                std::wstring buf(static_cast<size_t>(len) + 1u, L'\0');
+                const UINT copied = ::DragQueryFileW(hDrop, i, buf.data(), len + 1u);
+                if (copied > 0u) {
+                    buf.resize(copied);
+                    paths.emplace_back(std::move(buf));
+                }
+            }
+        }
+        ::DragFinish(hDrop);
+        if (st != nullptr && !paths.empty()) {
+            importUserDictFiles(hwnd, *st, paths);
+        }
+        return 0;
+    }
+
     case WM_CLOSE:
         ::DestroyWindow(hwnd);
         return 0;
 
     case WM_DESTROY:
+        ::DragAcceptFiles(hwnd, FALSE);
         if (st != nullptr) {
             st->releaseFont();
         }
