@@ -432,13 +432,15 @@ MOKZ_TEST(CandidatePagination200Items) {
 }
 
 MOKZ_TEST(Issue4And6CompositionPreservingOpenCloseAndTempAsciiMirror) {
-    // 1. MS-IME 準拠: コンポジション進行中の一時英数モード（Shift+大文字）および英数モードでも、
-    //    Windows 11 タスクバー表示（「A」⇔「あ」）と連動するよう OPENCLOSE=0 / ALPHANUMERIC へ即時同期すること
+    // 1. コンポジション進行中（hasComposition == true）はホスト（PC版LINE / Qt 等）による
+    //    コンパートメント変更起因の OnCompositionTerminated 連鎖・強制破棄を防ぐため
+    //    OPENCLOSE=1 / CONVERSION=JAPANESE を維持し、タスクバー表示（「A」⇔「あ」）は
+    //    CLangBarItemButton 側で即時更新する。
     const auto compOff = computeCompartmentSyncValues(/*imeOpen=*/false, /*hasComposition=*/true);
-    EXPECT_FALSE(compOff.openCloseValue);
-    EXPECT_EQ(compOff.conversionModeValue, kConvModeAlphanumeric);
-    EXPECT_FALSE(computeEffectiveImeOpen(true, compOff.openCloseValue,
-                                         true, compOff.conversionModeValue, true));
+    EXPECT_TRUE(compOff.openCloseValue);
+    EXPECT_EQ(compOff.conversionModeValue, kConvModeJapanese);
+    EXPECT_TRUE(computeEffectiveImeOpen(true, compOff.openCloseValue,
+                                        true, compOff.conversionModeValue, false));
 
     // コンポジション中にかなモード（imeOpen == true）へ戻す場合: OPENCLOSE=1, CONVERSION=JAPANESE
     const auto compOn = computeCompartmentSyncValues(/*imeOpen=*/true, /*hasComposition=*/true);
@@ -481,8 +483,9 @@ MOKZ_TEST(Issue4And6CompositionPreservingOpenCloseAndTempAsciiMirror) {
     EXPECT_FALSE(shouldEatKeyUp(kVkMenu));
 
     // 3. Issue #8/#9: 一時英語入力モード (tempAsciiMode == true, snap.imeOpen == false) 中は
-    //    effectiveImeOpen() == false（タスクバー「A」・OPENCLOSE=0）となり、
-    //    Enter / Space / 日英境界復帰で自動で true（タスクバー「あ」・OPENCLOSE=1）へ戻ること。
+    //    effectiveImeOpen() == false（言語バー「A」）となる一方、
+    //    未確定継続中 (hasComposition == true) のコンパートメントは OPENCLOSE=1 を維持して
+    //    ホスト起因の強制終了を防ぎ、確定後 (hasComposition == false) に実効モードへ同期する。
     //    手動 OFF (imeOpen == false) は Enter / Space 確定スナップショットで勝手に「あ」へ戻らないこと。
     LocalMirrorState tempEn;
     tempEn.imeOpen        = true;
@@ -496,7 +499,9 @@ MOKZ_TEST(Issue4And6CompositionPreservingOpenCloseAndTempAsciiMirror) {
     shiftSnap.imeOpen        = false;
     tempEn.updateFromSnapshot(shiftSnap);
     EXPECT_FALSE(tempEn.effectiveImeOpen());
-    EXPECT_FALSE(computeCompartmentSyncValues(tempEn.effectiveImeOpen(), tempEn.hasComposition).openCloseValue);
+    EXPECT_TRUE(computeCompartmentSyncValues(tempEn.effectiveImeOpen(), tempEn.hasComposition).openCloseValue);
+    EXPECT_EQ(computeCompartmentSyncValues(tempEn.effectiveImeOpen(), tempEn.hasComposition).conversionModeValue,
+              kConvModeJapanese);
 
     // 一時英語中に半角/全角トグル -> tempAsciiMode 解除＋SetImeOpen で日本語へ戻る
     EXPECT_EQ(applyCompositionPreservingToggle(tempEn), CommitActionKind::SetImeOpen);

@@ -351,14 +351,15 @@ bool computeEffectiveImeOpen(bool hasOpen,
 }
 
 CompartmentSyncValues computeCompartmentSyncValues(bool imeOpen, bool hasComposition) noexcept {
-    (void)hasComposition;
     CompartmentSyncValues out;
-    // Issue #8 / #9 (MS-IME 準拠):
-    // コンポジション進行中の一時英数モード（Shift+大文字）および半角/全角切替でも、
-    // Windows 11 タスクバー表示（「あ」⇔「A」）へ即時反映されるよう
-    // GUID_COMPARTMENT_KEYBOARD_OPENCLOSE / INPUTMODE_CONVERSION を実効モードへ同期する。
-    out.openCloseValue      = imeOpen;
-    out.conversionModeValue = imeOpen ? kConvModeJapanese : kConvModeAlphanumeric;
+    // 未確定進行中（hasComposition == true）はホスト（PC版LINE / Qt 等）による
+    // コンパートメント変更起因の OnCompositionTerminated 連鎖・強制破棄を防ぐため
+    // OPENCLOSE=1 / INPUTMODE_CONVERSION=JAPANESE を維持し、タスクバー表示は
+    // CLangBarItemButton (GUID_LBI_INPUTMODE) 側で即時更新する。
+    // コンポジション終了後（hasComposition == false）に初めて実効モードへ同期する。
+    const bool syncOpen     = hasComposition ? true : imeOpen;
+    out.openCloseValue      = syncOpen;
+    out.conversionModeValue = syncOpen ? kConvModeJapanese : kConvModeAlphanumeric;
     return out;
 }
 

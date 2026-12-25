@@ -2679,7 +2679,7 @@ public:
                                 for (size_t pk = 1u; pk < max_parents; ++pk) {
                                     if (best_p[pk] < 0) continue;
                                     const bool deep_lm_ctx =
-                                        is_func_tok && ws.arena[best_p[pk]].depth >= 2u && lm_hdr_->counts[0] > 0u;
+                                        is_func_tok && ws.arena[best_p[pk]].depth >= 2u && hasUnigramTable();
                                     const int32_t pk_margin =
                                         deep_lm_ctx ? cfg.func_token_deep_parent_margin : cfg.second_parent_margin;
                                     if (best_c[pk] < saturateAddInt32(best_c[0], pk_margin)) {

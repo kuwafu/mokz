@@ -336,16 +336,13 @@ jobs:
 
           ### 主な変更点（__TAG__）
 
-          - **ユーザー辞書取り込み機能（共通コア `mokz_user_dict_import`）**:
-            - `UserDict::kMaxFileBytes` と共通の **2 MiB** 上限（入力読込上限 10 MiB、マージ後 2 MiB 超過時は非破壊で丸ごと拒否）・拡張子非依存の検査・UTF-8 / CP932 自動判定・バイナリ偽装／全滅ガード・重複スキップ・同一フォルダ一時ファイル＋アトミック置換を共通モジュールとして実装しました。
-          - **Windows 設定 UI / 初期設定ダイアログ強化**:
-            - `Mokz 設定`（`mokz_settings.exe`）にファイルのドラッグ＆ドロップ（複数ファイル対応）と「辞書を取り込む」ボタンを追加し、結果を 1 回のダイアログで通知します。
-            - `Mokz 初期設定` ダイアログ（`configure.ps1`）に `user_dict_rescore` / `learning_rescore` チェックボックスを追加しました（親 OFF 時は非破壊グレーアウト）。
-          - **Linux 導線・設定露出の同期**:
-            - `mokz dict import <file...>` CLI サブコマンドを追加しました（複数ファイル指定可、失敗時は非ゼロ終了コード）。
-            - `mokz config` 対話式ウィザードおよび `fcitx5-configtool`（`FCITX_CONFIGURATION`）に `user_dict_rescore` / `learning_rescore` を同期しました。
-          - **変換修正（`exempt1923`）**:
-            - 単独フルスパン名字（POS 1923、例: `たなか` → `田中`）に対する `surname_base_penalty` の後段二重減算を免除しました。
+          - **`mokz_server` / コア クラッシュ修正（Linux / Windows 共通）**:
+            - `Stage1Engine::decodeTopNJapaneseFixed()` で `MOKZ_USE_KENLM_TRIE` 使用時（`lm_hdr_ == nullptr`）に `lm_hdr_->counts[0]` を直接参照していた箇所を `hasUnigramTable()` へ統一し、「ありばば」等の Space 変換時に発生していた NULL ポインタ逆参照クラッシュ（Windows での `handleServerFailure` / 未確定消失、Linux での `SIGSEGV`）を修正しました。
+          - **Windows TSF コンポジション強制終了の修正**:
+            - 未確定文字列保持中（`hasComposition == true`）の一時英数（`tmpAsc`）遷移・英数切替時に `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE` / `INPUTMODE_CONVERSION` を `0` / `ALPHANUMERIC` へ書き換えないよう修正し、PC 版 LINE（Qt 等）で発生していた `OnCompositionTerminated` 連鎖による強制破棄を防ぎます（言語バー表示は即時更新、コンパートメントはコンポジション終了後に同期）。
+          - **回帰テスト追加・更新**:
+            - `test_node_scoring` に KenLM trie 下での「ありばば」回帰チェックを追加。
+            - `test_tsf_logic` の `Issue4And6CompositionPreservingOpenCloseAndTempAsciiMirror` をコンポジション維持契約に合わせて更新。
           - **モデル構成（`v2.3.0` 据え置き）**:
             - `mokz-models-v2.3.0.tar.gz`（`d_v226_drop_web_auto` + `kenlm_200k_clean.trie.bin` + `reranker.bin`）および同梱 `reranker_v2.bin`（`87` 木、`178,560 B`）は `v2.3.0` から据え置きです。
           - **更新時の注意点**: `fcitx5-remote -r` ではプロセス内の既存 `mmap` が再オープンされないため、KDE Wayland 等では仮想キーボード切替または再ログインで Fcitx5 を再起動してください。

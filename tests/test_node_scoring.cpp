@@ -1510,6 +1510,15 @@ MOKZ_TEST(Issue38_RealModelsIfInstalled) {
             EXPECT_TRUE(entries[i].text != std::string("3"));
         }
     }
+
+    // 回帰: KenLM trie 使用時 (lm_hdr_ == nullptr) に decodeTopNJapaneseFixed が
+    // 保護対象ひらがな機能語（例: 「ありばば」の「ば」）で NULL 逆参照クラッシュしないこと
+    {
+        std::vector<mokz::CandidateEntry> entries;
+        const std::string top = evalWithCtx("ありばば", "", entries);
+        EXPECT_FALSE(top.empty());
+        EXPECT_FALSE(entries.empty());
+    }
 }
 
 MOKZ_TEST_MAIN()
