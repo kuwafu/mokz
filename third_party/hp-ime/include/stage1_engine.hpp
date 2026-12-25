@@ -2313,6 +2313,17 @@ public:
                     feat.v[S1F_HIRA_RATIO]              = static_cast<float>(hira_c) / surf_f;
                     feat.v[S1F_KATA_RATIO]              = static_cast<float>(kata_c) / surf_f;
                     feat.v[S1F_ASCII_RATIO]             = static_cast<float>(ascii_c) / surf_f;
+                    // v2.4.0: 単独フルスパン名字（POS 1923、例: たなか->田中）への後段二重減算を免除
+                    //         （Stage 1 特徴量 S1F_STAGE1_TOTAL_COST には surname_base_penalty が既に反映済み）
+                    if (p_len == 1) {
+                        const BeamNode& bn0 = ws.arena[node_chain[0]];
+                        if ((bn0.flags & (kBeamFlagEnglish | kBeamFlagUserDict)) == 0u &&
+                            bn0.token_idx != UINT32_MAX &&
+                            isMozcPersonSurnamePos(tokens_[bn0.token_idx].left_pos_id, cfg) &&
+                            cand_node_pen >= cfg.surname_base_penalty) {
+                            cand_node_pen -= cfg.surname_base_penalty;
+                        }
+                    }
                     ws.cand_node_penalties[cand_idx]    = cand_node_pen;
                     ws.cand_feature_count = cand_idx + 1;
                 }

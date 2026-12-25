@@ -336,24 +336,18 @@ jobs:
 
           ### 主な変更点（__TAG__）
 
-          - **過罰則緩和・短カタカナ閾値調整・助数詞数字ガード修正（`v2.3.1`）**:
-            - `applyRerankerV2NodePenalties()` の構造ガード適用範囲を読み 3 文字以下の短文単発入力に限定し、4 文字以上の文節・文での二重罰則を解消しました（`GruV1` 正規化係数は `unified_rescore_cost_scale` へ分離）。
-            - `short_katakana_mid_cost_threshold` を `6500 → 7500` に調整し、`らぐ` → `ラグ`（1 位）と `tanaka` → `田中` を両立させました。
-            - 助数詞直前のかな由来アラビア数字（例: `2個`）に対する `gpen=4200` を免除しました。
-            - `stage2_test`（300 文）で exact `194 → 199`（`66.33%` / `GruV1` `198` 超え）、`kwdlc_clean_all`（15,795 文）で exact `5,708 → 5,829`（`+121`、`36.90%`）・norm `6,440 → 6,595`（`+155`、`41.75%`）・Miss@16 `8,297 → 8,266`（`-31`）、平均レイテンシ `~0.51 ms`（p50 `0.479 ms` / p95 `0.934 ms`）へ改善しました。
-          - **`にこ` 2 文節誤分割時の `二個` / `2個` 候補救済（`CandidateBuilder`）**:
-            - `extractSingleBunsetsu()` で数詞＋助数詞（`isMozcNumeralPos` → `isMozcCounterPos`）の単一文節結合を許可しました。
-            - `collectAltBoundaryCandidates()` の先頭結合時（`[に][こ]` → `にこ` 等）に `numeral+counter` パスおよび 2 文節完全一致トークン（`二個` 等）を補完し、`にこ` 候補上位に `2個` / `二個` が確実に出るよう修正しました。
-          - **Win32 設定 UI に統一再計算子トグルを追加**:
-            - `mokz_settings.exe` の「ユーザー辞書」「自動学習」チェックボックス直下に、それぞれ `user_dict_rescore` / `learning_rescore`（親 OFF 時は非破壊グレーアウト）を追加しました。
-          - **テスト独立化**:
-            - `test_mokz_session` の `sakika?` / `aruna.` / `jana.` 回帰ケースを新規セッションで独立化しました。
+          - **ユーザー辞書取り込み機能（共通コア `mokz_user_dict_import`）**:
+            - `UserDict::kMaxFileBytes` と共通の **2 MiB** 上限（入力読込上限 10 MiB、マージ後 2 MiB 超過時は非破壊で丸ごと拒否）・拡張子非依存の検査・UTF-8 / CP932 自動判定・バイナリ偽装／全滅ガード・重複スキップ・同一フォルダ一時ファイル＋アトミック置換を共通モジュールとして実装しました。
+          - **Windows 設定 UI / 初期設定ダイアログ強化**:
+            - `Mokz 設定`（`mokz_settings.exe`）にファイルのドラッグ＆ドロップ（複数ファイル対応）と「辞書を取り込む」ボタンを追加し、結果を 1 回のダイアログで通知します。
+            - `Mokz 初期設定` ダイアログ（`configure.ps1`）に `user_dict_rescore` / `learning_rescore` チェックボックスを追加しました（親 OFF 時は非破壊グレーアウト）。
+          - **Linux 導線・設定露出の同期**:
+            - `mokz dict import <file...>` CLI サブコマンドを追加しました（複数ファイル指定可、失敗時は非ゼロ終了コード）。
+            - `mokz config` 対話式ウィザードおよび `fcitx5-configtool`（`FCITX_CONFIGURATION`）に `user_dict_rescore` / `learning_rescore` を同期しました。
+          - **変換修正（`exempt1923`）**:
+            - 単独フルスパン名字（POS 1923、例: `たなか` → `田中`）に対する `surname_base_penalty` の後段二重減算を免除しました。
           - **モデル構成（`v2.3.0` 据え置き）**:
             - `mokz-models-v2.3.0.tar.gz`（`d_v226_drop_web_auto` + `kenlm_200k_clean.trie.bin` + `reranker.bin`）および同梱 `reranker_v2.bin`（`87` 木、`178,560 B`）は `v2.3.0` から据え置きです。
-          - **既知事項（`v2.4.0` 以降の辞書・再学習サイクルで対応予定）**:
-            - `どうしようもない`（Mozc 由来 `同仕様(どうしよう)` による誤変換）
-            - `きるか`（文脈付き `着るか` 逆転）
-            - `いいんだな`（`BOS->形容詞` 連接差・口語学習データ不足による `委員だな` 優先）
           - **更新時の注意点**: `fcitx5-remote -r` ではプロセス内の既存 `mmap` が再オープンされないため、KDE Wayland 等では仮想キーボード切替または再ログインで Fcitx5 を再起動してください。
 
           ---
