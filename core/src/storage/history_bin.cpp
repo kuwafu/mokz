@@ -432,8 +432,15 @@ bool HistoryBin::openOrCreate(const std::filesystem::path& path,
     std::error_code ec;
     const auto parent = path.parent_path();
     if (!parent.empty()) {
+#if defined(_WIN32)
+        if (!platform::ensurePrivateDirectory(parent)) {
+            setWarning("history.bin: failed to prepare private directory");
+            return false;
+        }
+#else
         std::filesystem::create_directories(parent, ec);
         ec.clear();
+#endif
     }
 
     platform::ScopedFileLock fileLock(lockPath);

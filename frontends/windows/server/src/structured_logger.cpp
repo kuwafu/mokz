@@ -1,4 +1,5 @@
 #include "mokz/server/structured_logger.hpp"
+#include "mokz/platform/storage_paths.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -209,9 +210,13 @@ bool StructuredLogger::init(const std::filesystem::path& filePath,
     if (filePath.empty()) return false;
 
     try {
-        std::error_code ec;
         if (filePath.has_parent_path()) {
+#if defined(_WIN32)
+            (void)mokz::platform::ensurePrivateDirectory(filePath.parent_path());
+#else
+            std::error_code ec;
             std::filesystem::create_directories(filePath.parent_path(), ec);
+#endif
         }
         filePath_ = filePath;
         if (!openLogHandleLocked()) {

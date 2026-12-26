@@ -12,6 +12,12 @@ function Wait-ExitPause {
     }
 }
 
+function Test-MokzIsAdministrator {
+    $identity  = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
 function Get-MokzRegisteredInstallDir {
     try {
         $regVal = Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Mokz" -Name "ServerPath" -ErrorAction SilentlyContinue
@@ -167,6 +173,11 @@ function Assert-MokzNoReparsePoints {
 
 $exitCode = 0
 try {
+    # 3-5: パス検証やヘルパー読込の前に管理者権限チェックを最優先実行する
+    if (-not (Test-MokzIsAdministrator)) {
+        throw "管理者権限が必要です（対象: $InstallDir）。uninstall.bat を実行するか、管理者として起動した PowerShell から実行してください。"
+    }
+
     $InstallDir = Assert-MokzSafeInstallDir -InstallDir $InstallDir
     Assert-MokzNoReparsePoints -RootPath $InstallDir
 
@@ -188,8 +199,8 @@ try {
     }
     . $helperPath
 
-    if (-not (Test-MokzIsAdministrator)) {
-        throw "管理者権限が必要です（対象: $InstallDir）。uninstall.bat を実行するか、管理者として起動した PowerShell から実行してください。"
+    if (Get-Command Assert-MokzNoAncestorReparsePoints -ErrorAction SilentlyContinue) {
+        Assert-MokzNoAncestorReparsePoints -Path $InstallDir
     }
 
     Write-Host "=== Mokz Japanese IME for Windows アンインストール ===" -ForegroundColor Cyan
@@ -261,23 +272,76 @@ try {
         try {
             Remove-Item -LiteralPath $InstallDir -Recurse -Force -Confirm:$false -ErrorAction Stop
         } catch {
-            # 一部の DLL が起動中アプリにロックされている場合は再起動後削除を予約
-            Get-ChildItem -LiteralPath $InstallDir -Recurse -Force -ErrorAction SilentlyContinue |
-                Sort-Object { $_.FullName.Length } -Descending |
+            # 3-5: 一部の DLL が起動中アプリにロックされている場合は再起動後削除を予約する。
+            # TOCTOU によるリパースポイント差し替えを防ぐため、再帰走査・削除直前・再起動後削除予約直前の
+            # 各タイミングで ReparsePoint 属性を再検証する。
+            $fallbackPaths = New-Object 'System.Collections.Generic.List[string]'
+            $walkStack = New-Object 'System.Collections.Generic.Stack[string]'
+            $rootLive = Get-Item -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue
+            if ($null -ne $rootLive -and (($rootLive.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0)) {
+                $walkStack.Push($rootLive.FullName)
+            }
+            while ($walkStack.Count -gt 0) {
+                $curDir = $walkStack.Pop()
+                try {
+                    $dirInfo = New-Object System.IO.DirectoryInfo($curDir)
+                    foreach ($entry in $dirInfo.EnumerateFileSystemInfos()) {
+                        if (($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                            Write-Host "  [警告] リパースポイントを検出したため削除および再起動時削除予約をスキップしました: $($entry.FullName)" -ForegroundColor Yellow
+                            continue
+                        }
+                        $fallbackPaths.Add($entry.FullName)
+                        if ($entry -is [System.IO.DirectoryInfo]) {
+                            $walkStack.Push($entry.FullName)
+                        }
+                    }
+                } catch {
+                }
+            }
+
+            $fallbackPaths |
+                Sort-Object { $_.Length } -Descending |
                 ForEach-Object {
+                    $targetPath = [string]$_
+                    $liveItem = Get-Item -LiteralPath $targetPath -Force -ErrorAction SilentlyContinue
+                    if ($null -eq $liveItem) {
+                        return
+                    }
+                    if (($liveItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                        Write-Host "  [警告] リパースポイントを検出したため削除および再起動時削除予約をスキップしました: $targetPath" -ForegroundColor Yellow
+                        return
+                    }
                     try {
-                        Remove-Item -LiteralPath $_.FullName -Force -Confirm:$false -ErrorAction Stop
+                        Remove-Item -LiteralPath $targetPath -Force -Confirm:$false -ErrorAction Stop
                     } catch {
-                        [void](Register-MokzDeleteOnReboot -Path $_.FullName)
+                        $postItem = Get-Item -LiteralPath $targetPath -Force -ErrorAction SilentlyContinue
+                        if ($null -eq $postItem) {
+                            return
+                        }
+                        if (($postItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                            Write-Host "  [警告] リパースポイントへの差し替えを検出したため再起動時削除予約をスキップしました: $targetPath" -ForegroundColor Yellow
+                            return
+                        }
+                        [void](Register-MokzDeleteOnReboot -Path $targetPath)
                         $needsReboot = $true
                     }
                 }
             if (Test-Path -LiteralPath $InstallDir) {
-                try {
-                    Remove-Item -LiteralPath $InstallDir -Force -Confirm:$false -ErrorAction Stop
-                } catch {
-                    [void](Register-MokzDeleteOnReboot -Path $InstallDir)
-                    $needsReboot = $true
+                $dirLive = Get-Item -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue
+                if ($null -ne $dirLive -and (($dirLive.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                    Write-Host "  [警告] インストール先がリパースポイントに差し替えられたため削除および再起動時削除予約をスキップしました: $InstallDir" -ForegroundColor Yellow
+                } elseif ($null -ne $dirLive) {
+                    try {
+                        Remove-Item -LiteralPath $InstallDir -Force -Confirm:$false -ErrorAction Stop
+                    } catch {
+                        $dirPost = Get-Item -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue
+                        if ($null -ne $dirPost -and (($dirPost.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0)) {
+                            [void](Register-MokzDeleteOnReboot -Path $InstallDir)
+                            $needsReboot = $true
+                        } elseif ($null -ne $dirPost) {
+                            Write-Host "  [警告] インストール先がリパースポイントに差し替えられたため再起動時削除予約をスキップしました: $InstallDir" -ForegroundColor Yellow
+                        }
+                    }
                 }
             }
         }

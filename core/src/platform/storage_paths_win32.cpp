@@ -7,16 +7,20 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#include <objbase.h>
-#include <shlobj.h>
+#include <aclapi.h>
 #include <knownfolders.h>
+#include <objbase.h>
+#include <sddl.h>
+#include <shlobj.h>
 #include <algorithm>
 #include <atomic>
+#include <cwctype>
 #include <fstream>
 #include <limits>
 #include <random>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace mokz::platform {
 
@@ -67,6 +71,312 @@ bool isReparseOrDirectory(const std::filesystem::path& p) noexcept {
     const DWORD attrs = ::GetFileAttributesW(p.c_str());
     return attrs != INVALID_FILE_ATTRIBUTES &&
            (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0;
+}
+
+std::wstring normalizeForCompare(const std::filesystem::path& p) {
+    std::error_code ec;
+    std::filesystem::path norm = std::filesystem::weakly_canonical(p, ec);
+    if (ec || norm.empty()) {
+        norm = p.lexically_normal();
+    }
+    std::wstring s = norm.wstring();
+    while (s.size() > 3u && (s.back() == L'\\' || s.back() == L'/')) {
+        s.pop_back();
+    }
+    for (wchar_t& ch : s) {
+        if (ch == L'/') ch = L'\\';
+        else ch = static_cast<wchar_t>(std::towlower(ch));
+    }
+    return s;
+}
+
+bool equalsEnvDir(const std::wstring& normPath, const wchar_t* envName, const wchar_t* subDir = nullptr) {
+    const DWORD needed = ::GetEnvironmentVariableW(envName, nullptr, 0);
+    if (needed == 0 || needed > 32768) return false;
+    std::wstring buf(needed, L'\0');
+    const DWORD written = ::GetEnvironmentVariableW(envName, buf.data(), needed);
+    if (written == 0 || written >= needed) return false;
+    buf.resize(written);
+    std::filesystem::path envPath(std::move(buf));
+    if (subDir != nullptr && *subDir != L'\0') {
+        envPath /= subDir;
+    }
+    return normalizeForCompare(envPath) == normPath;
+}
+
+// 既存のシステム・プロファイル共有ルート自体の ACL を誤って書き換えないための保護判定
+bool isSystemOrProfileRootDir(const std::filesystem::path& cleanDir) {
+    if (cleanDir == cleanDir.root_path()) {
+        return true;
+    }
+    const std::wstring norm = normalizeForCompare(cleanDir);
+    if (norm.size() <= 3u) {
+        return true;
+    }
+    static constexpr const wchar_t* kProtectedEnvVars[] = {
+        L"SystemRoot",
+        L"ProgramFiles",
+        L"ProgramFiles(x86)",
+        L"ProgramData",
+        L"PUBLIC",
+        L"USERPROFILE",
+        L"LOCALAPPDATA",
+        L"APPDATA",
+        L"TEMP",
+        L"TMP",
+    };
+    for (const wchar_t* var : kProtectedEnvVars) {
+        if (equalsEnvDir(norm, var)) {
+            return true;
+        }
+    }
+    if (equalsEnvDir(norm, L"SystemRoot", L"Temp")) {
+        return true;
+    }
+    return false;
+}
+
+bool queryCurrentUserSid(std::wstring& outSidString, std::vector<BYTE>& outSidBytes) noexcept {
+    outSidString.clear();
+    outSidBytes.clear();
+
+    HANDLE token = nullptr;
+    if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &token) || token == nullptr) {
+        return false;
+    }
+
+    DWORD needed = 0;
+    (void)::GetTokenInformation(token, TokenUser, nullptr, 0, &needed);
+    if (::GetLastError() != ERROR_INSUFFICIENT_BUFFER || needed < sizeof(TOKEN_USER)) {
+        ::CloseHandle(token);
+        return false;
+    }
+
+    try {
+        std::vector<BYTE> buf(needed, 0);
+        if (!::GetTokenInformation(token, TokenUser, buf.data(), needed, &needed)) {
+            ::CloseHandle(token);
+            token = nullptr;
+            return false;
+        }
+        ::CloseHandle(token);
+        token = nullptr;
+
+        const auto* tu = reinterpret_cast<const TOKEN_USER*>(buf.data());
+        if (tu->User.Sid == nullptr || !::IsValidSid(tu->User.Sid)) {
+            return false;
+        }
+        const DWORD sidLen = ::GetLengthSid(tu->User.Sid);
+        if (sidLen == 0) return false;
+        outSidBytes.resize(sidLen);
+        if (!::CopySid(sidLen, outSidBytes.data(), tu->User.Sid)) {
+            outSidBytes.clear();
+            return false;
+        }
+
+        LPWSTR rawSid = nullptr;
+        if (!::ConvertSidToStringSidW(tu->User.Sid, &rawSid) || rawSid == nullptr) {
+            outSidBytes.clear();
+            return false;
+        }
+        struct LocalFreeGuard {
+            HLOCAL p;
+            ~LocalFreeGuard() noexcept {
+                if (p != nullptr) ::LocalFree(p);
+            }
+        } sidGuard{rawSid};
+        outSidString.assign(rawSid);
+        return !outSidString.empty();
+    } catch (...) {
+        if (token != nullptr) {
+            ::CloseHandle(token);
+        }
+        outSidString.clear();
+        outSidBytes.clear();
+        return false;
+    }
+}
+
+struct PrivateDirSd {
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    SECURITY_ATTRIBUTES  sa{};
+    PACL                 dacl = nullptr;
+    std::vector<BYTE>    userSidBytes;
+
+    ~PrivateDirSd() noexcept {
+        if (sd != nullptr) {
+            ::LocalFree(sd);
+            sd = nullptr;
+        }
+    }
+
+    bool init() noexcept {
+        std::wstring userSidW;
+        if (!queryCurrentUserSid(userSidW, userSidBytes)) {
+            return false;
+        }
+        try {
+            // 3-3: 親継承を遮断した保護 DACL (SYSTEM / Administrators / 現ユーザー SID のみ Full Access)
+            const std::wstring sddl =
+                L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + userSidW + L")";
+            if (!::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.c_str(), SDDL_REVISION_1, &sd, nullptr) || sd == nullptr) {
+                sd = nullptr;
+                return false;
+            }
+            BOOL daclPresent   = FALSE;
+            BOOL daclDefaulted = FALSE;
+            if (!::GetSecurityDescriptorDacl(sd, &daclPresent, &dacl, &daclDefaulted) ||
+                !daclPresent || dacl == nullptr) {
+                ::LocalFree(sd);
+                sd   = nullptr;
+                dacl = nullptr;
+                return false;
+            }
+            sa.nLength              = sizeof(SECURITY_ATTRIBUTES);
+            sa.lpSecurityDescriptor = sd;
+            sa.bInheritHandle       = FALSE;
+            return true;
+        } catch (...) {
+            if (sd != nullptr) {
+                ::LocalFree(sd);
+                sd = nullptr;
+            }
+            dacl = nullptr;
+            return false;
+        }
+    }
+};
+
+bool isDaclAlreadyRestrictedToOwner(PSECURITY_DESCRIPTOR existingSd,
+                                    PACL existingDacl,
+                                    PSID userSid) noexcept {
+    if (existingSd == nullptr || existingDacl == nullptr || userSid == nullptr || !::IsValidSid(userSid)) {
+        return false;
+    }
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+    if (!::GetSecurityDescriptorControl(existingSd, &control, &revision) ||
+        (control & SE_DACL_PROTECTED) == 0) {
+        return false;
+    }
+
+    BYTE sysSidBuf[SECURITY_MAX_SID_SIZE] = {};
+    DWORD sysSidLen = sizeof(sysSidBuf);
+    BYTE adminSidBuf[SECURITY_MAX_SID_SIZE] = {};
+    DWORD adminSidLen = sizeof(adminSidBuf);
+    if (!::CreateWellKnownSid(WinLocalSystemSid, nullptr, sysSidBuf, &sysSidLen) ||
+        !::CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, adminSidBuf, &adminSidLen)) {
+        return false;
+    }
+
+    ACL_SIZE_INFORMATION aclInfo{};
+    if (!::GetAclInformation(existingDacl, &aclInfo, sizeof(aclInfo), AclSizeInformation) ||
+        aclInfo.AceCount == 0) {
+        return false;
+    }
+
+    bool hasUserAllow = false;
+    for (DWORD i = 0; i < aclInfo.AceCount; ++i) {
+        LPVOID acePtr = nullptr;
+        if (!::GetAce(existingDacl, i, &acePtr) || acePtr == nullptr) {
+            return false;
+        }
+        const auto* hdr = reinterpret_cast<const ACE_HEADER*>(acePtr);
+        if (hdr->AceType != ACCESS_ALLOWED_ACE_TYPE) {
+            return false;
+        }
+        const auto* allowAce = reinterpret_cast<const ACCESS_ALLOWED_ACE*>(acePtr);
+        PSID aceSid = const_cast<PSID>(reinterpret_cast<const void*>(&allowAce->SidStart));
+        if (!::IsValidSid(aceSid)) {
+            return false;
+        }
+        if (::EqualSid(aceSid, userSid)) {
+            hasUserAllow = true;
+            continue;
+        }
+        if (::EqualSid(aceSid, sysSidBuf) || ::EqualSid(aceSid, adminSidBuf)) {
+            continue;
+        }
+        // 他ユーザー・Users・Everyone・Authenticated Users 等が含まれている
+        return false;
+    }
+    return hasUserAllow;
+}
+
+bool hardenExistingDirectoryAcl(const std::filesystem::path& cleanDir,
+                                const PrivateDirSd& targetSd) noexcept {
+    if (targetSd.dacl == nullptr || targetSd.userSidBytes.empty()) {
+        return true;
+    }
+    try {
+        if (isSystemOrProfileRootDir(cleanDir)) {
+            return true;
+        }
+    } catch (...) {
+        return false;
+    }
+
+    HANDLE hDir = ::CreateFileW(
+        cleanDir.c_str(),
+        READ_CONTROL | WRITE_DAC,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr);
+    if (hDir == INVALID_HANDLE_VALUE) {
+        // WRITE_DAC を持たない非所有ディレクトリ・FAT32 等では既存の動作を壊さない（リパースポイントのみ拒否）
+        const DWORD attrs = ::GetFileAttributesW(cleanDir.c_str());
+        return attrs != INVALID_FILE_ATTRIBUTES &&
+               (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+               (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+    }
+
+    BY_HANDLE_FILE_INFORMATION info{};
+    const bool validDir =
+        ::GetFileInformationByHandle(hDir, &info) &&
+        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+    if (!validDir) {
+        ::CloseHandle(hDir);
+        return false;
+    }
+
+    PACL                 existingDacl = nullptr;
+    PSECURITY_DESCRIPTOR existingSd   = nullptr;
+    const DWORD getErr = ::GetSecurityInfo(
+        hDir,
+        SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION,
+        nullptr,
+        nullptr,
+        &existingDacl,
+        nullptr,
+        &existingSd);
+
+    bool alreadyPrivate = false;
+    if (getErr == ERROR_SUCCESS && existingSd != nullptr) {
+        alreadyPrivate = isDaclAlreadyRestrictedToOwner(
+            existingSd,
+            existingDacl,
+            const_cast<BYTE*>(targetSd.userSidBytes.data()));
+        ::LocalFree(existingSd);
+    }
+
+    if (!alreadyPrivate) {
+        (void)::SetSecurityInfo(
+            hDir,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            nullptr,
+            nullptr,
+            targetSd.dacl,
+            nullptr);
+    }
+
+    ::CloseHandle(hDir);
+    return true;
 }
 
 } // namespace
@@ -127,9 +437,42 @@ std::filesystem::path defaultSystemDataDir() {
 bool ensurePrivateDirectory(const std::filesystem::path& dir) noexcept {
     if (dir.empty()) return false;
     try {
+        std::filesystem::path cleanDir = dir.lexically_normal();
+        if (cleanDir.filename().empty() && cleanDir.has_parent_path() && cleanDir != cleanDir.root_path()) {
+            cleanDir = cleanDir.parent_path();
+        }
+        if (cleanDir.empty()) return false;
+
+        PrivateDirSd targetSd;
+        const bool hasSd = targetSd.init();
+
+        const DWORD existingAttrs = ::GetFileAttributesW(cleanDir.c_str());
+        if (existingAttrs != INVALID_FILE_ATTRIBUTES) {
+            if ((existingAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+                (existingAttrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                return false;
+            }
+            return hasSd ? hardenExistingDirectoryAcl(cleanDir, targetSd) : true;
+        }
+
         std::error_code ec;
-        std::filesystem::create_directories(dir, ec);
-        return !ec && std::filesystem::is_directory(dir, ec);
+        if (cleanDir.has_parent_path() && !cleanDir.parent_path().empty() && cleanDir.parent_path() != cleanDir) {
+            std::filesystem::create_directories(cleanDir.parent_path(), ec);
+        }
+
+        if (::CreateDirectoryW(cleanDir.c_str(), hasSd ? &targetSd.sa : nullptr) != 0) {
+            return true;
+        }
+        if (::GetLastError() == ERROR_ALREADY_EXISTS) {
+            const DWORD raceAttrs = ::GetFileAttributesW(cleanDir.c_str());
+            if (raceAttrs == INVALID_FILE_ATTRIBUTES ||
+                (raceAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+                (raceAttrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                return false;
+            }
+            return hasSd ? hardenExistingDirectoryAcl(cleanDir, targetSd) : true;
+        }
+        return false;
     } catch (...) {
         return false;
     }

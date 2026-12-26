@@ -102,6 +102,7 @@ try {
     if (-not (Test-MokzIsAdministrator)) {
         throw "管理者権限が必要です（配置先: $InstallDir）。install.bat を実行するか、管理者として起動した PowerShell から実行してください。"
     }
+    Assert-MokzNoAncestorReparsePoints -Path $InstallDir
 
     $rawSrcBinDir = $PSScriptRoot
     $rawSrcDataDir = Join-Path $rawSrcBinDir "data"
@@ -279,18 +280,25 @@ try {
     New-Item -Path "HKLM:\SOFTWARE\Mokz" -Force | Out-Null
     Set-ItemProperty -Path "HKLM:\SOFTWARE\Mokz" -Name "ServerPath" -Value $serverExe -Type String
 
-    $taskRegistered = Register-MokzServerLogonTask -ServerExePath $serverExe
-    if ($taskRegistered) {
-        # 旧バージョン (HKLM\...\Run\MokzServer) からのアップグレード時に二重起動を防ぐため削除する
-        if (Remove-MokzLegacyRunKey) {
-            Write-Host "  旧自動起動レジストリ (Run\MokzServer) を削除し、タスクスケジューラへ移行しました。" -ForegroundColor Green
-        }
+    # 2-2: 全ユーザー AtLogOn タスク / HKLM\...\Run 登録前に配置先のリパースポイント不在と管理者限定 ACL を検証する
+    $autoStartSafety = Test-MokzSafeAutoStartTarget -Path $serverExe
+    if (-not $autoStartSafety.Safe) {
+        Write-Host "  [警告] 安全でない配置先のため、全ユーザー対象の自動起動登録（タスクスケジューラおよび Run レジストリ）を拒否しました: $($autoStartSafety.Reason)" -ForegroundColor Yellow
+        Write-Host "  [補足] 全ユーザー自動起動を有効にするには、管理者のみ書込可能な既定フォルダ（例: C:\Program Files\Mokz）へインストールしてください。" -ForegroundColor Yellow
     } else {
-        Write-Host "  [補足] タスクスケジューラ登録に失敗したため Run レジストリへフォールバックします。" -ForegroundColor Yellow
-        if (-not (Test-Path $script:MokzLegacyRunKeyPath)) {
-            New-Item -Path $script:MokzLegacyRunKeyPath -Force | Out-Null
+        $taskRegistered = Register-MokzServerLogonTask -ServerExePath $serverExe
+        if ($taskRegistered) {
+            # 旧バージョン (HKLM\...\Run\MokzServer) からのアップグレード時に二重起動を防ぐため削除する
+            if (Remove-MokzLegacyRunKey) {
+                Write-Host "  旧自動起動レジストリ (Run\MokzServer) を削除し、タスクスケジューラへ移行しました。" -ForegroundColor Green
+            }
+        } else {
+            Write-Host "  [補足] タスクスケジューラ登録に失敗したため Run レジストリへフォールバックします。" -ForegroundColor Yellow
+            if (-not (Test-Path $script:MokzLegacyRunKeyPath)) {
+                New-Item -Path $script:MokzLegacyRunKeyPath -Force | Out-Null
+            }
+            Set-ItemProperty -Path $script:MokzLegacyRunKeyPath -Name $script:MokzLegacyRunValueName -Value "`"$serverExe`"" -Type String
         }
-        Set-ItemProperty -Path $script:MokzLegacyRunKeyPath -Name $script:MokzLegacyRunValueName -Value "`"$serverExe`"" -Type String
     }
 
     $settingsExe = Join-Path $InstallDir "mokz_settings.exe"

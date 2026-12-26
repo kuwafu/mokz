@@ -1,4 +1,5 @@
 #include "mokz/config/mokz_config.hpp"
+#include "mokz/platform/storage_paths.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -755,14 +756,21 @@ bool writeTextFileAtomically(const std::filesystem::path& targetPath,
     }
 
     try {
-        std::error_code ec;
         const std::filesystem::path parent = targetPath.parent_path();
         if (!parent.empty()) {
+#if defined(_WIN32)
+            if (!platform::ensurePrivateDirectory(parent)) {
+                setError(outError, "failed to create private config directory");
+                return false;
+            }
+#else
+            std::error_code ec;
             std::filesystem::create_directories(parent, ec);
             if (ec) {
                 setError(outError, "failed to create config directory: " + ec.message());
                 return false;
             }
+#endif
         }
 
 #if defined(_WIN32)
@@ -902,13 +910,20 @@ bool updateConfigFileAtomically(const std::filesystem::path& targetPath,
     }
 
     try {
-        std::error_code ec;
         if (targetPath.has_parent_path() && !targetPath.parent_path().empty()) {
+#if defined(_WIN32)
+            if (!platform::ensurePrivateDirectory(targetPath.parent_path())) {
+                setError(outError, "failed to create private config directory");
+                return false;
+            }
+#else
+            std::error_code ec;
             std::filesystem::create_directories(targetPath.parent_path(), ec);
             if (ec) {
                 setError(outError, "failed to create config directory: " + ec.message());
                 return false;
             }
+#endif
         }
 
         std::filesystem::path lockPath = targetPath;

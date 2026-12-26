@@ -71,29 +71,12 @@ if(NOT MSVC)
     endif()
 endif()
 
-# 依存ゼロの正本設定ファイルライブラリ (config.ini パーサー / バリデーション / アトミック保存)
-add_library(mokz_config STATIC
-    core/src/config/mokz_config.cpp
-)
-target_include_directories(mokz_config PUBLIC
-    "${CMAKE_CURRENT_SOURCE_DIR}/core/include"
-)
-if(WIN32)
-    target_link_libraries(mokz_config PUBLIC shell32 ole32)
-endif()
-if(MSVC)
-    target_compile_options(mokz_config PRIVATE /utf-8 /W4 /permissive- /EHsc /Zc:__cplusplus)
-    target_compile_definitions(mokz_config PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
-else()
-    target_compile_options(mokz_config PRIVATE -Wall -Wextra -Wpedantic)
-endif()
-
-# ストレージパス・排他ロック・原子置換ヘルパー（mokz_user_dict_import / mokz_core / mokz_settings / cli 共有）
+# ストレージパス・排他ロック・原子置換ヘルパー（mokz_config / mokz_user_dict_import / mokz_core / mokz_settings / cli 共有）
 if(WIN32)
     add_library(mokz_storage_paths STATIC
         core/src/platform/storage_paths_win32.cpp
     )
-    target_link_libraries(mokz_storage_paths PUBLIC shell32 ole32)
+    target_link_libraries(mokz_storage_paths PUBLIC shell32 ole32 advapi32)
 else()
     add_library(mokz_storage_paths STATIC
         core/src/platform/storage_paths_posix.cpp
@@ -107,6 +90,26 @@ if(MSVC)
     target_compile_definitions(mokz_storage_paths PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
 else()
     target_compile_options(mokz_storage_paths PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+# 依存最小の正本設定ファイルライブラリ (config.ini パーサー / バリデーション / アトミック保存)
+add_library(mokz_config STATIC
+    core/src/config/mokz_config.cpp
+)
+target_include_directories(mokz_config PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/include"
+)
+target_link_libraries(mokz_config PUBLIC
+    mokz_storage_paths
+)
+if(WIN32)
+    target_link_libraries(mokz_config PUBLIC shell32 ole32)
+endif()
+if(MSVC)
+    target_compile_options(mokz_config PRIVATE /utf-8 /W4 /permissive- /EHsc /Zc:__cplusplus)
+    target_compile_definitions(mokz_config PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
+else()
+    target_compile_options(mokz_config PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
 # 緩いユーザー辞書 TSV パーサ / マージ共通モジュール（mokz_core / mokz_settings / tests 共有）

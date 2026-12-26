@@ -10,6 +10,7 @@
 #include <shellapi.h>
 
 #include "mokz/config/mokz_config.hpp"
+#include "mokz/ipc/pipe_security.hpp"
 #include "mokz/storage/user_dict_import.hpp"
 
 #include <algorithm>
@@ -864,31 +865,108 @@ LRESULT CALLBACK settingsWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 
 class UniqueMutex {
 public:
-    explicit UniqueMutex(HANDLE h) noexcept : h_(h) {}
+    UniqueMutex(HANDLE h, bool owned) noexcept : h_(h), owned_(h != nullptr && owned) {}
     ~UniqueMutex() noexcept {
-        if (h_ != nullptr) ::CloseHandle(h_);
+        reset();
     }
     UniqueMutex(const UniqueMutex&) = delete;
     UniqueMutex& operator=(const UniqueMutex&) = delete;
     HANDLE get() const noexcept { return h_; }
+    void setOwned(bool owned) noexcept { owned_ = (h_ != nullptr && owned); }
+    void reset() noexcept {
+        if (h_ != nullptr) {
+            if (owned_) {
+                ::ReleaseMutex(h_);
+                owned_ = false;
+            }
+            ::CloseHandle(h_);
+            h_ = nullptr;
+        }
+    }
 
 private:
-    HANDLE h_ = nullptr;
+    HANDLE h_     = nullptr;
+    bool   owned_ = false;
 };
+
+bool focusExistingSettingsWindow() noexcept {
+    HWND existing = ::FindWindowW(kWindowClass, nullptr);
+    if (existing == nullptr) {
+        return false;
+    }
+    if (::IsIconic(existing)) {
+        ::ShowWindow(existing, SW_RESTORE);
+    }
+    ::SetForegroundWindow(existing);
+    return true;
+}
 
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
-    UniqueMutex singleMutex(::CreateMutexW(nullptr, TRUE, kInstanceMutex));
-    if (singleMutex.get() != nullptr && ::GetLastError() == ERROR_ALREADY_EXISTS) {
-        HWND existing = ::FindWindowW(kWindowClass, nullptr);
-        if (existing != nullptr) {
-            if (::IsIconic(existing)) {
-                ::ShowWindow(existing, SW_RESTORE);
-            }
-            ::SetForegroundWindow(existing);
+    // 2-4: 単一インスタンス Mutex を同一ユーザー＋Medium IL 以上の保護 SDDL で作成し、
+    // Low IL による先取り DoS を防ぐ。
+    mokz::ipc::ProcessIdentity identity;
+    mokz::ipc::PipeSecurityAttributes ownerSa;
+    const bool hasIdentity = mokz::ipc::queryCurrentProcessIdentity(identity);
+    const bool hasOwnerSa  = hasIdentity && ownerSa.initForOwnerOnly(identity);
+
+    std::wstring mutexName = kInstanceMutex;
+    if (hasIdentity && !identity.userSidHash.empty()) {
+        mutexName += L"-";
+        mutexName += mokz::ipc::utf8ToWide(identity.userSidHash);
+    }
+
+    HANDLE rawMutex = ::CreateMutexW(
+        hasOwnerSa ? ownerSa.get() : nullptr,
+        TRUE,
+        mutexName.c_str());
+    const DWORD mutexErr = ::GetLastError();
+    UniqueMutex singleMutex(rawMutex, rawMutex != nullptr && mutexErr != ERROR_ALREADY_EXISTS);
+
+    if (singleMutex.get() != nullptr && mutexErr == ERROR_ALREADY_EXISTS) {
+        const bool trustedExisting =
+            hasIdentity &&
+            mokz::ipc::verifyKernelObjectOwnerAndIntegrity(
+                singleMutex.get(), identity, SECURITY_MANDATORY_MEDIUM_RID);
+        if (focusExistingSettingsWindow()) {
+            return 0;
         }
-        return 0;
+        if (trustedExisting) {
+            // 正規の先行インスタンスがウィンドウ生成中または終了直前の可能性があるため短時間だけ待機する。
+            // - ウィンドウが出現したら前面化して終了
+            // - 先行インスタンスが正常／異常終了 (WAIT_OBJECT_0 / WAIT_ABANDONED) したら所有権を引き継いで起動継続
+            // - タイムアウト後もウィンドウが出現しない場合（先行ハング等）は起動不能を防ぐため Mutex を手放して起動継続
+            bool acquired = false;
+            for (int attempt = 0; attempt < 10; ++attempt) {
+                const DWORD waitRes = ::WaitForSingleObject(singleMutex.get(), 50);
+                if (waitRes == WAIT_OBJECT_0 || waitRes == WAIT_ABANDONED) {
+                    singleMutex.setOwned(true);
+                    acquired = true;
+                    break;
+                }
+                if (focusExistingSettingsWindow()) {
+                    return 0;
+                }
+                if (waitRes == WAIT_FAILED) {
+                    break;
+                }
+            }
+            if (focusExistingSettingsWindow()) {
+                return 0;
+            }
+            if (!acquired) {
+                singleMutex.reset();
+            }
+        } else {
+            // Low IL 等による先取り検知かつ既存ウィンドウなし: 偽 Mutex ハンドルを手放して起動を継続する
+            singleMutex.reset();
+        }
+    } else if (singleMutex.get() == nullptr) {
+        // 排他 DACL 先取り (ERROR_ACCESS_DENIED) 等: 既存ウィンドウがあれば前面化、なければ起動継続
+        if (focusExistingSettingsWindow()) {
+            return 0;
+        }
     }
 
     INITCOMMONCONTROLSEX icc{};

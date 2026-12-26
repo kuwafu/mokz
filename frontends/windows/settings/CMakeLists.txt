@@ -2,6 +2,9 @@ if(MOKZ_BUILD_WIN_SETTINGS)
     if(NOT WIN32)
         message(FATAL_ERROR "MOKZ_BUILD_WIN_SETTINGS is only supported on Windows")
     endif()
+    if(NOT MOKZ_BUILD_IPC)
+        message(FATAL_ERROR "MOKZ_BUILD_WIN_SETTINGS requires MOKZ_BUILD_IPC=ON")
+    endif()
 
     add_executable(mokz_settings WIN32
         src/main.cpp
@@ -16,12 +19,14 @@ if(MOKZ_BUILD_WIN_SETTINGS)
     target_link_libraries(mokz_settings PRIVATE
         mokz_config
         mokz_user_dict_import
+        mokz_ipc
         user32
         gdi32
         shell32
         comdlg32
         comctl32
         ole32
+        advapi32
         kernel32
     )
 

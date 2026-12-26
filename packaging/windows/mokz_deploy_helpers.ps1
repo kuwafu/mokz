@@ -249,16 +249,29 @@ function Invoke-MokzCliWithTimeout {
 function Get-MokzTargetServerProcesses {
     param(
         [string]$InstallDir = "",
-        [string]$ProcessName = $script:MokzServerProcessName
+        [string]$ProcessName = $script:MokzServerProcessName,
+        [int]$CurrentSessionId = -1
     )
+
+    if ($CurrentSessionId -lt 0) {
+        try {
+            $CurrentSessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+        } catch {
+            $CurrentSessionId = -1
+        }
+    }
 
     $expectedExePath = ""
     if ($InstallDir) {
-        $expectedExePath = Join-Path $InstallDir ($ProcessName + ".exe")
+        try {
+            $expectedExePath = [System.IO.Path]::GetFullPath((Join-Path $InstallDir ($ProcessName + ".exe")))
+        } catch {
+            $expectedExePath = Join-Path $InstallDir ($ProcessName + ".exe")
+        }
     }
     $expectedLeaf = $ProcessName + ".exe"
 
-    $rawProcs = @(Get-Process -Name $ProcessName -ErrorAction SilentlyContinue)
+    $rawProcs  = @(Get-Process -Name $ProcessName -ErrorAction SilentlyContinue)
     $preferred = @()
     $others    = @()
 
@@ -272,7 +285,22 @@ function Get-MokzTargetServerProcesses {
         } catch {
             $procPath = ""
         }
-        if ($procPath) {
+        if ([string]::IsNullOrWhiteSpace($procPath)) {
+            # .NET Process.Path が取得できない場合のみ WMI/CIM で実行ファイルパスを補完する
+            try {
+                $cimProc = Get-CimInstance -ClassName Win32_Process -Filter ("ProcessId=" + [int]$p.Id) -ErrorAction SilentlyContinue
+                if ($null -ne $cimProc -and -not [string]::IsNullOrWhiteSpace([string]$cimProc.ExecutablePath)) {
+                    $procPath = [string]$cimProc.ExecutablePath
+                }
+            } catch {
+                $procPath = ""
+            }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($procPath)) {
+            try {
+                $procPath = [System.IO.Path]::GetFullPath($procPath)
+            } catch {
+            }
             $leaf = Split-Path -Leaf $procPath
             if ($leaf -ine $expectedLeaf) {
                 continue
@@ -283,10 +311,25 @@ function Get-MokzTargetServerProcesses {
                 }
                 continue
             }
+            $others += $p
+            continue
         }
-        $others += $p
+
+        # 2-5: パス取得不可プロセスは無条件に全セッションへ広げず、同一 SessionId のみに絞って別セッション／別配置の誤終了を防ぐ
+        $procSessionId = -2
+        try {
+            $procSessionId = [int]$p.SessionId
+        } catch {
+            $procSessionId = -2
+        }
+        if (($CurrentSessionId -ge 0) -and ($procSessionId -eq $CurrentSessionId)) {
+            $others += $p
+        }
     }
 
+    if ($expectedExePath -and $preferred.Count -gt 0) {
+        return @($preferred)
+    }
     return @($preferred + $others)
 }
 
@@ -640,6 +683,167 @@ function Remove-MokzLegacyRunKey {
     return $false
 }
 
+function Assert-MokzNoAncestorReparsePoints {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+
+    $fullPath = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+    $rootPath = [System.IO.Path]::GetPathRoot($fullPath)
+    $cur = $fullPath
+    while (-not [string]::IsNullOrWhiteSpace($cur)) {
+        if ($rootPath -and ($cur.TrimEnd('\') -ieq $rootPath.TrimEnd('\'))) {
+            break
+        }
+        if (Test-Path -LiteralPath $cur) {
+            $item = Get-Item -LiteralPath $cur -Force -ErrorAction Stop
+            if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "パス階層にリパースポイント（シンボリックリンク／ジャンクション）が含まれるため中止しました: $cur"
+            }
+        }
+        $parent = [System.IO.Path]::GetDirectoryName($cur)
+        if ([string]::IsNullOrWhiteSpace($parent) -or ($parent -ieq $cur)) {
+            break
+        }
+        $cur = $parent
+    }
+}
+
+function Test-MokzTrustedWriteSid {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$SidValue
+    )
+
+    if ([string]::IsNullOrWhiteSpace($SidValue)) {
+        return $false
+    }
+    # SYSTEM (S-1-5-18) / BUILTIN\Administrators (S-1-5-32-544) / TrustedInstaller / NT SERVICE\* (S-1-5-80-*)
+    if (($SidValue -ieq "S-1-5-18") -or
+        ($SidValue -ieq "S-1-5-32-544") -or
+        ($SidValue -ieq "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464") -or
+        $SidValue.StartsWith("S-1-5-80-", [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $true
+    }
+    # Domain Admins (-512) / Enterprise Admins (-519)
+    if ($SidValue -match '^S-1-5-21-[0-9-]+-(512|519)$') {
+        return $true
+    }
+    return $false
+}
+
+function Test-MokzSafeAutoStartTarget {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+
+    try {
+        if ([string]::IsNullOrWhiteSpace($Path) -or ($Path -match '[\x00-\x1F\x7F]')) {
+            return [PSCustomObject]@{
+                Safe   = $false
+                Reason = "自動起動対象パスが空または制御文字を含んでいます。"
+            }
+        }
+        if (-not [System.IO.Path]::IsPathRooted($Path) -or ($Path -match '^[A-Za-z]:(?![\\/])')) {
+            return [PSCustomObject]@{
+                Safe   = $false
+                Reason = "自動起動対象パスは絶対パスである必要があります: $Path"
+            }
+        }
+
+        $fullPath = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+        $rootPath = [System.IO.Path]::GetPathRoot($fullPath)
+
+        # 1. 親ディレクトリを含むリパースポイント不在を検証
+        Assert-MokzNoAncestorReparsePoints -Path $fullPath
+
+        # 2. 対象および親ディレクトリ（ドライブルート除く）の ACL に非管理者書込・変更・削除・権限変更権がないことを SID 照合で検証
+        # 注意: Modify / FullControl は ReadAndExecute ビットを含むため合成値を使わず、純粋な書込・変更系ビットのみを列挙する
+        # (WriteData|AppendData|WriteExtendedAttributes|DeleteSubdirectoriesAndFiles|WriteAttributes|Delete|ChangePermissions|TakeOwnership|GENERIC_ALL|GENERIC_WRITE = 0x500D0156)
+        $dangerousRights =
+            ([int64][System.Security.AccessControl.FileSystemRights]::WriteData) -bor
+            ([int64][System.Security.AccessControl.FileSystemRights]::AppendData) -bor
+            ([int64][System.Security.AccessControl.FileSystemRights]::WriteExtendedAttributes) -bor
+            ([int64][System.Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles) -bor
+            ([int64][System.Security.AccessControl.FileSystemRights]::WriteAttributes) -bor
+            ([int64][System.Security.AccessControl.FileSystemRights]::Delete) -bor
+            ([int64][System.Security.AccessControl.FileSystemRights]::ChangePermissions) -bor
+            ([int64][System.Security.AccessControl.FileSystemRights]::TakeOwnership) -bor
+            ([int64]0x10000000) -bor
+            ([int64]0x40000000)
+
+        $checkPaths = New-Object 'System.Collections.Generic.List[string]'
+        $cur = $fullPath
+        while (-not [string]::IsNullOrWhiteSpace($cur)) {
+            if ($rootPath -and ($cur.TrimEnd('\') -ieq $rootPath.TrimEnd('\'))) {
+                break
+            }
+            if (Test-Path -LiteralPath $cur) {
+                $checkPaths.Add($cur)
+            }
+            $parent = [System.IO.Path]::GetDirectoryName($cur)
+            if ([string]::IsNullOrWhiteSpace($parent) -or ($parent -ieq $cur)) {
+                break
+            }
+            $cur = $parent
+        }
+
+        if ($checkPaths.Count -eq 0) {
+            return [PSCustomObject]@{
+                Safe   = $false
+                Reason = "自動起動対象パスが存在しません: $fullPath"
+            }
+        }
+
+        foreach ($p in $checkPaths) {
+            $acl = Get-Acl -LiteralPath $p -ErrorAction Stop
+            foreach ($rule in $acl.Access) {
+                if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
+                    continue
+                }
+                # InheritOnly ACE（例: Program Files の CREATOR OWNER）は当該オブジェクト自体には適用されないため除外
+                if (($rule.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0) {
+                    continue
+                }
+                $rightsMask = [int64]$rule.FileSystemRights
+                if (($rightsMask -band $dangerousRights) -eq 0) {
+                    continue
+                }
+
+                $sidValue = ""
+                try {
+                    if ($rule.IdentityReference -is [System.Security.Principal.SecurityIdentifier]) {
+                        $sidValue = $rule.IdentityReference.Value
+                    } else {
+                        $sidValue = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+                    }
+                } catch {
+                    $sidValue = [string]$rule.IdentityReference
+                }
+
+                if (-not (Test-MokzTrustedWriteSid -SidValue $sidValue)) {
+                    return [PSCustomObject]@{
+                        Safe   = $false
+                        Reason = "非管理者 SID ($sidValue) に書込／変更権限があります: $p"
+                    }
+                }
+            }
+        }
+
+        return [PSCustomObject]@{
+            Safe   = $true
+            Reason = ""
+        }
+    } catch {
+        return [PSCustomObject]@{
+            Safe   = $false
+            Reason = $_.Exception.Message
+        }
+    }
+}
+
 function Register-MokzServerLogonTask {
     param(
         [Parameter(Mandatory = $true)]
@@ -647,6 +851,13 @@ function Register-MokzServerLogonTask {
     )
 
     try {
+        # 2-2: 非既定のユーザー書込可能な -InstallDir やリパースポイント経由での全ユーザー AtLogOn 悪用を防止
+        $safety = Test-MokzSafeAutoStartTarget -Path $ServerExePath
+        if (-not $safety.Safe) {
+            Write-Host "  [警告] 安全でない配置先のためタスクスケジューラ自動起動の登録を拒否しました: $($safety.Reason)" -ForegroundColor Yellow
+            return $false
+        }
+
         $workDir = Split-Path -Parent $ServerExePath
         $usersGroup = "BUILTIN\Users"
         try {
@@ -663,11 +874,13 @@ function Register-MokzServerLogonTask {
         # 全対話ユーザーのログオン時に各自の通常権限 (Medium IL / Limited) で起動する
         $principal = New-ScheduledTaskPrincipal -GroupId $usersGroup -RunLevel Limited
 
+        # 2-3: Fast User Switching / マルチユーザー RDP で 2 人目以降も起動できるよう Parallel を指定
+        # （同一ユーザー内の二重起動は win_main.cpp のユーザー別 Named Mutex で防止済み）
         $settings = New-ScheduledTaskSettingsSet `
             -AllowStartIfOnBatteries `
             -DontStopIfGoingOnBatteries `
             -ExecutionTimeLimit ([TimeSpan]::Zero) `
-            -MultipleInstances IgnoreNew `
+            -MultipleInstances Parallel `
             -RestartCount 3 `
             -RestartInterval (New-TimeSpan -Minutes 1)
         $settings.Priority = 4
