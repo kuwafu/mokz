@@ -137,8 +137,7 @@ PipeClient::~PipeClient() noexcept {
 }
 
 ClientState PipeClient::state() const noexcept {
-    std::lock_guard lock(mutex_);
-    return state_;
+    return state_.load(std::memory_order_acquire);
 }
 
 bool PipeClient::ensureIdentity(std::uint32_t* outWinError) {
@@ -163,8 +162,8 @@ void PipeClient::closePipeLocked() noexcept {
         ::CloseHandle(pipe_);
         pipe_ = INVALID_HANDLE_VALUE;
     }
-    if (state_ == ClientState::Connected) {
-        state_ = ClientState::Disconnected;
+    if (state_.load(std::memory_order_acquire) == ClientState::Connected) {
+        state_.store(ClientState::Disconnected, std::memory_order_release);
     }
 }
 
@@ -179,8 +178,8 @@ void PipeClient::resetCircuitBreaker() noexcept {
     circuitRetryAt_      = SteadyClock::time_point{};
     autoStartAttempts_   = 0;
     nextAutoStartAt_     = SteadyClock::time_point{};
-    if (state_ == ClientState::CircuitOpen) {
-        state_ = ClientState::Disconnected;
+    if (state_.load(std::memory_order_acquire) == ClientState::CircuitOpen) {
+        state_.store(ClientState::Disconnected, std::memory_order_release);
     }
 }
 
@@ -189,7 +188,7 @@ void PipeClient::recordSuccessLocked() noexcept {
     circuitRetryAt_      = SteadyClock::time_point{};
     autoStartAttempts_   = 0;
     nextAutoStartAt_     = SteadyClock::time_point{};
-    state_               = ClientState::Connected;
+    state_.store(ClientState::Connected, std::memory_order_release);
 }
 
 void PipeClient::recordFailureLocked() noexcept {
@@ -199,9 +198,9 @@ void PipeClient::recordFailureLocked() noexcept {
         const std::uint32_t exp       = consecutiveFailures_ - config_.cbFailureThreshold;
         const std::uint32_t backoffMs = computeExpBackoffMs(config_.cbBaseBackoffMs, config_.cbMaxBackoffMs, exp);
         circuitRetryAt_               = SteadyClock::now() + std::chrono::milliseconds(backoffMs);
-        state_                        = ClientState::CircuitOpen;
+        state_.store(ClientState::CircuitOpen, std::memory_order_release);
     } else {
-        state_ = ClientState::Disconnected;
+        state_.store(ClientState::Disconnected, std::memory_order_release);
     }
 }
 
@@ -229,14 +228,63 @@ std::wstring PipeClient::resolveTrustedServerExePathLocked() const {
     return {};
 }
 
-bool PipeClient::tryAutoStartServerLocked() {
-    if (!canAutoStartLocked()) return false;
+PipeClient::AutoStartResult PipeClient::waitForServerReadyEventLocked(bool requireExisting) const {
+    if (config_.autoStartReadyWaitMs == 0) {
+        return AutoStartResult::NotAttempted;
+    }
+    const std::wstring readyName = identity_.serverReadyEventNameW();
+    if (readyName.empty()) {
+        return AutoStartResult::NotAttempted;
+    }
+
+    const auto waitEnd = SteadyClock::now() + std::chrono::milliseconds(config_.autoStartReadyWaitMs);
+    for (;;) {
+        HANDLE hReady = ::OpenEventW(READ_CONTROL | SYNCHRONIZE, FALSE, readyName.c_str());
+        if (hReady != nullptr) {
+            std::uint32_t evIl  = 0;
+            std::uint32_t evErr = ERROR_SUCCESS;
+            if (!verifyKernelObjectOwnerAndIntegrity(
+                    hReady, identity_, SECURITY_MANDATORY_MEDIUM_RID, &evIl, &evErr)) {
+                ::CloseHandle(hReady);
+                return AutoStartResult::VerifyFailed;
+            }
+            const DWORD rem = detail::remainingTimeoutMs(waitEnd);
+            const DWORD res = ::WaitForSingleObject(hReady, rem);
+            ::CloseHandle(hReady);
+            return (res == WAIT_OBJECT_0) ? AutoStartResult::Ready : AutoStartResult::TimedOut;
+        }
+        if (requireExisting) {
+            return AutoStartResult::NotAttempted;
+        }
+        const DWORD rem = detail::remainingTimeoutMs(waitEnd);
+        if (rem == 0) {
+            return AutoStartResult::TimedOut;
+        }
+        ::Sleep((std::min<DWORD>)(rem, 10));
+    }
+}
+
+PipeClient::AutoStartResult PipeClient::tryAutoStartServerLocked() {
+    if (!identityReady_ || identity_.isAppContainer) {
+        return AutoStartResult::NotAttempted;
+    }
+
+    // 既に Run\MokzServer や別プロセス／先行ウォームアップがサーバーを起動中で
+    // Ready Event が存在する場合は、重複起動せず完了待機のみ行う（High IL でも安全）。
+    if (config_.autoStartReadyWaitMs > 0 && identity_.isMediumOrHigherNonAppContainer()) {
+        const AutoStartResult existing = waitForServerReadyEventLocked(true);
+        if (existing != AutoStartResult::NotAttempted) {
+            return existing;
+        }
+    }
+
+    if (!canAutoStartLocked()) return AutoStartResult::NotAttempted;
 
     const auto now = SteadyClock::now();
-    if (now < nextAutoStartAt_) return false;
+    if (now < nextAutoStartAt_) return AutoStartResult::NotAttempted;
 
     const std::wstring exePath = resolveTrustedServerExePathLocked();
-    if (exePath.empty()) return false;
+    if (exePath.empty()) return AutoStartResult::NotAttempted;
 
     const std::uint32_t backoffMs = computeExpBackoffMs(
         config_.autoStartBaseBackoffMs, config_.autoStartMaxBackoffMs, autoStartAttempts_);
@@ -268,39 +316,16 @@ bool PipeClient::tryAutoStartServerLocked() {
         &si,
         &pi);
     if (!launched) {
-        return false;
+        return AutoStartResult::NotAttempted;
     }
     if (pi.hThread != nullptr) ::CloseHandle(pi.hThread);
     if (pi.hProcess != nullptr) ::CloseHandle(pi.hProcess);
 
     // 起動完了イベントを上限 autoStartReadyWaitMs の範囲内だけ待機する
-    if (config_.autoStartReadyWaitMs > 0) {
-        const std::wstring readyName = identity_.serverReadyEventNameW();
-        const auto waitEnd = SteadyClock::now() + std::chrono::milliseconds(config_.autoStartReadyWaitMs);
-        while (SteadyClock::now() < waitEnd) {
-            HANDLE hReady = ::OpenEventW(READ_CONTROL | SYNCHRONIZE, FALSE, readyName.c_str());
-            if (hReady != nullptr) {
-                std::uint32_t evIl = 0;
-                std::uint32_t evErr = ERROR_SUCCESS;
-                if (!verifyKernelObjectOwnerAndIntegrity(
-                        hReady, identity_, SECURITY_MANDATORY_MEDIUM_RID, &evIl, &evErr)) {
-                    ::CloseHandle(hReady);
-                    return false;
-                }
-                const DWORD rem = detail::remainingTimeoutMs(waitEnd);
-                const DWORD res = ::WaitForSingleObject(hReady, rem);
-                ::CloseHandle(hReady);
-                if (res == WAIT_OBJECT_0) {
-                    return true;
-                }
-                break;
-            }
-            const DWORD rem = detail::remainingTimeoutMs(waitEnd);
-            if (rem == 0) break;
-            ::Sleep((std::min<DWORD>)(rem, 10));
-        }
+    if (config_.autoStartReadyWaitMs == 0) {
+        return AutoStartResult::Ready;
     }
-    return true;
+    return waitForServerReadyEventLocked(false);
 }
 
 RpcError PipeClient::openPipeOnceLocked(const std::wstring& pipeName,
@@ -378,7 +403,7 @@ RpcError PipeClient::connect(std::uint32_t* outWinError) {
 RpcError PipeClient::connectLocked(std::uint32_t* outWinError) {
     if (outWinError) *outWinError = ERROR_SUCCESS;
 
-    if (pipe_ != INVALID_HANDLE_VALUE && state_ == ClientState::Connected) {
+    if (pipe_ != INVALID_HANDLE_VALUE && state_.load(std::memory_order_acquire) == ClientState::Connected) {
         return RpcError::Ok;
     }
     if (ioEvent_ == nullptr) {
@@ -386,7 +411,8 @@ RpcError PipeClient::connectLocked(std::uint32_t* outWinError) {
         return RpcError::TransportError;
     }
 
-    if (state_ == ClientState::CircuitOpen && SteadyClock::now() < circuitRetryAt_) {
+    if (state_.load(std::memory_order_acquire) == ClientState::CircuitOpen &&
+        SteadyClock::now() < circuitRetryAt_) {
         return RpcError::CircuitOpen;
     }
 
@@ -406,9 +432,16 @@ RpcError PipeClient::connectLocked(std::uint32_t* outWinError) {
     const auto deadline = SteadyClock::now() + std::chrono::milliseconds(config_.connectTimeoutMs);
     RpcError err = openPipeOnceLocked(pipeName, deadline, outWinError);
 
-    if (err == RpcError::PipeNotFound && tryAutoStartServerLocked()) {
-        const auto retryDeadline = SteadyClock::now() + std::chrono::milliseconds(config_.connectTimeoutMs);
-        err = openPipeOnceLocked(pipeName, retryDeadline, outWinError);
+    if (err == RpcError::PipeNotFound) {
+        const AutoStartResult startRes = tryAutoStartServerLocked();
+        if (startRes == AutoStartResult::Ready || startRes == AutoStartResult::TimedOut) {
+            const auto retryDeadline = SteadyClock::now() + std::chrono::milliseconds(config_.connectTimeoutMs);
+            err = openPipeOnceLocked(pipeName, retryDeadline, outWinError);
+            if (err == RpcError::PipeNotFound && startRes == AutoStartResult::TimedOut) {
+                err = RpcError::Timeout;
+                if (outWinError) *outWinError = ERROR_TIMEOUT;
+            }
+        }
     }
 
     if (err == RpcError::Ok) {
@@ -543,7 +576,7 @@ RpcResult<SessionStateResponse> PipeClient::shutdownServer() {
 RpcError PipeClient::sendRawBytes(const std::uint8_t* data, std::size_t size,
                                   std::uint32_t timeoutMs, std::uint32_t* outWinError) {
     std::lock_guard lock(mutex_);
-    if (pipe_ == INVALID_HANDLE_VALUE || state_ != ClientState::Connected) {
+    if (pipe_ == INVALID_HANDLE_VALUE || state_.load(std::memory_order_acquire) != ClientState::Connected) {
         return RpcError::NotConnected;
     }
     DWORD winErr = 0;
@@ -563,7 +596,7 @@ RpcError PipeClient::receiveRawFrame(FrameHeader& outHeader,
                                      std::uint32_t timeoutMs,
                                      std::uint32_t* outWinError) {
     std::lock_guard lock(mutex_);
-    if (pipe_ == INVALID_HANDLE_VALUE || state_ != ClientState::Connected) {
+    if (pipe_ == INVALID_HANDLE_VALUE || state_.load(std::memory_order_acquire) != ClientState::Connected) {
         return RpcError::NotConnected;
     }
     DWORD winErr = 0;

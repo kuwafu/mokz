@@ -6,6 +6,7 @@
 #include "mokz/ipc/messages.hpp"
 #include "mokz/ipc/pipe_security.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cwchar>
 #include <limits>
@@ -258,19 +259,17 @@ STDMETHODIMP CTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD 
         std::uint32_t convVal = 0;
         readCompartmentState(hasOpen, openVal, hasConv, convVal);
 
-        bool open = true;
-        if (!hasOpen && !hasConv) {
-            open = true;
+        const bool open = computeEffectiveImeOpen(hasOpen, openVal, hasConv, convVal, true);
+        if (!hasOpen || !open) {
             writeKeyboardOpenClose(open);
-        } else if (hasOpen) {
-            open = openVal;
-            syncConversionModeCompartment(open);
         } else {
-            open = (convVal & kConvModeNative) != 0u;
-            writeKeyboardOpenClose(open);
+            syncConversionModeCompartment(open);
         }
         mirror_.imeOpen = open;
         mirror_.clearComposition();
+        pendingCompartmentSync_ = false;
+        lastTested_.clear();
+        clearLastValidTargetRect();
 
         (void)initLangBarItem();
 
@@ -280,23 +279,28 @@ STDMETHODIMP CTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD 
             (void)focusDoc->GetTop(focusedContext_.put());
         }
 
-        // IPC クライアントを遅延初期化（実パイプ接続は最初のキー入力まで行わない）
+        // IPC クライアントを初期化し、フォーカス取得済みなら非同期で先行ウォームアップする
         ipc::PipeClientConfig cfg;
-        cfg.connectTimeoutMs       = 150;
-        cfg.rpcTimeoutMs           = 400;
+        cfg.connectTimeoutMs       = 500;
+        cfg.rpcTimeoutMs           = 500;
         cfg.cbFailureThreshold     = 3;
         cfg.cbBaseBackoffMs        = 500;
         cfg.cbMaxBackoffMs         = 5000;
         cfg.enableAutoStart        = true;
         cfg.allowElevatedAutoStart = false; // 本番 TSF DLL は Medium IL 限定自動起動
-        cfg.autoStartReadyWaitMs   = 500;   // 初回自動起動の辞書ロード待ち
-        pipeClient_ = std::make_unique<ipc::PipeClient>(std::move(cfg));
+        cfg.autoStartReadyWaitMs   = 3000;  // コールドスタート時の辞書・モデル全ロード待ち
+        pipeClient_ = std::make_shared<ipc::PipeClient>(std::move(cfg));
+        warmupCtx_  = std::make_shared<WarmupContext>();
+        warmupCtx_->client = pipeClient_;
 
         candidateWindow_.setSelectCallback([this](std::uint32_t globalIdx) {
             this->onCandidateClicked(globalIdx);
         });
 
         active_ = true;
+        if (focusedContext_) {
+            scheduleWarmup();
+        }
         return S_OK;
     } catch (const std::bad_alloc&) {
         Deactivate();
@@ -313,17 +317,25 @@ STDMETHODIMP CTextService::Deactivate() {
         candidateWindow_.setSelectCallback(nullptr);
         candidateWindow_.destroy();
 
-        if (pipeClient_) {
+        bool warmupRunning = false;
+        if (warmupCtx_) {
+            warmupCtx_->cancelled.store(true, std::memory_order_release);
+            warmupRunning = warmupCtx_->inFlight.load(std::memory_order_acquire);
+        }
+        if (pipeClient_ && !warmupRunning) {
             if (sessionId_ != 0 && pipeClient_->isConnected()) {
                 (void)pipeClient_->destroySession(sessionId_);
             }
             pipeClient_->disconnect();
-            pipeClient_.reset();
         }
+        pipeClient_.reset();
+        warmupCtx_.reset();
         sessionId_ = 0;
         mirror_.clearComposition();
         editQueue_.clear();
-        hasLastTestedKey_ = false;
+        pendingCompartmentSync_ = false;
+        lastTested_.clear();
+        clearLastValidTargetRect();
 
         composition_.reset();
         focusedContext_.reset();
@@ -623,7 +635,14 @@ void CTextService::applyExternalImeOpenChange(bool open, bool fromOpenClose) {
     if (!active_) {
         return;
     }
-    writeKeyboardOpenClose(mirror_.effectiveImeOpen());
+    if (mirror_.hasComposition || composition_) {
+        // 未確定中はホスト起因の OnCompositionTerminated 誘発を防ぐためコンパートメント書換えを保留し、
+        // コンポジション終了時（通常確定 / OnCompositionTerminated / failSafeEndComposition）に反映する。
+        pendingCompartmentSync_ = true;
+    } else {
+        pendingCompartmentSync_ = false;
+        writeKeyboardOpenClose(mirror_.effectiveImeOpen());
+    }
     updateLangBar();
 }
 
@@ -669,6 +688,7 @@ void CTextService::writeKeyboardOpenClose(bool open) noexcept {
         return;
     }
     const bool hasActiveComp = mirror_.hasComposition || static_cast<bool>(composition_);
+    pendingCompartmentSync_  = hasActiveComp;
     const CompartmentSyncValues vals = computeCompartmentSyncValues(open, hasActiveComp);
 
     const bool prevSyncing = syncingCompartments_;
@@ -762,6 +782,8 @@ STDMETHODIMP CTextService::OnUninitDocumentMgr(ITfDocumentMgr*) {
 STDMETHODIMP CTextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* pdimPrevFocus) {
     try {
         if (pdimPrevFocus != nullptr && pdimPrevFocus != pdimFocus) {
+            lastTested_.clear();
+            clearLastValidTargetRect();
             ComPtr<ITfContext> prevCtx;
             if (SUCCEEDED(pdimPrevFocus->GetTop(prevCtx.put())) && prevCtx) {
                 commitOnFocusLoss(prevCtx.get());
@@ -774,6 +796,7 @@ STDMETHODIMP CTextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr*
         if (pdimFocus != nullptr) {
             (void)pdimFocus->GetTop(focusedContext_.put());
             syncStateFromCompartments(true);
+            scheduleWarmup();
         } else {
             candidateWindow_.hide();
         }
@@ -802,6 +825,8 @@ STDMETHODIMP CTextService::OnPushContext(ITfContext* pic) {
 STDMETHODIMP CTextService::OnPopContext(ITfContext* pic) {
     try {
         if (pic != nullptr && focusedContext_.get() == pic) {
+            lastTested_.clear();
+            clearLastValidTargetRect();
             commitOnFocusLoss(pic);
             focusedContext_.reset();
         }
@@ -881,7 +906,8 @@ STDMETHODIMP CTextService::OnCompositionTerminated(TfEditCookie, ITfComposition*
         }
         candidateWindow_.hide();
         mirror_.clearComposition();
-        hasLastTestedKey_ = false;
+        lastTested_.clear();
+        clearLastValidTargetRect();
         writeKeyboardOpenClose(mirror_.effectiveImeOpen());
         updateLangBar();
 
@@ -952,11 +978,13 @@ STDMETHODIMP CTextService::GetDisplayAttributeInfo(REFGUID guid, ITfDisplayAttri
 
 STDMETHODIMP CTextService::OnSetFocus(BOOL fForeground) {
     try {
-        hasLastTestedKey_ = false;
+        lastTested_.clear();
         if (!fForeground) {
+            clearLastValidTargetRect();
             candidateWindow_.hide();
         } else {
             syncStateFromCompartments(true);
+            scheduleWarmup();
         }
         return S_OK;
     } catch (const std::bad_alloc&) {
@@ -1024,6 +1052,84 @@ RawKeyInput CTextService::buildRawKeyInput(WPARAM wParam, LPARAM lParam) const n
     return raw;
 }
 
+VOID CALLBACK CTextService::warmupThreadpoolCallback(PTP_CALLBACK_INSTANCE /*instance*/,
+                                                     PVOID context) noexcept {
+    struct DllRefGuard {
+        ~DllRefGuard() noexcept { dllRelease(); }
+    } dllGuard;
+
+    std::unique_ptr<std::shared_ptr<WarmupContext>> holder(
+        static_cast<std::shared_ptr<WarmupContext>*>(context));
+    std::shared_ptr<WarmupContext> ctx;
+    if (holder) {
+        ctx = std::move(*holder);
+        holder.reset();
+    }
+    if (!ctx) {
+        return;
+    }
+
+    struct InFlightGuard {
+        std::shared_ptr<WarmupContext> c;
+        ~InFlightGuard() noexcept {
+            c->inFlight.store(false, std::memory_order_release);
+        }
+    } inFlightGuard{ctx};
+
+    try {
+        if (!ctx->cancelled.load(std::memory_order_acquire) && ctx->client) {
+            (void)ctx->client->connect();
+            if (ctx->cancelled.load(std::memory_order_acquire)) {
+                ctx->client->disconnect();
+            }
+        }
+    } catch (...) {}
+}
+
+void CTextService::scheduleWarmup() noexcept {
+    if (!active_ || !pipeClient_ || !warmupCtx_) {
+        return;
+    }
+    if (pipeClient_->state() != ipc::ClientState::Disconnected) {
+        return;
+    }
+    if (warmupCtx_->inFlight.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (warmupCtx_->cancelled.load(std::memory_order_acquire)) {
+        warmupCtx_->inFlight.store(false, std::memory_order_release);
+        return;
+    }
+
+    bool refAdded = false;
+    try {
+        auto holder = std::make_unique<std::shared_ptr<WarmupContext>>(warmupCtx_);
+        dllAddRef();
+        refAdded = true;
+
+        TP_CALLBACK_ENVIRON env{};
+        ::InitializeThreadpoolEnvironment(&env);
+        if (g_hInst != nullptr) {
+            ::SetThreadpoolCallbackLibrary(&env, static_cast<PVOID>(g_hInst));
+        }
+        const BOOL submitted = ::TrySubmitThreadpoolCallback(
+            &CTextService::warmupThreadpoolCallback, holder.get(), &env);
+        ::DestroyThreadpoolEnvironment(&env);
+
+        if (submitted != FALSE) {
+            (void)holder.release();
+        } else {
+            warmupCtx_->inFlight.store(false, std::memory_order_release);
+            dllRelease();
+        }
+    } catch (...) {
+        warmupCtx_->inFlight.store(false, std::memory_order_release);
+        if (refAdded) {
+            dllRelease();
+        }
+    }
+}
+
 bool CTextService::ensureRemoteSession() noexcept {
     if (!pipeClient_) return false;
     if (sessionId_ != 0 && pipeClient_->isConnected()) return true;
@@ -1034,7 +1140,10 @@ bool CTextService::ensureRemoteSession() noexcept {
         req.clientArch = ipc::currentClientArch();
         req.clientName = currentProcessFileNameUtf8();
 
-        const auto res = pipeClient_->createSession(req);
+        auto res = pipeClient_->createSession(req);
+        if (res.error == ipc::RpcError::Disconnected) {
+            res = pipeClient_->createSession(req);
+        }
         if (!res.ok() || res.value.status != ipc::Status::Ok || res.value.sessionId == 0) {
             sessionId_ = 0;
             return false;
@@ -1167,6 +1276,8 @@ void CTextService::commitOnFocusLoss(ITfContext* prevContext) {
 void CTextService::handleServerFailure(ITfContext* pic) noexcept {
     sessionId_ = 0;
     mirror_.clearComposition();
+    lastTested_.clear();
+    clearLastValidTargetRect();
     candidateWindow_.hide();
     writeKeyboardOpenClose(mirror_.effectiveImeOpen());
     updateLangBar();
@@ -1179,6 +1290,7 @@ void CTextService::handleServerFailure(ITfContext* pic) noexcept {
 STDMETHODIMP CTextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
     if (pfEaten == nullptr) return E_INVALIDARG;
     *pfEaten = FALSE;
+    lastTested_.clear();
 
     try {
         if (!active_ || pic == nullptr) {
@@ -1197,34 +1309,47 @@ STDMETHODIMP CTextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM 
         }
 
         const RawKeyInput raw = buildRawKeyInput(wParam, lParam);
-        lastTestedRaw_        = raw;
-        hasLastTestedKey_     = true;
         ipc::KeyEvent     ipcKey;
         const KeyDecision decision = classifyKeyEvent(mirror_, raw, ipcKey);
+
+        auto saveTested = [&]() noexcept {
+            lastTested_.valid          = true;
+            lastTested_.raw            = raw;
+            lastTested_.decision       = decision;
+            lastTested_.ipcKey         = ipcKey;
+            lastTested_.imeOpen        = mirror_.imeOpen;
+            lastTested_.hasComposition = mirror_.hasComposition;
+            lastTested_.canUndo        = mirror_.canUndoLastCommit;
+            lastTested_.context        = ComPtr<ITfContext>(pic, true);
+        };
 
         switch (decision) {
         case KeyDecision::PassThrough:
             // ASCII モード・未変換中の非対象キーは IPC 0 回で即通過
+            saveTested();
             *pfEaten = FALSE;
             return S_OK;
 
         case KeyDecision::ToggleImeOpenClose:
+            saveTested();
             *pfEaten = TRUE;
             return S_OK;
 
         case KeyDecision::EatLocallyThenKey:
-            // サーキットブレーカー開放中は直接入力へ即パススルーしホストを止めない
-            if (!pipeClient_ || pipeClient_->state() == ipc::ClientState::CircuitOpen) {
-                if (pipeClient_) {
-                    if (pipeClient_->connect() != ipc::RpcError::Ok) {
-                        *pfEaten = FALSE;
-                        return S_OK;
-                    }
-                } else {
+            if (!pipeClient_) {
+                *pfEaten = FALSE;
+                return S_OK;
+            }
+            // 未接続・サーキットブレーカー開放中の初回キーは OnTestKeyDown 側で接続確立を済ませ、
+            // 接続不可なら OnTestKeyDown から一貫して *pfEaten = FALSE を返す（OnKeyDown との不整合解消）。
+            // 既に Connected の通常時はロックフリー判定のみで IPC 0 回・即 *pfEaten = TRUE。
+            if (pipeClient_->state() != ipc::ClientState::Connected) {
+                if (pipeClient_->connect() != ipc::RpcError::Ok) {
                     *pfEaten = FALSE;
                     return S_OK;
                 }
             }
+            saveTested();
             *pfEaten = TRUE;
             return S_OK;
 
@@ -1235,7 +1360,12 @@ STDMETHODIMP CTextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM 
                 *pfEaten = FALSE;
                 return S_OK;
             }
-            *pfEaten = res.value.snapshot.consumed ? TRUE : FALSE;
+            if (res.value.snapshot.consumed) {
+                saveTested();
+                *pfEaten = TRUE;
+            } else {
+                *pfEaten = FALSE;
+            }
             return S_OK;
         }
         }
@@ -1251,6 +1381,10 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
     if (pfEaten == nullptr) return E_INVALIDARG;
     *pfEaten = FALSE;
 
+    // ワンショット消費: 不一致・早期リターン・例外を含め必ず即破棄する
+    TestedKeyCache tested = std::move(lastTested_);
+    lastTested_.clear();
+
     try {
         if (!active_ || pic == nullptr) {
             return S_OK;
@@ -1264,19 +1398,37 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
             return S_OK;
         }
 
-        focusedContext_ = ComPtr<ITfContext>(pic, true);
-
         if (!mirror_.hasComposition) {
             syncStateFromCompartments(false);
         }
 
-        RawKeyInput raw = buildRawKeyInput(wParam, lParam);
-        if (hasLastTestedKey_) {
-            raw               = mergeTestedShiftIntoKeyDown(lastTestedRaw_, raw);
-            hasLastTestedKey_ = false;
+        const HKL           hkl      = ::GetKeyboardLayout(0);
+        const std::uint16_t vk       = resolveVirtualKeyFromLParam(wParam, lParam, hkl);
+        const std::uint8_t  scanCode = static_cast<std::uint8_t>((lParam >> 16) & 0xFFu);
+
+        const bool canReuseTested =
+            tested.valid &&
+            tested.context.get() == pic &&
+            tested.raw.vk == vk &&
+            tested.raw.scanCode == scanCode &&
+            tested.imeOpen == mirror_.imeOpen &&
+            tested.hasComposition == mirror_.hasComposition &&
+            tested.canUndo == mirror_.canUndoLastCommit;
+
+        RawKeyInput   raw{};
+        ipc::KeyEvent ipcKey{};
+        KeyDecision   decision = KeyDecision::PassThrough;
+        if (canReuseTested) {
+            raw      = tested.raw;
+            ipcKey   = tested.ipcKey;
+            decision = tested.decision;
+        } else {
+            raw = buildRawKeyInput(wParam, lParam);
+            if (tested.valid) {
+                raw = mergeTestedShiftIntoKeyDown(tested.raw, raw);
+            }
+            decision = classifyKeyEvent(mirror_, raw, ipcKey);
         }
-        ipc::KeyEvent     ipcKey;
-        const KeyDecision decision = classifyKeyEvent(mirror_, raw, ipcKey);
 
         if (decision == KeyDecision::PassThrough) {
             if (!mirror_.hasComposition && mirror_.canUndoLastCommit && !isPureModifierKey(raw.vk)) {
@@ -1285,6 +1437,8 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
             *pfEaten = FALSE;
             return S_OK;
         }
+
+        focusedContext_ = ComPtr<ITfContext>(pic, true);
 
         if (decision == KeyDecision::ToggleImeOpenClose) {
             toggleImeOpenClose(pic);
@@ -1639,32 +1793,66 @@ void CTextService::applySegmentDisplayAttributes(ITfContext* pic,
     }
 }
 
+void CTextService::clearLastValidTargetRect() noexcept {
+    hasLastValidTargetRect_ = false;
+    lastValidTargetRect_    = RECT{};
+    lastValidTargetCtx_.reset();
+}
+
 bool CTextService::queryTargetScreenRect(ITfContext* pic,
                                          TfEditCookie ec,
                                          ITfRange* anchorRange,
-                                         RECT& outRect) const noexcept {
+                                         RECT& outRect) noexcept {
     outRect = RECT{};
     if (pic == nullptr) return false;
 
-    ComPtr<ITfContextView> view;
-    if (FAILED(pic->GetActiveView(view.put())) || !view) {
-        return false;
-    }
+    const int vsX = ::GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int vsY = ::GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const int vsW = ::GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    const int vsH = ::GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    const ScreenRect virtualScreen =
+        (vsW > 0 && vsH > 0)
+            ? ScreenRect{vsX, vsY, vsX + vsW, vsY + vsH}
+            : ScreenRect{0, 0, ::GetSystemMetrics(SM_CXSCREEN), ::GetSystemMetrics(SM_CYSCREEN)};
 
-    if (anchorRange != nullptr) {
-        BOOL clipped = FALSE;
-        if (SUCCEEDED(view->GetTextExt(ec, anchorRange, &outRect, &clipped))) {
-            if (outRect.left != 0 || outRect.top != 0 || outRect.right != 0 || outRect.bottom != 0) {
+    auto toScreenRect = [](const RECT& r) noexcept -> ScreenRect {
+        return ScreenRect{r.left, r.top, r.right, r.bottom};
+    };
+
+    ComPtr<ITfContextView> view;
+    if (SUCCEEDED(pic->GetActiveView(view.put())) && view) {
+        if (anchorRange != nullptr) {
+            BOOL clipped = FALSE;
+            RECT rc{};
+            if (SUCCEEDED(view->GetTextExt(ec, anchorRange, &rc, &clipped)) &&
+                isValidTargetScreenRect(toScreenRect(rc), virtualScreen)) {
+                hasLastValidTargetRect_ = true;
+                lastValidTargetRect_    = rc;
+                lastValidTargetCtx_     = ComPtr<ITfContext>(pic, true);
+                outRect                 = rc;
                 return true;
             }
         }
     }
 
-    // レイアウト未確定 (TS_E_NOLAYOUT) 等ではコンテキスト領域へフォールバック
-    if (SUCCEEDED(view->GetScreenExt(&outRect))) {
-        if (outRect.right > outRect.left && outRect.bottom > outRect.top) {
-            outRect.bottom = outRect.top + 24;
+    // TS_E_NOLAYOUT や異常矩形時は同一コンテキストの直前有効座標を再検証して再利用する
+    if (hasLastValidTargetRect_ && lastValidTargetCtx_.get() == pic) {
+        if (isValidTargetScreenRect(toScreenRect(lastValidTargetRect_), virtualScreen)) {
+            outRect = lastValidTargetRect_;
             return true;
+        }
+        clearLastValidTargetRect();
+    }
+
+    // 仮想スクリーンに収まる有効なコンテキスト領域へフォールバック（キャッシュは上書きしない）
+    if (view) {
+        RECT rc{};
+        if (SUCCEEDED(view->GetScreenExt(&rc)) && rc.right > rc.left && rc.bottom > rc.top) {
+            rc.bottom = (std::min)(rc.bottom, rc.top + 24);
+            if (isValidTargetScreenRect(toScreenRect(rc), virtualScreen)) {
+                outRect = rc;
+                return true;
+            }
         }
     }
     return false;
@@ -1835,8 +2023,11 @@ HRESULT CTextService::applySnapshotInEditSession(ITfContext* pic,
 
     if (!snap.hasComposition && !mirror_.hasComposition) {
         // コンポジション終了後に初めて実際の (OPENCLOSE, INPUTMODE_CONVERSION) へ同期する
-        writeKeyboardOpenClose(mirror_.effectiveImeOpen());
-        updateLangBar();
+        clearLastValidTargetRect();
+        if (pendingCompartmentSync_ || !composition_) {
+            writeKeyboardOpenClose(mirror_.effectiveImeOpen());
+            updateLangBar();
+        }
     }
 
     // ステップ D: 候補ウィンドウの更新・非表示
@@ -1873,6 +2064,12 @@ HRESULT CTextService::failSafeEndCompositionInEditSession(ITfContext* pic, TfEdi
     (void)composition_->EndComposition(ec);
     composition_.reset();
     endingComposition_ = false;
+    clearLastValidTargetRect();
+    if (!mirror_.hasComposition) {
+        // 異常終了（failSafeEndComposition）時も保留中コンパートメント同期を確実に反映する
+        writeKeyboardOpenClose(mirror_.effectiveImeOpen());
+        updateLangBar();
+    }
     return S_OK;
 }
 

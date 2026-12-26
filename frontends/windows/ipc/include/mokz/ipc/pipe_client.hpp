@@ -10,6 +10,7 @@
 #include "mokz/ipc/messages.hpp"
 #include "mokz/ipc/pipe_security.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <mutex>
@@ -121,14 +122,22 @@ public:
 private:
     using SteadyClock = std::chrono::steady_clock;
 
+    enum class AutoStartResult : std::uint8_t {
+        NotAttempted = 0,
+        Ready,
+        TimedOut,
+        VerifyFailed,
+    };
+
     bool     ensureIdentityLocked(std::uint32_t* outWinError);
     void     closePipeLocked() noexcept;
     RpcError connectLocked(std::uint32_t* outWinError);
     RpcError openPipeOnceLocked(const std::wstring& pipeName,
                                 SteadyClock::time_point deadline,
                                 std::uint32_t* outWinError);
-    bool     canAutoStartLocked() const noexcept;
-    bool     tryAutoStartServerLocked();
+    bool            canAutoStartLocked() const noexcept;
+    AutoStartResult waitForServerReadyEventLocked(bool requireExisting) const;
+    AutoStartResult tryAutoStartServerLocked();
     std::wstring resolveTrustedServerExePathLocked() const;
     void     recordSuccessLocked() noexcept;
     void     recordFailureLocked() noexcept;
@@ -141,10 +150,10 @@ private:
     bool                    identityReady_ = false;
     ProcessIdentity         identity_;
 
-    HANDLE                  pipe_    = INVALID_HANDLE_VALUE;
-    HANDLE                  ioEvent_ = nullptr;
-    ClientState             state_   = ClientState::Disconnected;
-    std::uint64_t           nextRequestId_ = 1;
+    HANDLE                   pipe_    = INVALID_HANDLE_VALUE;
+    HANDLE                   ioEvent_ = nullptr;
+    std::atomic<ClientState> state_{ClientState::Disconnected};
+    std::uint64_t            nextRequestId_ = 1;
 
     // サーキットブレーカー状態
     std::uint32_t           consecutiveFailures_ = 0;

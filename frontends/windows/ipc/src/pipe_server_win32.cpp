@@ -2,6 +2,7 @@
 #include "pipe_io_win32.hpp"
 
 #include <utility>
+#include <vector>
 
 namespace mokz::ipc {
 
@@ -177,8 +178,34 @@ void PipeServer::reapFinishedWorkers() {
 }
 
 void PipeServer::acceptLoop(HANDLE firstPipe) {
-    HANDLE acceptEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    constexpr std::size_t kSpareListeningPipes = 2;
+
+    HANDLE acceptEvent   = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
     HANDLE listeningPipe = firstPipe;
+    std::vector<HANDLE> sparePipes;
+    sparePipes.reserve(kSpareListeningPipes);
+
+    auto closeSparePipes = [&]() noexcept {
+        for (HANDLE h : sparePipes) {
+            if (h != INVALID_HANDLE_VALUE) {
+                ::CloseHandle(h);
+            }
+        }
+        sparePipes.clear();
+    };
+
+    auto replenishSparePipes = [&]() {
+        while (!stopping_.load(std::memory_order_acquire) &&
+               sparePipes.size() < kSpareListeningPipes) {
+            DWORD spareErr = ERROR_SUCCESS;
+            HANDLE h = createPipeInstance(false, &spareErr);
+            if (h == INVALID_HANDLE_VALUE) {
+                log(2, "pipe_create_spare_failed", "win32=" + std::to_string(spareErr));
+                break;
+            }
+            sparePipes.push_back(h);
+        }
+    };
 
     if (acceptEvent == nullptr) {
         log(3, "pipe_accept_event_failed", "CreateEventW failed");
@@ -188,20 +215,29 @@ void PipeServer::acceptLoop(HANDLE firstPipe) {
         return;
     }
 
+    // 起動直後の複数アプリ同時接続で待ち受け 0 本の空白時間を作らないよう予備パイプを先行作成
+    replenishSparePipes();
+
     while (!stopping_.load(std::memory_order_acquire)) {
         reapFinishedWorkers();
 
         if (listeningPipe == INVALID_HANDLE_VALUE) {
-            DWORD createErr = ERROR_SUCCESS;
-            listeningPipe = createPipeInstance(false, &createErr);
-            if (listeningPipe == INVALID_HANDLE_VALUE) {
-                log(3, "pipe_create_instance_failed", "win32=" + std::to_string(createErr));
-                if (::WaitForSingleObject(stopEvent_, kDefaultAcceptErrorBackoffMs) == WAIT_OBJECT_0) {
-                    break;
+            if (!sparePipes.empty()) {
+                listeningPipe = sparePipes.back();
+                sparePipes.pop_back();
+            } else {
+                DWORD createErr = ERROR_SUCCESS;
+                listeningPipe = createPipeInstance(false, &createErr);
+                if (listeningPipe == INVALID_HANDLE_VALUE) {
+                    log(3, "pipe_create_instance_failed", "win32=" + std::to_string(createErr));
+                    if (::WaitForSingleObject(stopEvent_, kDefaultAcceptErrorBackoffMs) == WAIT_OBJECT_0) {
+                        break;
+                    }
+                    continue;
                 }
-                continue;
             }
         }
+        replenishSparePipes();
 
         ::ResetEvent(acceptEvent);
         OVERLAPPED ov{};
@@ -246,6 +282,9 @@ void PipeServer::acceptLoop(HANDLE firstPipe) {
         HANDLE clientPipe = listeningPipe;
         listeningPipe     = INVALID_HANDLE_VALUE;
 
+        // 接続成立直後（認証・スレッド生成前）に予備パイプを即補充し 0 本の瞬間ギャップを排除
+        replenishSparePipes();
+
         // I-3: 総数上限および PID 別接続上限を受付直後（スレッド生成前）に検証する
         ULONG rawClientPid = 0;
         const std::uint32_t clientPid =
@@ -277,6 +316,7 @@ void PipeServer::acceptLoop(HANDLE firstPipe) {
     if (listeningPipe != INVALID_HANDLE_VALUE) {
         ::CloseHandle(listeningPipe);
     }
+    closeSparePipes();
     ::CloseHandle(acceptEvent);
     reapFinishedWorkers();
 }

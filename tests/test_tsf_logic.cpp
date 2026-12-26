@@ -196,6 +196,14 @@ MOKZ_TEST(CompartmentSyncEffectiveImeOpen) {
     EXPECT_TRUE(computeEffectiveImeOpen(true, true, true, 0x0019u, false));
     // OPENCLOSE=1 & ALPHANUMERIC(0) -> false
     EXPECT_FALSE(computeEffectiveImeOpen(true, true, true, 0x0000u, true));
+    // ActivateEx の既定フォールバック (true) 使用時も OPENCLOSE=1 & ALPHANUMERIC(0) は false、
+    // 双方未設定時は true となること（syncStateFromCompartments と完全一致）
+    EXPECT_FALSE(computeEffectiveImeOpen(true, true, true, kConvModeAlphanumeric, true));
+    EXPECT_TRUE(computeEffectiveImeOpen(false, true, false, 0u, true));
+    EXPECT_TRUE(computeEffectiveImeOpen(true, true, false, 0u, true));
+    EXPECT_FALSE(computeEffectiveImeOpen(true, false, false, 0u, true));
+    EXPECT_TRUE(computeEffectiveImeOpen(false, false, true, kConvModeJapanese, true));
+    EXPECT_FALSE(computeEffectiveImeOpen(false, false, true, kConvModeAlphanumeric, true));
     // OPENCLOSE=1 & CONV未設定 -> true
     EXPECT_TRUE(computeEffectiveImeOpen(true, true, false, 0x0000u, false));
     // OPENCLOSE=0 & NATIVE -> false (クローズ状態優先)
@@ -239,6 +247,26 @@ MOKZ_TEST(CandidatePopupLayoutAndMonitorClamping) {
         const auto pos = computeCandidatePopupPosition(ScreenRect{-1950, 100, -1930, 124}, 240, 200, leftMon, 4);
         EXPECT_EQ(pos.x, -1920);
         EXPECT_EQ(pos.y, 128);
+    }
+
+    // 5. GetTextExt / キャッシュ矩形の妥当性検証（負座標マルチモニタ許容・異常値拒否）
+    {
+        const ScreenRect vs{-1920, -1080, 1920, 1080};
+        // 通常の負座標・ゼロ幅キャレット・上サブモニタ・境界値
+        EXPECT_TRUE(isValidTargetScreenRect(ScreenRect{-1500, 200, -1500, 224}, vs));
+        EXPECT_TRUE(isValidTargetScreenRect(ScreenRect{500, -800, 520, -776}, vs));
+        EXPECT_TRUE(isValidTargetScreenRect(ScreenRect{1920, 100, 1920, 124}, vs));
+        EXPECT_TRUE(isValidTargetScreenRect(ScreenRect{-1920, 100, -1900, 124}, vs));
+        // 異常矩形: 全ゼロ / 反転 / 高さ 0 / 最小化センチネル / 仮想スクリーン外 / 巨大オーバーフロー
+        EXPECT_FALSE(isValidTargetScreenRect(ScreenRect{0, 0, 0, 0}, vs));
+        EXPECT_FALSE(isValidTargetScreenRect(ScreenRect{500, 200, 400, 220}, vs));
+        EXPECT_FALSE(isValidTargetScreenRect(ScreenRect{500, 220, 520, 200}, vs));
+        EXPECT_FALSE(isValidTargetScreenRect(ScreenRect{500, 200, 520, 200}, vs));
+        EXPECT_FALSE(isValidTargetScreenRect(ScreenRect{-32000, -32000, -32000, -31976}, vs));
+        EXPECT_FALSE(isValidTargetScreenRect(ScreenRect{2500, 100, 2520, 124}, vs));
+        EXPECT_FALSE(isValidTargetScreenRect(ScreenRect{-50000, -50000, 50000, 50000}, vs));
+        // 異常な仮想スクリーン矩形
+        EXPECT_FALSE(isValidTargetScreenRect(ScreenRect{10, 10, 20, 30}, ScreenRect{0, 0, 0, 0}));
     }
 }
 

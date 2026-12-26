@@ -214,6 +214,40 @@ inline constexpr CandidatePopupDimensions computeCandidatePopupDimensions(
     return CandidatePopupDimensions{colW, popupW, popupH};
 }
 
+// GetTextExt / キャッシュ矩形の妥当性検証（OS 非依存）。
+// マルチモニター環境の負座標を許容し、以下を異常矩形として拒否する:
+// - 全ゼロ矩形 (0,0,0,0)
+// - 反転矩形 (right < left || bottom < top)
+// - 高さ 0 以下 (bottom <= top; キャレット幅 0 は許容)
+// - 仮想スクリーンサイズ 2 倍超の巨大異常値
+// - 現在の仮想スクリーン範囲と交差しない矩形（最小化センチネル値・切断モニタ残骸）
+inline constexpr bool isValidTargetScreenRect(
+    const ScreenRect& rc,
+    const ScreenRect& virtualScreen) noexcept {
+    if (rc.left == 0 && rc.top == 0 && rc.right == 0 && rc.bottom == 0) {
+        return false;
+    }
+    if (rc.right < rc.left || rc.bottom <= rc.top) {
+        return false;
+    }
+    if (virtualScreen.right <= virtualScreen.left ||
+        virtualScreen.bottom <= virtualScreen.top) {
+        return false;
+    }
+    const std::int64_t rcW = static_cast<std::int64_t>(rc.right) - static_cast<std::int64_t>(rc.left);
+    const std::int64_t rcH = static_cast<std::int64_t>(rc.bottom) - static_cast<std::int64_t>(rc.top);
+    const std::int64_t vsW = static_cast<std::int64_t>(virtualScreen.right) - static_cast<std::int64_t>(virtualScreen.left);
+    const std::int64_t vsH = static_cast<std::int64_t>(virtualScreen.bottom) - static_cast<std::int64_t>(virtualScreen.top);
+    if (rcW > vsW * 2 || rcH > vsH * 2) {
+        return false;
+    }
+    if (rc.right < virtualScreen.left || rc.left > virtualScreen.right ||
+        rc.bottom < virtualScreen.top || rc.top > virtualScreen.bottom) {
+        return false;
+    }
+    return true;
+}
+
 // キャレット／変換範囲矩形 targetRect の直下へ (popupWidth x popupHeight) を配置し、
 // 下端が workArea.bottom を超える場合は上側へ反転した上で workArea 内へクランプする。
 inline constexpr PopupPosition computeCandidatePopupPosition(

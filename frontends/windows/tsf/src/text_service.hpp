@@ -107,6 +107,13 @@ private:
     RawKeyInput buildRawKeyInput(WPARAM wParam, LPARAM lParam) const noexcept;
 
     // IPC セッション管理・フェイルセーフ
+    struct WarmupContext {
+        std::shared_ptr<ipc::PipeClient> client;
+        std::atomic<bool>                inFlight{false};
+        std::atomic<bool>                cancelled{false};
+    };
+    static VOID CALLBACK warmupThreadpoolCallback(PTP_CALLBACK_INSTANCE instance, PVOID context) noexcept;
+    void scheduleWarmup() noexcept;
     bool ensureRemoteSession() noexcept;
     ipc::RpcResult<ipc::SessionStateResponse> sendTestKeyWithRecovery(const ipc::KeyEvent& ipcKey);
     ipc::RpcResult<ipc::SessionStateResponse> sendKeyWithRecovery(const ipc::KeyEvent& ipcKey);
@@ -140,7 +147,30 @@ private:
     bool queryTargetScreenRect(ITfContext* pic,
                                TfEditCookie ec,
                                ITfRange* anchorRange,
-                               RECT& outRect) const noexcept;
+                               RECT& outRect) noexcept;
+    void clearLastValidTargetRect() noexcept;
+
+    struct TestedKeyCache {
+        bool               valid          = false;
+        RawKeyInput        raw{};
+        KeyDecision        decision       = KeyDecision::PassThrough;
+        ipc::KeyEvent      ipcKey{};
+        bool               imeOpen        = false;
+        bool               hasComposition = false;
+        bool               canUndo        = false;
+        ComPtr<ITfContext> context;
+
+        void clear() noexcept {
+            valid          = false;
+            raw            = RawKeyInput{};
+            decision       = KeyDecision::PassThrough;
+            ipcKey         = ipc::KeyEvent{};
+            imeOpen        = false;
+            hasComposition = false;
+            canUndo        = false;
+            context.reset();
+        }
+    };
 
     std::atomic<LONG> refCount_{1};
 
@@ -156,6 +186,7 @@ private:
     std::array<bool, kImeTogglePreservedKeyCount>          preservedKeysRegistered_{};
     std::array<std::uint32_t, kImeTogglePreservedKeyCount> preservedKeysModifiers_{};
     bool                   syncingCompartments_      = false;
+    bool                   pendingCompartmentSync_   = false;
     bool                   endingComposition_        = false;
     ComPtr<ITfCompartment> openCloseCompartment_;
     ComPtr<ITfCompartment> conversionModeCompartment_;
@@ -170,12 +201,15 @@ private:
     ComPtr<CLangBarItemButton>  langBarItem_;
 
     // 遅延初期化される IPC クライアント・ローカルキャッシュ・候補ウィンドウ
-    std::unique_ptr<ipc::PipeClient> pipeClient_;
-    std::uint64_t                    sessionId_ = 0;
+    std::shared_ptr<ipc::PipeClient>          pipeClient_;
+    std::shared_ptr<WarmupContext>            warmupCtx_;
+    std::uint64_t                             sessionId_ = 0;
     LocalMirrorState                          mirror_;
     EditSessionQueue<ComPtr<ITfContext>>      editQueue_;
-    bool                                      hasLastTestedKey_ = false;
-    RawKeyInput                               lastTestedRaw_{};
+    TestedKeyCache                            lastTested_;
+    bool                                      hasLastValidTargetRect_ = false;
+    RECT                                      lastValidTargetRect_{};
+    ComPtr<ITfContext>                        lastValidTargetCtx_;
     CandidateWindow                           candidateWindow_;
 };
 
