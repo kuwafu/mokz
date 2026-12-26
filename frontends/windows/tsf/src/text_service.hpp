@@ -148,6 +148,7 @@ private:
                                TfEditCookie ec,
                                ITfRange* anchorRange,
                                RECT& outRect) noexcept;
+    void resetCompositionStateOnAbort(bool clearLocalComposition) noexcept;
     void clearLastValidTargetRect() noexcept;
 
     struct TestedKeyCache {
@@ -188,6 +189,8 @@ private:
     bool                   syncingCompartments_      = false;
     bool                   pendingCompartmentSync_   = false;
     bool                   endingComposition_        = false;
+    bool                   mutatingComposition_      = false;
+    bool                   terminatedDuringMutation_ = false;
     ComPtr<ITfCompartment> openCloseCompartment_;
     ComPtr<ITfCompartment> conversionModeCompartment_;
 

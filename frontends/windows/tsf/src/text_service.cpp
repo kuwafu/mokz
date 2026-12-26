@@ -141,23 +141,28 @@ void setCaretToEndOfRange(ITfContext* pic, TfEditCookie ec, ITfRange* range) noe
     (void)pic->SetSelection(ec, 1, &sel);
 }
 
-void setCaretAtUtf16Offset(ITfContext* pic,
-                           TfEditCookie ec,
-                           ITfRange* range,
-                           std::uint32_t utf16Offset,
-                           std::uint32_t totalUtf16Len) noexcept {
-    if (pic == nullptr || range == nullptr) return;
+HRESULT setCaretAtUtf16Offset(ITfContext* pic,
+                              TfEditCookie ec,
+                              ITfRange* range,
+                              std::uint32_t utf16Offset,
+                              std::uint32_t totalUtf16Len) noexcept {
+    if (pic == nullptr || range == nullptr) return E_INVALIDARG;
     ComPtr<ITfRange> caret;
-    if (FAILED(range->Clone(caret.put())) || !caret) return;
+    HRESULT hr = range->Clone(caret.put());
+    if (FAILED(hr) || !caret) return FAILED(hr) ? hr : E_FAIL;
 
     if (utf16Offset >= totalUtf16Len) {
-        if (FAILED(caret->Collapse(ec, TF_ANCHOR_END))) return;
+        hr = caret->Collapse(ec, TF_ANCHOR_END);
+        if (FAILED(hr)) return hr;
     } else {
-        if (FAILED(caret->Collapse(ec, TF_ANCHOR_START))) return;
+        hr = caret->Collapse(ec, TF_ANCHOR_START);
+        if (FAILED(hr)) return hr;
         if (utf16Offset > 0) {
             LONG shifted = 0;
-            (void)caret->ShiftEnd(ec, static_cast<LONG>(utf16Offset), &shifted, nullptr);
-            (void)caret->Collapse(ec, TF_ANCHOR_END);
+            hr = caret->ShiftEnd(ec, static_cast<LONG>(utf16Offset), &shifted, nullptr);
+            if (FAILED(hr)) return hr;
+            hr = caret->Collapse(ec, TF_ANCHOR_END);
+            if (FAILED(hr)) return hr;
         }
     }
 
@@ -165,7 +170,7 @@ void setCaretAtUtf16Offset(ITfContext* pic,
     sel.range              = caret.get();
     sel.style.ase          = TF_AE_NONE;
     sel.style.fInterimChar = FALSE;
-    (void)pic->SetSelection(ec, 1, &sel);
+    return pic->SetSelection(ec, 1, &sel);
 }
 
 } // namespace
@@ -267,7 +272,9 @@ STDMETHODIMP CTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD 
         }
         mirror_.imeOpen = open;
         mirror_.clearComposition();
-        pendingCompartmentSync_ = false;
+        pendingCompartmentSync_   = false;
+        mutatingComposition_      = false;
+        terminatedDuringMutation_ = false;
         lastTested_.clear();
         clearLastValidTargetRect();
 
@@ -333,7 +340,9 @@ STDMETHODIMP CTextService::Deactivate() {
         sessionId_ = 0;
         mirror_.clearComposition();
         editQueue_.clear();
-        pendingCompartmentSync_ = false;
+        pendingCompartmentSync_   = false;
+        mutatingComposition_      = false;
+        terminatedDuringMutation_ = false;
         lastTested_.clear();
         clearLastValidTargetRect();
 
@@ -883,6 +892,15 @@ STDMETHODIMP CTextService::OnChange(REFGUID rguid) {
 STDMETHODIMP CTextService::OnCompositionTerminated(TfEditCookie, ITfComposition* pComposition) {
     try {
         if (endingComposition_) {
+            return S_OK;
+        }
+        if (mutatingComposition_) {
+            // applySnapshotInEditSession の SetText / StartComposition 等から再入した場合:
+            // 無効化されたポインタだけ先に手放し、編集ブロック完了後に同期リセットする。
+            if (composition_ && (pComposition == nullptr || composition_.get() == pComposition)) {
+                composition_.reset();
+            }
+            terminatedDuringMutation_ = true;
             return S_OK;
         }
         if (syncingCompartments_) {
@@ -1615,12 +1633,41 @@ void CTextService::scheduleFailSafeEndComposition(ITfContext* pic) noexcept {
     } catch (...) {}
 }
 
+void CTextService::resetCompositionStateOnAbort(bool clearLocalComposition) noexcept {
+    if (clearLocalComposition) {
+        composition_.reset();
+    }
+    mirror_.clearComposition();
+    lastTested_.clear();
+    clearLastValidTargetRect();
+    candidateWindow_.hide();
+    writeKeyboardOpenClose(mirror_.effectiveImeOpen());
+    updateLangBar();
+    if (pipeClient_ && sessionId_ != 0) {
+        if (pipeClient_->isConnected()) {
+            (void)pipeClient_->commitAction(sessionId_, ipc::CommitActionKind::Cancel);
+        } else {
+            sessionId_ = 0;
+        }
+    }
+}
+
 void CTextService::dispatchEditSession(ComPtr<ITfContext> ctx) noexcept {
     while (ctx && active_ && clientId_ != TF_CLIENTID_NULL) {
         try {
             ComPtr<CTextService> selfRef(this, true);
             ComPtr<ITfContext>   ctxRef       = ctx;
             const std::uint64_t  sessionToken = editQueue_.inFlightToken();
+
+            auto handleDroppedOps = [&](const ComPtr<ITfContext>& droppedCtx) noexcept {
+                const bool affectsActive =
+                    !focusedContext_ || focusedContext_.get() == droppedCtx.get();
+                if (affectsActive) {
+                    resetCompositionStateOnAbort(true);
+                } else if (!mirror_.candidateVisible) {
+                    candidateWindow_.hide();
+                }
+            };
 
             auto* session = new (std::nothrow) CEditSession(
                 [selfRef, ctxRef](TfEditCookie ec) -> HRESULT {
@@ -1631,7 +1678,7 @@ void CTextService::dispatchEditSession(ComPtr<ITfContext> ctx) noexcept {
                 });
             if (session == nullptr) {
                 auto next = editQueue_.onRequestFailed(ctx);
-                if (!mirror_.candidateVisible) candidateWindow_.hide();
+                handleDroppedOps(ctx);
                 ctx       = next ? std::move(*next) : ComPtr<ITfContext>{};
                 continue;
             }
@@ -1651,7 +1698,7 @@ void CTextService::dispatchEditSession(ComPtr<ITfContext> ctx) noexcept {
                 session->disarmAbort();
                 session->Release();
                 auto next = editQueue_.onRequestFailed(ctx);
-                if (!mirror_.candidateVisible) candidateWindow_.hide();
+                handleDroppedOps(ctx);
                 ctx       = next ? std::move(*next) : ComPtr<ITfContext>{};
                 continue;
             }
@@ -1660,8 +1707,14 @@ void CTextService::dispatchEditSession(ComPtr<ITfContext> ctx) noexcept {
             return;
         } catch (...) {
             auto next = editQueue_.onRequestFailed(ctx);
-            if (!mirror_.candidateVisible) candidateWindow_.hide();
-            ctx       = next ? std::move(*next) : ComPtr<ITfContext>{};
+            const bool affectsActive =
+                !focusedContext_ || focusedContext_.get() == ctx.get();
+            if (affectsActive) {
+                resetCompositionStateOnAbort(true);
+            } else if (!mirror_.candidateVisible) {
+                candidateWindow_.hide();
+            }
+            ctx = next ? std::move(*next) : ComPtr<ITfContext>{};
         }
     }
 }
@@ -1672,8 +1725,19 @@ void CTextService::onEditSessionAborted(ComPtr<ITfContext> ctx, std::uint64_t ex
         return;
     }
     try {
+        const bool tokenMatched =
+            editQueue_.inFlight() &&
+            expectedToken != 0u &&
+            expectedToken == editQueue_.inFlightToken();
+        if (!tokenMatched) {
+            return;
+        }
         auto next = editQueue_.onEditSessionAborted(ctx, expectedToken);
-        if (!mirror_.candidateVisible) {
+        const bool affectsActive =
+            !focusedContext_ || focusedContext_.get() == ctx.get();
+        if (affectsActive) {
+            resetCompositionStateOnAbort(true);
+        } else if (!mirror_.candidateVisible) {
             candidateWindow_.hide();
         }
         if (next && *next) {
@@ -1712,7 +1776,12 @@ HRESULT CTextService::drainEditSessionQueueInEditSession(ITfContext* pic, TfEdit
                 // 同一バッチ内の中間スナップショットでは候補窓を一瞬描画（チラつき）させず、
                 // テキスト／確定／Composition の FIFO 適用完了後の最終スナップショットのみで UI 更新する。
                 const bool isLastInBatch = (i + 1 == batch.size());
-                (void)applySnapshotInEditSession(pic, ec, op.snapshot, isLastInBatch);
+                const HRESULT hrApply = applySnapshotInEditSession(pic, ec, op.snapshot, isLastInBatch);
+                if (FAILED(hrApply)) {
+                    // StartComposition / SetText 等の致命的失敗時は後続の同一コンテキスト未処理スナップショットを破棄
+                    editQueue_.cancelPendingSnapshotsForContext(ctxKey);
+                    break;
+                }
             } else {
                 (void)failSafeEndCompositionInEditSession(pic, ec);
             }
@@ -1925,28 +1994,51 @@ HRESULT CTextService::applySnapshotInEditSession(ITfContext* pic,
         (void)startAnchor;
     }
 
+    // ステップ A〜C の編集中は再入 OnCompositionTerminated を遅延フラグ化して安全に扱う
+    terminatedDuringMutation_ = false;
+    struct MutatingGuard {
+        bool& flag;
+        bool  prev;
+        explicit MutatingGuard(bool& f) noexcept : flag(f), prev(f) { flag = true; }
+        ~MutatingGuard() noexcept { flag = prev; }
+    } mutatingGuard(mutatingComposition_);
+
     // ステップ A: 確定文字列がある場合は先に確定して既存 Composition を閉じる
     if (!snap.committedText.empty()) {
         const std::wstring committedW = ipc::utf8ToWide(snap.committedText);
         if (composition_) {
+            HRESULT hrCommitSet = S_OK;
             ComPtr<ITfRange> compRange;
-            if (SUCCEEDED(composition_->GetRange(compRange.put())) && compRange) {
+            const HRESULT hrGet = composition_->GetRange(compRange.put());
+            if (SUCCEEDED(hrGet) && compRange) {
                 clearDisplayAttribute(pic, ec, compRange.get());
-                (void)compRange->SetText(ec, 0, committedW.c_str(), static_cast<LONG>(committedW.size()));
-                setCaretToEndOfRange(pic, ec, compRange.get());
+                hrCommitSet = compRange->SetText(
+                    ec, 0, committedW.c_str(), static_cast<LONG>(committedW.size()));
+                if (SUCCEEDED(hrCommitSet)) {
+                    setCaretToEndOfRange(pic, ec, compRange.get());
+                }
+            } else {
+                hrCommitSet = FAILED(hrGet) ? hrGet : E_FAIL;
             }
             endingComposition_ = true;
-            (void)composition_->EndComposition(ec);
+            const HRESULT hrEnd = composition_->EndComposition(ec);
             composition_.reset();
             endingComposition_ = false;
+            if (FAILED(hrCommitSet) || FAILED(hrEnd)) {
+                resetCompositionStateOnAbort(false);
+                return FAILED(hrCommitSet) ? hrCommitSet : hrEnd;
+            }
         } else {
             ComPtr<ITfInsertAtSelection> insertAtSel;
             if (SUCCEEDED(pic->QueryInterface(IID_ITfInsertAtSelection, insertAtSel.putVoid())) && insertAtSel) {
                 ComPtr<ITfRange> insertedRange;
-                if (SUCCEEDED(insertAtSel->InsertTextAtSelection(
-                        ec, 0, committedW.c_str(), static_cast<LONG>(committedW.size()), insertedRange.put())) &&
-                    insertedRange) {
+                const HRESULT hrIns = insertAtSel->InsertTextAtSelection(
+                    ec, 0, committedW.c_str(), static_cast<LONG>(committedW.size()), insertedRange.put());
+                if (SUCCEEDED(hrIns) && insertedRange) {
                     setCaretToEndOfRange(pic, ec, insertedRange.get());
+                } else if (FAILED(hrIns) && !snap.hasComposition) {
+                    resetCompositionStateOnAbort(false);
+                    return hrIns;
                 }
             }
         }
@@ -1977,35 +2069,56 @@ HRESULT CTextService::applySnapshotInEditSession(ITfContext* pic,
             }
 
             ComPtr<ITfContextComposition> ctxComp;
-            if (insertRange &&
-                SUCCEEDED(pic->QueryInterface(IID_ITfContextComposition, ctxComp.putVoid())) && ctxComp) {
-                (void)ctxComp->StartComposition(
-                    ec,
-                    insertRange.get(),
-                    static_cast<ITfCompositionSink*>(this),
-                    composition_.put());
+            if (!insertRange ||
+                FAILED(pic->QueryInterface(IID_ITfContextComposition, ctxComp.putVoid())) || !ctxComp) {
+                resetCompositionStateOnAbort(true);
+                return E_FAIL;
+            }
+            const HRESULT hrStart = ctxComp->StartComposition(
+                ec,
+                insertRange.get(),
+                static_cast<ITfCompositionSink*>(this),
+                composition_.put());
+            if (FAILED(hrStart) || !composition_) {
+                resetCompositionStateOnAbort(true);
+                return FAILED(hrStart) ? hrStart : E_FAIL;
             }
         }
 
         if (composition_) {
             ComPtr<ITfRange> compRange;
-            if (SUCCEEDED(composition_->GetRange(compRange.put())) && compRange) {
-                clearDisplayAttribute(pic, ec, compRange.get());
-                (void)compRange->SetText(
-                    ec, 0, fullPreeditW.c_str(), static_cast<LONG>(fullPreeditW.size()));
-                applySegmentDisplayAttributes(
-                    pic, ec, compRange.get(), snap.mode, snap.activeSegmentIndex,
-                    snap.preedit, candidateAnchorRange);
-                if (!candidateAnchorRange) {
-                    candidateAnchorRange = compRange;
-                }
-                // 全フェーズ (1〜3) で長さ 0 (Start == End) の SetSelection のみを設定し、
-                // 文節の強調（太下線など）は Display Attribute (GUID_PROP_ATTRIBUTE) のみで表現する。
-                const PreeditSelectionRange selRange = computePreeditSelectionRange(snap);
-                setCaretAtUtf16Offset(
-                    pic, ec, compRange.get(), selRange.startUtf16,
-                    static_cast<std::uint32_t>(fullPreeditW.size()));
+            const HRESULT hrGet = composition_->GetRange(compRange.put());
+            if (FAILED(hrGet) || !compRange) {
+                endingComposition_ = true;
+                (void)composition_->EndComposition(ec);
+                composition_.reset();
+                endingComposition_ = false;
+                resetCompositionStateOnAbort(false);
+                return FAILED(hrGet) ? hrGet : E_FAIL;
             }
+            clearDisplayAttribute(pic, ec, compRange.get());
+            const HRESULT hrSet = compRange->SetText(
+                ec, 0, fullPreeditW.c_str(), static_cast<LONG>(fullPreeditW.size()));
+            if (FAILED(hrSet)) {
+                endingComposition_ = true;
+                (void)composition_->EndComposition(ec);
+                composition_.reset();
+                endingComposition_ = false;
+                resetCompositionStateOnAbort(false);
+                return hrSet;
+            }
+            applySegmentDisplayAttributes(
+                pic, ec, compRange.get(), snap.mode, snap.activeSegmentIndex,
+                snap.preedit, candidateAnchorRange);
+            if (!candidateAnchorRange) {
+                candidateAnchorRange = compRange;
+            }
+            // 全フェーズ (1〜3) で長さ 0 (Start == End) の SetSelection のみを設定し、
+            // 文節の強調（太下線など）は Display Attribute (GUID_PROP_ATTRIBUTE) のみで表現する。
+            const PreeditSelectionRange selRange = computePreeditSelectionRange(snap);
+            (void)setCaretAtUtf16Offset(
+                pic, ec, compRange.get(), selRange.startUtf16,
+                static_cast<std::uint32_t>(fullPreeditW.size()));
         }
     } else if (composition_) {
         // ステップ C: 未確定文字列が空になった（Esc キャンセル・全削除等）場合は Composition を閉じる
@@ -2019,6 +2132,12 @@ HRESULT CTextService::applySnapshotInEditSession(ITfContext* pic,
         (void)composition_->EndComposition(ec);
         composition_.reset();
         endingComposition_ = false;
+    }
+
+    if (terminatedDuringMutation_) {
+        terminatedDuringMutation_ = false;
+        resetCompositionStateOnAbort(false);
+        return S_OK;
     }
 
     if (!snap.hasComposition && !mirror_.hasComposition) {
