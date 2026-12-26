@@ -46,7 +46,14 @@ public:
     static constexpr size_t   MAX_WORD_YOMI_BYTES = 24; // 読み8文字(24バイト)以下の単語のみ学習
     static constexpr uint16_t INITIAL_SCORE       = 1000;
     static constexpr uint16_t HIT_BONUS           = 800;
+    static constexpr uint16_t UNDO_LINEAR_PENALTY = 350; // HistoryBin の 0.35 減算と整合
     static constexpr uint32_t DECAY_INTERVAL_TICKS = 10;
+
+    enum class UndoOutcome {
+        NotFound,
+        Decayed,
+        Removed,
+    };
 
     DecayHistory() noexcept : currentTick_(0) {}
 
@@ -178,6 +185,35 @@ public:
             [&word](const HistoryRecord& r) {
                 return std::strcmp(r.word, word.c_str()) == 0;
             }), records_.end());
+    }
+
+    // 確定直後 BackSpace の負フィードバックを (yomi, word) 単位で反映し、0 以下になったら削除する
+    UndoOutcome recordUndo(std::string_view yomi, std::string_view word) noexcept {
+        if (yomi.empty() || word.empty()) return UndoOutcome::NotFound;
+        for (auto it = records_.begin(); it != records_.end(); ++it) {
+            const size_t yl = ::strnlen(it->yomi, sizeof(it->yomi));
+            const size_t wl = ::strnlen(it->word, sizeof(it->word));
+            if (yl == yomi.size() && wl == word.size() &&
+                std::memcmp(it->yomi, yomi.data(), yl) == 0 &&
+                std::memcmp(it->word, word.data(), wl) == 0) {
+                const uint32_t diff = (currentTick_ >= it->lastCommitTick)
+                                          ? (currentTick_ - it->lastCommitTick)
+                                          : 0u;
+                const uint32_t shifts = diff / DECAY_INTERVAL_TICKS;
+                const uint16_t curScore = (shifts >= 16u)
+                                              ? uint16_t{0u}
+                                              : static_cast<uint16_t>(it->score >> shifts);
+                const uint32_t halved = static_cast<uint32_t>(curScore) / 2u;
+                if (halved <= UNDO_LINEAR_PENALTY) {
+                    records_.erase(it);
+                    return UndoOutcome::Removed;
+                }
+                it->score = static_cast<uint16_t>(halved - UNDO_LINEAR_PENALTY);
+                it->lastCommitTick = currentTick_;
+                return UndoOutcome::Decayed;
+            }
+        }
+        return UndoOutcome::NotFound;
     }
 
     void load(const std::filesystem::path& path) {

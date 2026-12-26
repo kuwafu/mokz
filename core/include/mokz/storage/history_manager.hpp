@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -119,7 +120,38 @@ public:
         if (!learningEnabledAtomic_.load(std::memory_order_acquire)) return;
         std::unique_lock lock(mutex_);
         if (!learningEnabled_) return;
-        (void)historyBin_.recordUndo(yomi, word);
+        const bool binUpdated = historyBin_.recordUndo(yomi, word);
+        const auto decayOutcome = decayHistory_.recordUndo(yomi, word);
+
+        bool shouldRemoveFromCommit = (decayOutcome == DecayHistory::UndoOutcome::Removed);
+        if (!shouldRemoveFromCommit && binUpdated) {
+            const auto postUndo = historyBin_.lookup(yomi, word);
+            if (postUndo.found && postUndo.effectiveScore <= 0.0f) {
+                shouldRemoveFromCommit = true;
+            }
+        }
+
+        if (shouldRemoveFromCommit) {
+            const size_t prevSize = commitHistory_.size();
+            commitHistory_.erase(
+                std::remove_if(commitHistory_.begin(), commitHistory_.end(),
+                    [&](const auto& item) {
+                        return item.first == yomi && item.second == word;
+                    }),
+                commitHistory_.end());
+            if (commitHistory_.size() != prevSize) {
+                rewriteHistoryFileLocked();
+            }
+        }
+
+        if (decayOutcome != DecayHistory::UndoOutcome::NotFound) {
+            std::lock_guard<std::mutex> flushLock(decayFlushMutex_);
+            if (decayOutcome == DecayHistory::UndoOutcome::Removed) {
+                saveDecayLocked();
+            } else {
+                decayDirty_ = true;
+            }
+        }
     }
 
     HistoryLookupResult lookupHistoryBin(std::string_view yomi, std::string_view word) const noexcept {
@@ -586,6 +618,8 @@ private:
             if (historyBin_.openOrCreate(historyBinPath_, lockPath_, created) && created) {
                 std::vector<HistorySeedEntry> seeds;
                 seeds.reserve(decayHistory_.records().size() + commitHistory_.size());
+                std::unordered_set<std::pair<std::string_view, std::string_view>, PairViewHash> seenKeys;
+                seenKeys.reserve(decayHistory_.records().size() + commitHistory_.size());
                 const uint32_t dTick = decayHistory_.currentTick();
                 for (const auto& r : decayHistory_.records()) {
                     const uint32_t diff = (dTick >= r.lastCommitTick) ? (dTick - r.lastCommitTick) : 0u;
@@ -594,12 +628,19 @@ private:
                                                   ? uint16_t{0u}
                                                   : static_cast<uint16_t>(r.score >> shifts);
                     const float ema = static_cast<float>(curScore) / static_cast<float>(DecayHistory::INITIAL_SCORE);
+                    // decayHistory_ の実スコア（減衰済み 0 含む）を優先し、commitHistory_ での上書き・復活を防ぐ
+                    seenKeys.emplace(std::string_view(r.yomi), std::string_view(r.word));
                     if (ema <= 0.0f) continue;
                     seeds.push_back(HistorySeedEntry{
                         std::string(r.yomi), std::string(r.word), r.lastCommitTick, ema, 1u
                     });
                 }
                 for (const auto& entry : commitHistory_) {
+                    const std::pair<std::string_view, std::string_view> key{entry.first, entry.second};
+                    if (seenKeys.count(key) > 0u) {
+                        continue;
+                    }
+                    seenKeys.emplace(key);
                     seeds.push_back(HistorySeedEntry{
                         entry.first, entry.second, dTick, HistoryBin::kInitialScoreEma, 1u
                     });

@@ -82,6 +82,11 @@ public:
     size_t size() const noexcept;
 
 private:
+    struct RetiredBin {
+        std::filesystem::path             path;
+        std::weak_ptr<const MappedUserDict> ref;
+    };
+
     std::vector<std::string> loadFromFileLocked(const std::filesystem::path& path);
 
     mutable std::mutex                      mutex_;
@@ -91,6 +96,7 @@ private:
     std::shared_ptr<const UserDictSnapshot> activeSnapshot_;
     std::shared_ptr<const MappedUserDict>   mappedDict_;
     std::filesystem::path                   currentBinPath_;
+    std::vector<RetiredBin>                 retiredBins_;
     uint64_t                                nextGeneration_ = 1u;
 };
 

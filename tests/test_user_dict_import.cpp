@@ -9,6 +9,8 @@
 #include <iterator>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <vector>
 
 #if !defined(_WIN32)
 #include <iconv.h>
@@ -336,6 +338,49 @@ MOKZ_TEST(UserDictImportRejectsMergedOverMaxFileBytes) {
     EXPECT_TRUE(res.errorReason.find("2 MiB") != std::string::npos);
     EXPECT_EQ(readBytes(dst), orig);
     EXPECT_TRUE(std::filesystem::last_write_time(dst) == origMtime);
+    EXPECT_EQ(countTempFiles(dir), size_t{0});
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+MOKZ_TEST(UserDictImportConcurrentLockNoLostUpdate) {
+    const auto dir = makeTempDir("concurrent");
+    const auto dst = dir / "user_dict.tsv";
+    constexpr size_t kThreads = 4u;
+    constexpr size_t kWordsPerThread = 25u;
+
+    std::vector<std::filesystem::path> sources;
+    for (size_t t = 0u; t < kThreads; ++t) {
+        const auto src = dir / ("src_" + std::to_string(t) + ".tsv");
+        std::string content;
+        for (size_t i = 0u; i < kWordsPerThread; ++i) {
+            content += "よみ" + std::to_string(t) + "_" + std::to_string(i) + "\t表記" +
+                       std::to_string(t) + "_" + std::to_string(i) + "\t名詞\n";
+        }
+        writeBytes(src, content);
+        sources.push_back(src);
+    }
+
+    std::vector<mokz::UserDictImportResult> results(kThreads);
+    std::vector<std::thread> threads;
+    for (size_t t = 0u; t < kThreads; ++t) {
+        threads.emplace_back([&, t]() {
+            results[t] = mokz::importUserDictFile(sources[t], dst);
+        });
+    }
+    for (auto& th : threads) th.join();
+
+    for (size_t t = 0u; t < kThreads; ++t) {
+        EXPECT_TRUE(results[t].ok);
+        EXPECT_EQ(results[t].addedCount, kWordsPerThread);
+        EXPECT_EQ(results[t].duplicateCount, size_t{0});
+    }
+
+    mokz::UserDict ud;
+    const auto warns = ud.loadFromFile(dst);
+    EXPECT_TRUE(warns.empty());
+    EXPECT_EQ(ud.size(), kThreads * kWordsPerThread);
     EXPECT_EQ(countTempFiles(dir), size_t{0});
 
     std::error_code ec;

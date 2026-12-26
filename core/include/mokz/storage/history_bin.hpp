@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mokz/platform/rw_mapped_file.hpp"
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -83,6 +84,7 @@ public:
     static constexpr float    kUndoPenaltyFactor   = 0.5f;   // 確定直後 BackSpace でスコア半減
     static constexpr float    kUndoLinearPenalty   = 0.35f;  // 負のフィードバック減算
     static constexpr float    kGcMinEffectiveScore = 0.02f;  // GC 時の足切り閾値
+    static constexpr uint64_t kGcUndoRetentionTicks = 256u;  // 一定 tick 経過後は undo_count > 0 でも GC 回収可
     static constexpr double   kGcLoadThreshold     = 0.70;
     static constexpr double   kGcTombstoneRatio    = 0.25;
     static constexpr uint64_t kDefaultSalt         = 0xA5A55A5A3C3C9696ULL;
@@ -135,6 +137,10 @@ public:
     // 手動/テスト用 GC & リサイズ実行（ロード率・tombstone 整理）
     bool compactNow(bool forceResizeIfHigh = true) noexcept;
 
+    // 警告状態（GC 後の再オープン失敗など）
+    bool hasWarning() const noexcept;
+    std::string lastWarning() const;
+
     // 現在の logical_tick における有効スコアを計算
     static float computeEffectiveScore(const HistoryBinSlot& slot, uint64_t currentTick) noexcept;
 
@@ -174,11 +180,17 @@ private:
                          uint16_t undoCount,
                          uint32_t lastUndoTick) noexcept;
 
+    void setWarning(std::string message) noexcept;
+    void clearWarning() noexcept;
+
     mutable std::shared_mutex mutex_;
     platform::RwMappedFile    file_;
     std::filesystem::path     path_;
     std::filesystem::path     lockPath_;
     size_t                    commitsSinceFlush_ = 0u;
+    std::atomic<bool>         hasWarning_{false};
+    mutable std::mutex        warningMutex_;
+    std::string               lastWarning_;
 };
 
 } // namespace mokz

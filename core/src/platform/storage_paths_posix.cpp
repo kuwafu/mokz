@@ -1,10 +1,14 @@
 #include "mokz/platform/storage_paths.hpp"
 
+#include <atomic>
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
 #include <limits>
+#include <random>
+#include <string>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -14,8 +18,27 @@ namespace mokz::platform {
 
 namespace {
 
-constexpr mode_t kPrivateDirMode  = 0700;
-constexpr mode_t kPrivateFileMode = 0600;
+constexpr mode_t kPrivateDirMode       = 0700;
+constexpr mode_t kPrivateFileMode      = 0600;
+constexpr int    kMaxTempCreateAttempts = 16;
+
+std::atomic<uint64_t> gPosixTempSeq{0};
+
+std::filesystem::path makeRandomTempSibling(const std::filesystem::path& dstTarget) {
+    const uint64_t seq = gPosixTempSeq.fetch_add(1u, std::memory_order_relaxed);
+    uint64_t rnd = 0u;
+    try {
+        std::random_device rd;
+        rnd = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+    } catch (...) {
+        rnd = seq * 0x9e3779b97f4a7c15ULL;
+    }
+    const std::string suffix = ".tmp." + std::to_string(static_cast<unsigned long>(::getpid())) +
+                               "." + std::to_string(seq) + "." + std::to_string(rnd);
+    std::filesystem::path tmp = dstTarget;
+    tmp += suffix;
+    return tmp;
+}
 
 std::unordered_map<std::filesystem::path::string_type, int>& lockDepthMap() noexcept {
     static thread_local std::unordered_map<std::filesystem::path::string_type, int> depths;
@@ -144,17 +167,24 @@ bool writePrivateFileAtomically(const std::filesystem::path& dstTarget,
         if (dstTarget.has_parent_path() && !ensurePrivateDirectory(dstTarget.parent_path())) {
             return false;
         }
-        std::filesystem::path tmpPath = dstTarget;
-        tmpPath += ".tmp";
-
-        const int fd = ::open(tmpPath.c_str(),
-                              O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW,
-                              kPrivateFileMode);
+        std::filesystem::path tmpPath;
+        int fd = -1;
+        for (int attempt = 0; attempt < kMaxTempCreateAttempts; ++attempt) {
+            tmpPath = makeRandomTempSibling(dstTarget);
+            fd = ::open(tmpPath.c_str(),
+                        O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+                        kPrivateFileMode);
+            if (fd >= 0) break;
+            if (errno != EEXIST) {
+                return false;
+            }
+        }
         if (fd < 0) return false;
 
         struct stat st {};
         if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || ::fchmod(fd, kPrivateFileMode) != 0) {
             ::close(fd);
+            ::unlink(tmpPath.c_str());
             return false;
         }
 

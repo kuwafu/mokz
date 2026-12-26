@@ -9,12 +9,170 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
-#include <fstream>
 #include <limits>
+#include <random>
+#include <string>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace mokz {
 
 namespace {
+
+constexpr int kMaxGcTempCreateAttempts = 16;
+std::atomic<uint64_t> gGcTempSeq{0};
+
+std::filesystem::path makeRandomGcTempPath(const std::filesystem::path& targetPath) {
+    const uint64_t seq = gGcTempSeq.fetch_add(1u, std::memory_order_relaxed);
+    uint64_t rnd = 0u;
+    try {
+        std::random_device rd;
+        rnd = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+    } catch (...) {
+        rnd = seq * 0x9e3779b97f4a7c15ULL;
+    }
+    std::filesystem::path tmp = targetPath;
+#if defined(_WIN32)
+    tmp += L".gc.tmp." + std::to_wstring(::GetCurrentProcessId()) + L"." +
+           std::to_wstring(::GetTickCount64()) + L"." +
+           std::to_wstring(seq) + L"." + std::to_wstring(rnd);
+#else
+    tmp += ".gc.tmp." + std::to_string(static_cast<unsigned long>(::getpid())) +
+           "." + std::to_string(seq) + "." + std::to_string(rnd);
+#endif
+    return tmp;
+}
+
+bool writeGcTempFileSynced(const std::filesystem::path& targetPath,
+                           const void* data,
+                           size_t size,
+                           std::filesystem::path& outTmpPath) noexcept {
+    outTmpPath.clear();
+    try {
+#if defined(_WIN32)
+        HANDLE h = INVALID_HANDLE_VALUE;
+        for (int attempt = 0; attempt < kMaxGcTempCreateAttempts; ++attempt) {
+            outTmpPath = makeRandomGcTempPath(targetPath);
+            h = ::CreateFileW(
+                outTmpPath.c_str(),
+                GENERIC_WRITE,
+                0,
+                nullptr,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                nullptr);
+            if (h != INVALID_HANDLE_VALUE) break;
+            if (::GetLastError() != ERROR_FILE_EXISTS) {
+                outTmpPath.clear();
+                return false;
+            }
+        }
+        if (h == INVALID_HANDLE_VALUE) {
+            outTmpPath.clear();
+            return false;
+        }
+        const auto* p = static_cast<const char*>(data);
+        size_t writtenTotal = 0u;
+        bool wroteOk = true;
+        while (writtenTotal < size) {
+            const DWORD chunk = static_cast<DWORD>((std::min)(size - writtenTotal, size_t{64u * 1024u}));
+            DWORD written = 0u;
+            if (!::WriteFile(h, p + writtenTotal, chunk, &written, nullptr) || written == 0u) {
+                wroteOk = false;
+                break;
+            }
+            writtenTotal += static_cast<size_t>(written);
+        }
+        const bool flushedOk = wroteOk && (::FlushFileBuffers(h) != 0);
+        ::CloseHandle(h);
+        if (!wroteOk || !flushedOk) {
+            ::DeleteFileW(outTmpPath.c_str());
+            outTmpPath.clear();
+            return false;
+        }
+        return true;
+#else
+        constexpr mode_t kPrivateFileMode = 0600;
+        int fd = -1;
+        for (int attempt = 0; attempt < kMaxGcTempCreateAttempts; ++attempt) {
+            outTmpPath = makeRandomGcTempPath(targetPath);
+            fd = ::open(outTmpPath.c_str(),
+                        O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+                        kPrivateFileMode);
+            if (fd >= 0) break;
+            if (errno != EEXIST) {
+                outTmpPath.clear();
+                return false;
+            }
+        }
+        if (fd < 0) {
+            outTmpPath.clear();
+            return false;
+        }
+        struct stat st {};
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || ::fchmod(fd, kPrivateFileMode) != 0) {
+            ::close(fd);
+            ::unlink(outTmpPath.c_str());
+            outTmpPath.clear();
+            return false;
+        }
+        const auto* p = static_cast<const char*>(data);
+        size_t writtenTotal = 0u;
+        bool wroteOk = true;
+        while (writtenTotal < size) {
+            const ssize_t n = ::write(fd, p + writtenTotal, size - writtenTotal);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                wroteOk = false;
+                break;
+            }
+            if (n == 0) {
+                wroteOk = false;
+                break;
+            }
+            writtenTotal += static_cast<size_t>(n);
+        }
+        int syncRes = 0;
+        if (wroteOk) {
+            do {
+                syncRes = ::fsync(fd);
+            } while (syncRes != 0 && errno == EINTR);
+        }
+        const int closeRes = ::close(fd);
+        if (!wroteOk || syncRes != 0 || closeRes != 0) {
+            ::unlink(outTmpPath.c_str());
+            outTmpPath.clear();
+            return false;
+        }
+        return true;
+#endif
+    } catch (...) {
+        if (!outTmpPath.empty()) {
+            std::error_code rmEc;
+            std::filesystem::remove(outTmpPath, rmEc);
+            outTmpPath.clear();
+        }
+        return false;
+    }
+}
+
+bool readFileHeaderBytes(const std::filesystem::path& path,
+                         HistoryBinHeader& outHdr,
+                         uint64_t& outFileSize,
+                         bool& outExists) noexcept;
 
 bool isValidUtf8NoCtrl(std::string_view s) noexcept {
     if (s.empty() || !KanaUtils::isValidUtf8(s)) {
@@ -69,12 +227,49 @@ bool readFileHeaderOnly(const std::filesystem::path& path,
     if (outFileSize < sizeof(HistoryBinHeader)) {
         return false;
     }
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs) {
+#if defined(_WIN32)
+    HANDLE h = ::CreateFileW(
+        path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
         return false;
     }
-    ifs.read(reinterpret_cast<char*>(&outHdr), static_cast<std::streamsize>(sizeof(HistoryBinHeader)));
-    return static_cast<size_t>(ifs.gcount()) == sizeof(HistoryBinHeader);
+    DWORD readBytes = 0u;
+    const BOOL ok = ::ReadFile(h, &outHdr, static_cast<DWORD>(sizeof(HistoryBinHeader)), &readBytes, nullptr);
+    ::CloseHandle(h);
+    return ok != 0 && static_cast<size_t>(readBytes) == sizeof(HistoryBinHeader);
+#else
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+        return false;
+    }
+    size_t readTotal = 0u;
+    auto* dst = reinterpret_cast<char*>(&outHdr);
+    while (readTotal < sizeof(HistoryBinHeader)) {
+        const ssize_t n = ::read(fd, dst + readTotal, sizeof(HistoryBinHeader) - readTotal);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            return false;
+        }
+        if (n == 0) break;
+        readTotal += static_cast<size_t>(n);
+    }
+    ::close(fd);
+    return readTotal == sizeof(HistoryBinHeader);
+#endif
+}
+
+bool readFileHeaderBytes(const std::filesystem::path& path,
+                         HistoryBinHeader& outHdr,
+                         uint64_t& outFileSize,
+                         bool& outExists) noexcept {
+    return readFileHeaderOnly(path, outHdr, outFileSize, outExists);
 }
 
 } // namespace
@@ -144,9 +339,10 @@ float HistoryBin::computeEffectiveScore(const HistoryBinSlot& slot, uint64_t cur
     if (slot.state != kSlotLive) {
         return 0.0f;
     }
+    // 負フィードバック (-kUndoLinearPenalty) は recordUndo() 時に score_ema へ直接反映済み。
+    // 参照時に再減算すると二重減算になるため、ここでは時間減衰後の score_ema のみを返す。
     const float decayed = decayEma(slot.score_ema, currentTick, slot.last_tick);
-    const float eff = decayed - kUndoLinearPenalty * static_cast<float>(slot.undo_count);
-    return std::isfinite(eff) && eff > 0.0f ? eff : 0.0f;
+    return std::isfinite(decayed) && decayed > 0.0f ? decayed : 0.0f;
 }
 
 bool HistoryBin::validateMappedHeaderLocked() const noexcept {
@@ -240,10 +436,16 @@ bool HistoryBin::openOrCreate(const std::filesystem::path& path,
         ec.clear();
     }
 
+    platform::ScopedFileLock fileLock(lockPath);
+    if (!lockPath.empty() && !fileLock.isLocked()) {
+        setWarning("history.bin: failed to acquire file lock during open");
+        return false;
+    }
+
     HistoryBinHeader probeHdr{};
     uint64_t existingSize = 0u;
     bool exists = false;
-    const bool headerReadable = readFileHeaderOnly(path, probeHdr, existingSize, exists);
+    const bool headerReadable = readFileHeaderBytes(path, probeHdr, existingSize, exists);
 
     uint32_t targetCap = initialCapacity;
     bool needQuarantine = false;
@@ -303,6 +505,7 @@ bool HistoryBin::openOrCreate(const std::filesystem::path& path,
     path_      = path;
     lockPath_  = lockPath;
     outCreated = created;
+    clearWarning();
     return true;
 }
 
@@ -424,6 +627,10 @@ size_t HistoryBin::seedEntries(const std::vector<HistorySeedEntry>& entries,
     if (!file_.isOpen() || entries.empty()) {
         return 0u;
     }
+    platform::ScopedFileLock fileLock(lockPath_);
+    if (!lockPath_.empty() && !fileLock.isLocked()) {
+        return 0u;
+    }
     HistoryBinHeader* hdr = headerMut();
     if (initialTick > hdr->logical_tick) {
         hdr->logical_tick = initialTick;
@@ -459,6 +666,10 @@ bool HistoryBin::recordCommit(std::string_view yomi, std::string_view surface) n
     }
     std::unique_lock lock(mutex_);
     if (!file_.isOpen()) {
+        return false;
+    }
+    platform::ScopedFileLock fileLock(lockPath_);
+    if (!lockPath_.empty() && !fileLock.isLocked()) {
         return false;
     }
     HistoryBinHeader* hdr = headerMut();
@@ -547,6 +758,10 @@ bool HistoryBin::recordUndo(std::string_view yomi, std::string_view surface) noe
     if (!file_.isOpen()) {
         return false;
     }
+    platform::ScopedFileLock fileLock(lockPath_);
+    if (!lockPath_.empty() && !fileLock.isLocked()) {
+        return false;
+    }
     HistoryBinHeader* hdr = headerMut();
     HistoryBinSlot* slots = slotsMut();
     const uint32_t mask = hdr->capacity - 1u;
@@ -569,6 +784,7 @@ bool HistoryBin::recordUndo(std::string_view yomi, std::string_view surface) noe
             const float penalized = std::max(0.0f, decayed * kUndoPenaltyFactor - kUndoLinearPenalty);
             writeSlotSeq(s.seq, seqVal + 1u);
             s.undo_count     = satAddU16(s.undo_count, 1u);
+            s.last_tick      = curTick;
             s.last_undo_tick = curTick;
             s.score_ema      = penalized;
             writeSlotSeq(s.seq, seqVal + 2u);
@@ -586,6 +802,10 @@ size_t HistoryBin::removeBySurface(std::string_view surface) noexcept {
     }
     std::unique_lock lock(mutex_);
     if (!file_.isOpen()) {
+        return 0u;
+    }
+    platform::ScopedFileLock fileLock(lockPath_);
+    if (!lockPath_.empty() && !fileLock.isLocked()) {
         return 0u;
     }
     HistoryBinHeader* hdr = headerMut();
@@ -711,8 +931,14 @@ bool HistoryBin::compactOrResizeLocked(bool forceResizeIfHigh) noexcept {
                 continue;
             }
             const float eff = computeEffectiveScore(s, tick);
-            if (eff < kGcMinEffectiveScore && s.undo_count == 0u) {
-                continue;
+            if (eff < kGcMinEffectiveScore) {
+                if (s.undo_count == 0u) {
+                    continue;
+                }
+                const uint64_t refTick = static_cast<uint64_t>(std::max(s.last_tick, s.last_undo_tick));
+                if (tick >= refTick && (tick - refTick) >= kGcUndoRetentionTicks) {
+                    continue;
+                }
             }
             const size_t yl = ::strnlen(s.yomi, sizeof(s.yomi));
             const size_t sl = ::strnlen(s.surface, sizeof(s.surface));
@@ -789,23 +1015,13 @@ bool HistoryBin::compactOrResizeLocked(bool forceResizeIfHigh) noexcept {
         stampHeaderCrc(*newHdr);
 
         // Windows では MapViewOfFile 中のファイルへの MoveFileExW 上書きが拒否されるため、
-        // 一時ファイルへ書き出し -> 旧マッピングを close() -> atomicReplaceFile() -> 再オープンの順で行う。
+        // 一時ファイルへ書き出し（O_EXCL/CREATE_NEW + fsync/FlushFileBuffers）-> 旧マッピングを close()
+        // -> atomicReplaceFile() -> 再オープンの順で行う。
         const size_t oldSize = file_.size();
-        std::filesystem::path tmpPath = path_;
-        tmpPath += ".gc.tmp";
-        {
-            std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
-            if (!ofs) {
-                return false;
-            }
-            ofs.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
-            ofs.flush();
-            if (!ofs) {
-                ofs.close();
-                std::error_code rmEc;
-                std::filesystem::remove(tmpPath, rmEc);
-                return false;
-            }
+        std::filesystem::path tmpPath;
+        if (!writeGcTempFileSynced(path_, buf.data(), buf.size(), tmpPath)) {
+            setWarning("history.bin: GC failed to write temporary file");
+            return false;
         }
 
         file_.close();
@@ -814,17 +1030,28 @@ bool HistoryBin::compactOrResizeLocked(bool forceResizeIfHigh) noexcept {
             std::error_code rmEc;
             std::filesystem::remove(tmpPath, rmEc);
             bool dummyCreated = false;
-            (void)file_.openOrCreateFixed(path_, oldSize, dummyCreated);
+            if (!file_.openOrCreateFixed(path_, oldSize, dummyCreated)) {
+                setWarning("history.bin: GC replace failed and reopen failed");
+            } else {
+                setWarning("history.bin: GC replace failed; reopened previous file");
+            }
             return false;
         }
 
         bool created = false;
         if (!file_.openOrCreateFixed(path_, totalBytes, created)) {
+            setWarning("history.bin: GC replaced file but reopen failed");
             return false;
         }
         commitsSinceFlush_ = 0u;
-        return validateMappedHeaderLocked();
+        if (!validateMappedHeaderLocked()) {
+            setWarning("history.bin: GC reopened file failed header validation");
+            return false;
+        }
+        clearWarning();
+        return true;
     } catch (...) {
+        setWarning("history.bin: unexpected exception during GC");
         return false;
     }
 }
@@ -832,6 +1059,29 @@ bool HistoryBin::compactOrResizeLocked(bool forceResizeIfHigh) noexcept {
 bool HistoryBin::compactNow(bool forceResizeIfHigh) noexcept {
     std::unique_lock lock(mutex_);
     return compactOrResizeLocked(forceResizeIfHigh);
+}
+
+bool HistoryBin::hasWarning() const noexcept {
+    return hasWarning_.load(std::memory_order_acquire);
+}
+
+std::string HistoryBin::lastWarning() const {
+    std::lock_guard<std::mutex> lock(warningMutex_);
+    return lastWarning_;
+}
+
+void HistoryBin::setWarning(std::string message) noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(warningMutex_);
+        lastWarning_ = std::move(message);
+    } catch (...) {}
+    hasWarning_.store(true, std::memory_order_release);
+}
+
+void HistoryBin::clearWarning() noexcept {
+    hasWarning_.store(false, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(warningMutex_);
+    lastWarning_.clear();
 }
 
 } // namespace mokz

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <limits>
 #include <unordered_set>
 
 #if defined(_WIN32)
@@ -18,6 +19,7 @@
 #else
 #include <cerrno>
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -41,6 +43,120 @@ void finalizeDictWarnings(std::vector<std::string>& warnings, size_t suppressedC
         warnings.push_back("user_dict.tsv: ... and " + std::to_string(suppressedCount) +
                            " more warning(s) suppressed");
     }
+}
+
+using NativeStr = std::filesystem::path::string_type;
+
+NativeStr toNativeAscii(std::string_view ascii) {
+    return NativeStr(ascii.begin(), ascii.end());
+}
+
+uint64_t currentProcessId() noexcept {
+#if defined(_WIN32)
+    return static_cast<uint64_t>(::GetCurrentProcessId());
+#else
+    return static_cast<uint64_t>(::getpid());
+#endif
+}
+
+bool isPidDefinitelyDead(uint64_t pid) noexcept {
+    if (pid == 0u) return false;
+#if defined(_WIN32)
+    if (pid > static_cast<uint64_t>((std::numeric_limits<DWORD>::max)())) {
+        return false;
+    }
+    HANDLE h = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+    if (h == nullptr) {
+        return ::GetLastError() == ERROR_INVALID_PARAMETER;
+    }
+    DWORD exitCode = 0u;
+    const BOOL ok = ::GetExitCodeProcess(h, &exitCode);
+    ::CloseHandle(h);
+    return ok != 0 && exitCode != STILL_ACTIVE;
+#else
+    if (pid > static_cast<uint64_t>((std::numeric_limits<pid_t>::max)())) {
+        return false;
+    }
+    if (::kill(static_cast<pid_t>(pid), 0) == 0) {
+        return false;
+    }
+    return errno == ESRCH;
+#endif
+}
+
+// <stem>.g<gen>.bin または <stem>.g<gen>.p<pid>.bin をネイティブ文字列で厳密解析する
+// （Windows の非 ASCII ユーザー名で .string() 変換・例外を起こさない）
+bool parseGenBinFilename(const NativeStr& filename,
+                         const NativeStr& stemNative,
+                         uint64_t& outGen,
+                         uint64_t& outPid) noexcept {
+    outGen = 0u;
+    outPid = 0u;
+    if (stemNative.empty()) return false;
+    const NativeStr prefix = stemNative + toNativeAscii(".g");
+    const NativeStr suffix = toNativeAscii(".bin");
+    if (filename.size() <= prefix.size() + suffix.size()) return false;
+    if (filename.compare(0u, prefix.size(), prefix) != 0) return false;
+    if (filename.compare(filename.size() - suffix.size(), suffix.size(), suffix) != 0) return false;
+
+    const size_t bodyStart = prefix.size();
+    const size_t bodyEnd   = filename.size() - suffix.size();
+    size_t pos = bodyStart;
+    uint64_t gen = 0u;
+    while (pos < bodyEnd &&
+           filename[pos] >= static_cast<NativeStr::value_type>('0') &&
+           filename[pos] <= static_cast<NativeStr::value_type>('9')) {
+        const uint64_t d = static_cast<uint64_t>(filename[pos] - static_cast<NativeStr::value_type>('0'));
+        if (pos == bodyStart && d == 0u) return false;
+        if (gen > (std::numeric_limits<uint64_t>::max)() / 10u) return false;
+        gen = gen * 10u + d;
+        ++pos;
+    }
+    if (pos == bodyStart || gen == 0u) return false;
+
+    uint64_t pid = 0u;
+    if (pos < bodyEnd) {
+        if (filename[pos] != static_cast<NativeStr::value_type>('.') ||
+            pos + 2u >= bodyEnd ||
+            filename[pos + 1u] != static_cast<NativeStr::value_type>('p')) {
+            return false;
+        }
+        pos += 2u;
+        const size_t pidStart = pos;
+        while (pos < bodyEnd &&
+               filename[pos] >= static_cast<NativeStr::value_type>('0') &&
+               filename[pos] <= static_cast<NativeStr::value_type>('9')) {
+            const uint64_t d = static_cast<uint64_t>(filename[pos] - static_cast<NativeStr::value_type>('0'));
+            if (pid > (std::numeric_limits<uint64_t>::max)() / 10u) return false;
+            pid = pid * 10u + d;
+            ++pos;
+        }
+        if (pos == pidStart || pos != bodyEnd) return false;
+    }
+
+    outGen = gen;
+    outPid = pid;
+    return true;
+}
+
+uint64_t findMaxExistingGeneration(const std::filesystem::path& parentDir,
+                                   const NativeStr& stemNative) noexcept {
+    uint64_t maxGen = 0u;
+    try {
+        std::error_code ec;
+        const std::filesystem::path scanDir = parentDir.empty() ? std::filesystem::path(".") : parentDir;
+        for (const auto& ent : std::filesystem::directory_iterator(scanDir, ec)) {
+            if (ec) break;
+            std::error_code stEc;
+            if (!ent.is_regular_file(stEc) || stEc) continue;
+            uint64_t gen = 0u;
+            uint64_t pid = 0u;
+            if (parseGenBinFilename(ent.path().filename().native(), stemNative, gen, pid)) {
+                if (gen > maxGen) maxGen = gen;
+            }
+        }
+    } catch (...) {}
+    return maxGen;
 }
 
 bool hasAsciiControlChar(std::string_view sv) noexcept {
@@ -516,8 +632,6 @@ std::vector<std::string> UserDict::loadFromFileLocked(const std::filesystem::pat
         });
     }
 
-    finalizeDictWarnings(warnings, suppressedWarnings);
-
     std::stable_sort(
         snap->entries.begin(), snap->entries.end(),
         [](const UserDictEntry& a, const UserDictEntry& b) {
@@ -534,30 +648,125 @@ std::vector<std::string> UserDict::loadFromFileLocked(const std::filesystem::pat
         i = j;
     }
 
-    // 世代付き RO mmap ファイル (user_dict.g<gen>.bin) をコンパイルして差し替える。
-    // Windows NTFS では MapViewOfFile 中の同一ファイル名への上書き置換が拒否されるため、
-    // OS 差異ゼロ・レースゼロで旧 shared_ptr を壊さずに切り替えられる世代ファイル方式を採用。
-    if (!snap->entries.empty()) {
-        const uint64_t gen = nextGeneration_++;
-        const std::filesystem::path genPath =
-            path.parent_path() / (path.stem().string() + ".g" + std::to_string(gen) + ".bin");
-        if (MappedUserDict::compileToFileAtomically(genPath, snap->entries, gen)) {
-            if (auto mapped = MappedUserDict::open(genPath)) {
-                auto prevMapped = std::move(mappedDict_);
-                const auto prevPath = std::move(currentBinPath_);
-                mappedDict_ = std::move(mapped);
-                currentBinPath_ = genPath;
-                if (prevMapped && prevMapped.use_count() == 1 && !prevPath.empty() && prevPath != genPath) {
-                    prevMapped.reset();
-                    std::error_code ec;
-                    std::filesystem::remove(prevPath, ec);
-                }
+    auto isRetiredInUse = [&](const std::filesystem::path& p) {
+        for (const auto& r : retiredBins_) {
+            if (r.path == p && !r.ref.expired()) {
+                return true;
             }
         }
+        return false;
+    };
+
+    auto pruneRetiredAndSweep = [&](const std::filesystem::path& parentDir,
+                                    const NativeStr& stemNative,
+                                    const std::filesystem::path& activePath,
+                                    uint64_t activeGen,
+                                    uint64_t myPid) {
+        retiredBins_.erase(
+            std::remove_if(retiredBins_.begin(), retiredBins_.end(),
+                [&](const RetiredBin& r) {
+                    if (!r.ref.expired()) return false;
+                    if (!r.path.empty() && r.path != activePath) {
+                        std::error_code rmEc;
+                        std::filesystem::remove(r.path, rmEc);
+                    }
+                    return true;
+                }),
+            retiredBins_.end());
+
+        try {
+            std::error_code ec;
+            const std::filesystem::path scanDir = parentDir.empty() ? std::filesystem::path(".") : parentDir;
+            for (const auto& ent : std::filesystem::directory_iterator(scanDir, ec)) {
+                if (ec) break;
+                std::error_code stEc;
+                if (!ent.is_regular_file(stEc) || stEc) continue;
+                const std::filesystem::path candPath = ent.path();
+                if (!activePath.empty() && candPath == activePath) continue;
+                if (isRetiredInUse(candPath)) continue;
+
+                uint64_t candGen = 0u;
+                uint64_t candPid = 0u;
+                if (!parseGenBinFilename(candPath.filename().native(), stemNative, candGen, candPid)) {
+                    continue;
+                }
+                if (activeGen > 0u && candGen >= activeGen && candPid == myPid) {
+                    continue;
+                }
+                const bool safeToRemove =
+                    (candPid == myPid) ||
+                    (candPid == 0u && (activeGen == 0u || candGen < activeGen)) ||
+                    isPidDefinitelyDead(candPid);
+                if (safeToRemove) {
+                    std::error_code rmEc;
+                    std::filesystem::remove(candPath, rmEc);
+                }
+            }
+        } catch (...) {}
+    };
+
+    // 世代付き RO mmap ファイル (<stem>.g<gen>.p<pid>.bin) をコンパイルして差し替える。
+    // Windows NTFS では MapViewOfFile 中の同一ファイル名への上書き置換が拒否されるため、
+    // OS 差異ゼロ・レースゼロで旧 shared_ptr を壊さずに切り替えられる世代ファイル方式を採用。
+    const std::filesystem::path parentDir = path.parent_path();
+    const std::filesystem::path stemPath  = path.stem();
+    const NativeStr stemNative            = stemPath.native();
+    const uint64_t myPid                  = currentProcessId();
+
+    if (!snap->entries.empty()) {
+        const uint64_t maxExisting = findMaxExistingGeneration(parentDir, stemNative);
+        if (maxExisting >= nextGeneration_) {
+            nextGeneration_ = maxExisting + 1u;
+        }
+        const uint64_t gen = nextGeneration_++;
+        std::filesystem::path genPath = parentDir;
+        genPath /= stemPath;
+        genPath += toNativeAscii(".g" + std::to_string(gen) + ".p" + std::to_string(myPid) + ".bin");
+
+        std::string compileErr;
+        if (MappedUserDict::compileToFileAtomically(genPath, snap->entries, gen, &compileErr)) {
+            if (auto mapped = MappedUserDict::open(genPath)) {
+                if (mappedDict_ && !currentBinPath_.empty()) {
+                    retiredBins_.push_back(RetiredBin{currentBinPath_, mappedDict_});
+                }
+                mappedDict_ = std::move(mapped);
+                currentBinPath_ = genPath;
+                pruneRetiredAndSweep(parentDir, stemNative, genPath, gen, myPid);
+            } else {
+                std::error_code rmEc;
+                std::filesystem::remove(genPath, rmEc);
+                if (mappedDict_ && !currentBinPath_.empty()) {
+                    retiredBins_.push_back(RetiredBin{currentBinPath_, mappedDict_});
+                }
+                mappedDict_.reset();
+                currentBinPath_.clear();
+                addDictWarning(warnings, suppressedWarnings,
+                               "user_dict.tsv: failed to open compiled binary cache (generation " +
+                               std::to_string(gen) + "), using in-memory snapshot");
+            }
+        } else {
+            if (mappedDict_ && !currentBinPath_.empty()) {
+                retiredBins_.push_back(RetiredBin{currentBinPath_, mappedDict_});
+            }
+            mappedDict_.reset();
+            currentBinPath_.clear();
+            if (compileErr.empty()) {
+                compileErr = "unknown compile error";
+            }
+            addDictWarning(warnings, suppressedWarnings,
+                           "user_dict.tsv: failed to compile binary cache (" + compileErr +
+                           "), using in-memory snapshot");
+        }
     } else {
+        if (mappedDict_ && !currentBinPath_.empty()) {
+            retiredBins_.push_back(RetiredBin{currentBinPath_, mappedDict_});
+        }
         mappedDict_.reset();
         currentBinPath_.clear();
+        pruneRetiredAndSweep(parentDir, stemNative, {}, 0u, myPid);
     }
+
+    finalizeDictWarnings(warnings, suppressedWarnings);
 
     activeSnapshot_ = std::move(snap);
     lastLoadSucceeded_ = true;

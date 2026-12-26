@@ -8,12 +8,14 @@
 #include "mokz/storage/user_dict_bin.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -686,6 +688,181 @@ void testUnifiedRescoreRankingUndoAndToggles() {
     }
 }
 
+void testPackAHistoryUndoGcReseedAndAtomicTmp() {
+    TempDirGuard tmp("pack_a");
+
+    // 1. recordUndo() が -0.35 を二重減算しないこと（score_ema == effectiveScore == 0.15）
+    {
+        const fs::path histPath = tmp.dir / "undo_single.bin";
+        const fs::path lockPath = tmp.dir / "undo_single.lock";
+        mokz::HistoryBin hb;
+        bool created = false;
+        EXPECT_TRUE(hb.openOrCreate(histPath, lockPath, created));
+        EXPECT_FALSE(hb.hasWarning());
+
+        EXPECT_TRUE(hb.recordCommit("あいう", "愛優"));
+        const auto c1 = hb.lookup("あいう", "愛優");
+        EXPECT_TRUE(c1.found);
+        EXPECT_TRUE(std::fabs(c1.effectiveScore - 1.0f) < 1e-4f);
+
+        EXPECT_TRUE(hb.recordUndo("あいう", "愛優"));
+        const auto u1 = hb.lookup("あいう", "愛優");
+        EXPECT_TRUE(u1.found);
+        EXPECT_EQ(u1.undoCount, uint16_t{1u});
+        // 1.0 * 0.5 - 0.35 = 0.15（二重減算なら 0.0 になっていた）
+        EXPECT_TRUE(std::fabs(u1.scoreEma - 0.15f) < 1e-4f);
+        EXPECT_TRUE(std::fabs(u1.effectiveScore - u1.scoreEma) < 1e-4f);
+
+        // 2 回確定後に 1 回 undo しても effectiveScore == scoreEma であること
+        EXPECT_TRUE(hb.recordCommit("かきく", "柿句"));
+        EXPECT_TRUE(hb.recordCommit("かきく", "柿句"));
+        EXPECT_TRUE(hb.recordUndo("かきく", "柿句"));
+        const auto u2 = hb.lookup("かきく", "柿句");
+        EXPECT_TRUE(u2.found);
+        EXPECT_EQ(u2.undoCount, uint16_t{1u});
+        EXPECT_TRUE(u2.scoreEma > 0.0f);
+        EXPECT_TRUE(std::fabs(u2.effectiveScore - u2.scoreEma) < 1e-4f);
+
+        // 2. undo_count > 0 かつ eff < kGcMinEffectiveScore は保持期間経過後に GC 回収されること
+        EXPECT_TRUE(hb.recordCommit("けす", "消す"));
+        EXPECT_TRUE(hb.recordUndo("けす", "消す"));
+        EXPECT_TRUE(hb.recordUndo("けす", "消す"));
+        const auto zeroed = hb.lookup("けす", "消す");
+        EXPECT_TRUE(zeroed.found);
+        EXPECT_EQ(zeroed.undoCount, uint16_t{2u});
+        EXPECT_EQ(zeroed.effectiveScore, 0.0f);
+
+        // 保持期間内は GC されない
+        EXPECT_TRUE(hb.compactNow(false));
+        EXPECT_FALSE(hb.hasWarning());
+        EXPECT_TRUE(hb.lookup("けす", "消す").found);
+
+        // kGcUndoRetentionTicks 以上 tick を進めてから GC -> 回収される
+        for (uint64_t i = 0; i < mokz::HistoryBin::kGcUndoRetentionTicks; ++i) {
+            EXPECT_TRUE(hb.recordCommit("t" + std::to_string(i), "v" + std::to_string(i)));
+        }
+        EXPECT_TRUE(hb.compactNow(false));
+        EXPECT_FALSE(hb.hasWarning());
+        EXPECT_FALSE(hb.lookup("けす", "消す").found);
+
+        // .gc.tmp* が残留していないこと
+        for (const auto& ent : fs::directory_iterator(tmp.dir)) {
+            const auto name = ent.path().filename().string();
+            EXPECT_TRUE(name.find(".gc.tmp") == std::string::npos);
+        }
+    }
+
+    // 3. HistoryManager::recordUndo() と再シード時の三者整合（decayHistory_ 優先・誤学習非復活）
+    {
+        const fs::path userDir = tmp.dir / "reseed_user";
+        fs::create_directories(userDir);
+        {
+            mokz::HistoryManager hm;
+            hm.initFromDirectory(userDir);
+            hm.recordCommit("にほんご", "日本語");
+            hm.recordCommit("ごがくしゅう", "誤学習");
+
+            // 単発 undo -> decayHistory_ に 150 (0.15f) として残る
+            hm.recordUndo("にほんご", "日本語");
+            // 2 回 undo -> 0 以下になり decayHistory_ / commitHistory_ / user_history.dat から削除
+            hm.recordUndo("ごがくしゅう", "誤学習");
+            hm.recordUndo("ごがくしゅう", "誤学習");
+            hm.save();
+        }
+        EXPECT_TRUE(fs::remove(userDir / "history.bin"));
+
+        mokz::HistoryManager reloaded;
+        reloaded.initFromDirectory(userDir);
+
+        const auto kept = reloaded.lookupHistoryBin("にほんご", "日本語");
+        EXPECT_TRUE(kept.found);
+        // commitHistory_ の 1.0f で上書きされず、decayHistory_ の実スコア (~0.15f) を維持すること
+        EXPECT_TRUE(kept.effectiveScore > 0.0f && kept.effectiveScore < 0.25f);
+
+        // 2 回 undo された誤学習は再シードでも復活しないこと
+        EXPECT_FALSE(reloaded.lookupHistoryBin("ごがくしゅう", "誤学習").found);
+        EXPECT_TRUE(reloaded.getCommitExact("ごがくしゅう").empty());
+        EXPECT_TRUE(reloaded.getDecayExact("ごがくしゅう").empty());
+    }
+
+    // 4. UserDict の非 ASCII パス・再起動後世代単調増加・旧 .g*.bin 掃除
+    {
+        const fs::path udDir = tmp.dir / "ud_gen";
+        fs::create_directories(udDir);
+        const fs::path tsvPath = udDir / mokz::platform::pathFromUtf8("ユーザー辞書.tsv");
+        {
+            std::ofstream ofs(tsvPath);
+            ofs << "もくず\tMokz\t名詞\n";
+        }
+        // レガシー旧世代ファイル (.g1.bin) を置いておくと、新規ロードは g2 以上になる
+        const fs::path legacyBin = udDir / mokz::platform::pathFromUtf8("ユーザー辞書.g1.bin");
+        {
+            std::ofstream ofs(legacyBin, std::ios::binary);
+            ofs << "legacy";
+        }
+
+        fs::path binGen2;
+        {
+            mokz::UserDict ud1;
+            const auto warns = ud1.loadFromFile(tsvPath);
+            EXPECT_TRUE(warns.empty());
+            EXPECT_EQ(ud1.mappedGeneration(), uint64_t{2u});
+            binGen2 = ud1.mappedBinPath();
+            EXPECT_TRUE(!binGen2.empty() && fs::exists(binGen2));
+            // 旧レガシー .g1.bin は掃除されていること
+            EXPECT_FALSE(fs::exists(legacyBin));
+        }
+
+        // 別インスタンス（再起動模擬）で再ロード -> 既存最大世代+1 (=3) になり、旧世代 binGen2 が掃除されること
+        {
+            mokz::UserDict ud2;
+            const auto warns = ud2.loadFromFile(tsvPath);
+            EXPECT_TRUE(warns.empty());
+            EXPECT_EQ(ud2.mappedGeneration(), uint64_t{3u});
+            const fs::path binGen3 = ud2.mappedBinPath();
+            EXPECT_TRUE(!binGen3.empty() && fs::exists(binGen3));
+            EXPECT_FALSE(fs::exists(binGen2));
+        }
+    }
+
+    // 5. writePrivateFileAtomically() 並列書込（固定名 .tmp 競合がないこと）
+    {
+        const fs::path target = tmp.dir / "atomic_race.dat";
+        const std::vector<std::string> payloads = {
+            std::string(4096, 'A'),
+            std::string(4096, 'B'),
+            std::string(4096, 'C'),
+            std::string(4096, 'D'),
+        };
+        std::atomic<int> failures{0};
+        std::vector<std::thread> threads;
+        for (size_t t = 0; t < payloads.size(); ++t) {
+            threads.emplace_back([&, t]() {
+                for (int i = 0; i < 40; ++i) {
+                    if (!mokz::platform::writePrivateFileAtomically(
+                            target, payloads[t].data(), payloads[t].size())) {
+                        failures.fetch_add(1);
+                    }
+                }
+            });
+        }
+        for (auto& th : threads) th.join();
+        EXPECT_EQ(failures.load(), 0);
+        std::ifstream ifs(target, std::ios::binary);
+        const std::string got((std::istreambuf_iterator<char>(ifs)),
+                              std::istreambuf_iterator<char>());
+        bool matchesOne = false;
+        for (const auto& p : payloads) {
+            if (got == p) matchesOne = true;
+        }
+        EXPECT_TRUE(matchesOne);
+        for (const auto& ent : fs::directory_iterator(tmp.dir)) {
+            const auto name = ent.path().filename().string();
+            EXPECT_TRUE(name.find("atomic_race.dat.tmp") == std::string::npos);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -696,6 +873,7 @@ int main() {
     testConfigChildTogglesParseAndUpdate();
     testParentChildToggleTruthTableAndHotReload();
     testUnifiedRescoreRankingUndoAndToggles();
+    testPackAHistoryUndoGcReseedAndAtomicTmp();
 
     if (gFailures != 0) {
         std::cerr << "FAILURES=" << gFailures << "\n";

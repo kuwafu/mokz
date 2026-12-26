@@ -13,12 +13,10 @@ set(MOKZ_CORE_SOURCES
 if(WIN32)
     list(APPEND MOKZ_CORE_SOURCES
         src/platform/rw_mapped_file_win32.cpp
-        src/platform/storage_paths_win32.cpp
     )
 else()
     list(APPEND MOKZ_CORE_SOURCES
         src/platform/rw_mapped_file_posix.cpp
-        src/platform/storage_paths_posix.cpp
     )
 endif()
 

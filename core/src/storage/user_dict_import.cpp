@@ -1,6 +1,7 @@
 #include "mokz/storage/user_dict_import.hpp"
 #include "mokz/config/mokz_config.hpp"
 #include "mokz/input/kana_utils.hpp"
+#include "mokz/platform/storage_paths.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -516,6 +517,13 @@ UserDictImportResult importUserDictFile(const std::filesystem::path& sourcePath,
     res.invalidSamples = std::move(parsed.invalidSamples);
     if (!parsed.ok) {
         res.errorReason = std::move(parsed.errorReason);
+        return res;
+    }
+
+    const std::filesystem::path lockPath = targetDictPath.parent_path() / "user_dict.lock";
+    platform::ScopedFileLock fileLock(lockPath);
+    if (!fileLock.isLocked()) {
+        res.errorReason = "user_dict.tsv のロックを取得できませんでした。";
         return res;
     }
 
