@@ -275,6 +275,7 @@ STDMETHODIMP CTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD 
         pendingCompartmentSync_   = false;
         mutatingComposition_      = false;
         terminatedDuringMutation_ = false;
+        pendingCancel_.resetAll();
         lastTested_.clear();
         clearLastValidTargetRect();
 
@@ -330,6 +331,7 @@ STDMETHODIMP CTextService::Deactivate() {
             warmupRunning = warmupCtx_->inFlight.load(std::memory_order_acquire);
         }
         if (pipeClient_ && !warmupRunning) {
+            flushPendingServerCancel();
             if (sessionId_ != 0 && pipeClient_->isConnected()) {
                 (void)pipeClient_->destroySession(sessionId_);
             }
@@ -337,7 +339,7 @@ STDMETHODIMP CTextService::Deactivate() {
         }
         pipeClient_.reset();
         warmupCtx_.reset();
-        sessionId_ = 0;
+        invalidateSessionId();
         mirror_.clearComposition();
         editQueue_.clear();
         pendingCompartmentSync_   = false;
@@ -607,6 +609,7 @@ ComPtr<ITfContext> CTextService::resolveActiveContext(ITfContext* preferred) con
 }
 
 void CTextService::syncServerImeOpenState(bool open, ITfContext* pic) {
+    flushPendingServerCancel();
     if (!pipeClient_ || sessionId_ == 0 || !pipeClient_->isConnected()) {
         return;
     }
@@ -623,7 +626,7 @@ void CTextService::syncServerImeOpenState(bool open, ITfContext* pic) {
             candidateWindow_.hide();
         }
     } else if (res.ok() && res.value.status == ipc::Status::UnknownSession) {
-        sessionId_ = 0;
+        invalidateSessionId();
     }
 }
 
@@ -634,6 +637,7 @@ void CTextService::applyExternalImeOpenChange(bool open, bool fromOpenClose) {
     if (!active_) {
         return;
     }
+    flushPendingServerCancel();
     // 外部からの Open/Close 変更（言語バークリック等）でも EndComposition は絶対に呼ばず、
     // コンポジションを維持したままサーバー・コンパートメント・タスクバーアイコンを同期する。
     mirror_.imeOpen = open;
@@ -790,6 +794,7 @@ STDMETHODIMP CTextService::OnUninitDocumentMgr(ITfDocumentMgr*) {
 
 STDMETHODIMP CTextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* pdimPrevFocus) {
     try {
+        flushPendingServerCancel();
         if (pdimPrevFocus != nullptr && pdimPrevFocus != pdimFocus) {
             lastTested_.clear();
             clearLastValidTargetRect();
@@ -833,6 +838,7 @@ STDMETHODIMP CTextService::OnPushContext(ITfContext* pic) {
 
 STDMETHODIMP CTextService::OnPopContext(ITfContext* pic) {
     try {
+        flushPendingServerCancel();
         if (pic != nullptr && focusedContext_.get() == pic) {
             lastTested_.clear();
             clearLastValidTargetRect();
@@ -916,6 +922,9 @@ STDMETHODIMP CTextService::OnCompositionTerminated(TfEditCookie, ITfComposition*
             return S_OK;
         }
 
+        // OnCompositionTerminated は TSF のドキュメント書込ロック (ecWrite) 保持下で呼ばれるため、
+        // 同期 IPC Cancel は直接送出せずロック外へ遅延する。
+        const auto docLockGuard = pendingCancel_.enterDocumentLock();
         if (composition_ && (pComposition == nullptr || composition_.get() == pComposition)) {
             composition_.reset();
         }
@@ -929,14 +938,8 @@ STDMETHODIMP CTextService::OnCompositionTerminated(TfEditCookie, ITfComposition*
         writeKeyboardOpenClose(mirror_.effectiveImeOpen());
         updateLangBar();
 
-        // ホストアプリが外部から Composition を打ち切ったため、サーバー側状態も同期リセットする
-        if (pipeClient_ && sessionId_ != 0) {
-            if (pipeClient_->isConnected()) {
-                (void)pipeClient_->commitAction(sessionId_, ipc::CommitActionKind::Cancel);
-            } else {
-                sessionId_ = 0;
-            }
-        }
+        // ホストアプリが外部から Composition を打ち切ったため、サーバー側状態も同期リセット予約する
+        requestOrDeferServerCancel();
         return S_OK;
     } catch (const std::bad_alloc&) {
         return E_OUTOFMEMORY;
@@ -996,6 +999,7 @@ STDMETHODIMP CTextService::GetDisplayAttributeInfo(REFGUID guid, ITfDisplayAttri
 
 STDMETHODIMP CTextService::OnSetFocus(BOOL fForeground) {
     try {
+        flushPendingServerCancel();
         lastTested_.clear();
         if (!fForeground) {
             clearLastValidTargetRect();
@@ -1152,6 +1156,10 @@ bool CTextService::ensureRemoteSession() noexcept {
     if (!pipeClient_) return false;
     if (sessionId_ != 0 && pipeClient_->isConnected()) return true;
 
+    // 切断後やセッション再作成時は旧セッション向けの保留中 Cancel を必ず破棄し、
+    // 新セッション（サーバー再起動で同一数値 ID が再利用された場合を含む）への誤爆を防ぐ。
+    pendingCancel_.clearPending();
+
     try {
         ipc::CreateSessionRequest req;
         req.clientPid  = static_cast<std::uint32_t>(::GetCurrentProcessId());
@@ -1163,22 +1171,24 @@ bool CTextService::ensureRemoteSession() noexcept {
             res = pipeClient_->createSession(req);
         }
         if (!res.ok() || res.value.status != ipc::Status::Ok || res.value.sessionId == 0) {
-            sessionId_ = 0;
+            invalidateSessionId();
             return false;
         }
         sessionId_ = res.value.sessionId;
+        pendingCancel_.clearPending();
         if (!mirror_.imeOpen) {
             (void)pipeClient_->commitAction(sessionId_, ipc::CommitActionKind::SetImeClose);
         }
         return true;
     } catch (...) {
-        sessionId_ = 0;
+        invalidateSessionId();
         return false;
     }
 }
 
 ipc::RpcResult<ipc::SessionStateResponse> CTextService::sendTestKeyWithRecovery(
     const ipc::KeyEvent& ipcKey) {
+    flushPendingServerCancel();
     ipc::RpcResult<ipc::SessionStateResponse> res;
     if (!ensureRemoteSession()) {
         res.error = ipc::RpcError::NotConnected;
@@ -1189,7 +1199,7 @@ ipc::RpcResult<ipc::SessionStateResponse> CTextService::sendTestKeyWithRecovery(
     if (!mirror_.hasComposition &&
         ((res.ok() && res.value.status == ipc::Status::UnknownSession) ||
          isRecoverableDisconnect(res.error))) {
-        sessionId_ = 0;
+        invalidateSessionId();
         if (ensureRemoteSession()) {
             res = pipeClient_->testKeyEvent(sessionId_, ipcKey);
         }
@@ -1199,6 +1209,7 @@ ipc::RpcResult<ipc::SessionStateResponse> CTextService::sendTestKeyWithRecovery(
 
 ipc::RpcResult<ipc::SessionStateResponse> CTextService::sendKeyWithRecovery(
     const ipc::KeyEvent& ipcKey) {
+    flushPendingServerCancel();
     ipc::RpcResult<ipc::SessionStateResponse> res;
     if (!ensureRemoteSession()) {
         res.error = ipc::RpcError::NotConnected;
@@ -1209,7 +1220,7 @@ ipc::RpcResult<ipc::SessionStateResponse> CTextService::sendKeyWithRecovery(
     if (!mirror_.hasComposition &&
         ((res.ok() && res.value.status == ipc::Status::UnknownSession) ||
          isRecoverableDisconnect(res.error))) {
-        sessionId_ = 0;
+        invalidateSessionId();
         if (ensureRemoteSession()) {
             res = pipeClient_->keyEvent(sessionId_, ipcKey);
         }
@@ -1254,6 +1265,8 @@ void CTextService::toggleImeOpenClose(ITfContext* pic) {
 }
 
 void CTextService::commitOnFocusLoss(ITfContext* prevContext) {
+    // 保留中 Cancel がある場合は、フォーカス喪失の Commit より先に Cancel を送出して誤確定・誤学習を防ぐ
+    flushPendingServerCancel();
     candidateWindow_.hide();
     mirror_.canUndoLastCommit = false;
 
@@ -1263,7 +1276,7 @@ void CTextService::commitOnFocusLoss(ITfContext* prevContext) {
         if (pipeClient_ && sessionId_ != 0 && pipeClient_->isConnected()) {
             const auto res = pipeClient_->commitAction(sessionId_, ipc::CommitActionKind::Commit);
             if (res.ok() && res.value.status == ipc::Status::UnknownSession) {
-                sessionId_ = 0;
+                invalidateSessionId();
             }
         }
         return;
@@ -1282,7 +1295,7 @@ void CTextService::commitOnFocusLoss(ITfContext* prevContext) {
     }
 
     // サーバー不在・切断時は既存テキストを残して安全に Composition を閉じる
-    sessionId_ = 0;
+    invalidateSessionId();
     mirror_.clearComposition();
     writeKeyboardOpenClose(mirror_.effectiveImeOpen());
     updateLangBar();
@@ -1292,7 +1305,7 @@ void CTextService::commitOnFocusLoss(ITfContext* prevContext) {
 }
 
 void CTextService::handleServerFailure(ITfContext* pic) noexcept {
-    sessionId_ = 0;
+    invalidateSessionId();
     mirror_.clearComposition();
     lastTested_.clear();
     clearLastValidTargetRect();
@@ -1314,6 +1327,7 @@ STDMETHODIMP CTextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM 
         if (!active_ || pic == nullptr) {
             return S_OK;
         }
+        flushPendingServerCancel();
         if (isContextKeyboardDisabled(pic)) {
             // Issue #13: GUID_COMPARTMENT_EMPTYCONTEXT が立っていても「半角/全角」トグル自体は通す
             if (!isContextHardDisabled(pic) && isImeToggleKey(buildRawKeyInput(wParam, lParam))) {
@@ -1407,6 +1421,7 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
         if (!active_ || pic == nullptr) {
             return S_OK;
         }
+        flushPendingServerCancel();
         if (isContextKeyboardDisabled(pic)) {
             // Issue #13: OnTestKeyDown と厳密一致させ、EMPTYCONTEXT でも「半角/全角」トグルを通す
             if (!isContextHardDisabled(pic) && isImeToggleKey(buildRawKeyInput(wParam, lParam))) {
@@ -1558,6 +1573,7 @@ STDMETHODIMP CTextService::OnPreservedKey(ITfContext* pic, REFGUID rguid, BOOL* 
         }
 
         // OS へ処理を渡さず消費し、EndComposition を呼ばずに未確定保持のままモード切替する
+        flushPendingServerCancel();
         toggleImeOpenClose(pic);
         *pfEaten = TRUE;
         return S_OK;
@@ -1573,6 +1589,12 @@ void CTextService::onCandidateClicked(std::uint32_t globalIndex) {
     ComPtr<ITfContext>   ctxRef = focusedContext_;
     try {
         if (!active_ || !ctxRef || !pipeClient_ || sessionId_ == 0) {
+            candidateWindow_.hide();
+            return;
+        }
+        if (pendingCancel_.hasPending()) {
+            // 直前の異常終了による保留 Cancel がある場合は古い候補確定を無視し Cancel のみ送出する
+            flushPendingServerCancel();
             candidateWindow_.hide();
             return;
         }
@@ -1633,6 +1655,70 @@ void CTextService::scheduleFailSafeEndComposition(ITfContext* pic) noexcept {
     } catch (...) {}
 }
 
+void CTextService::invalidateSessionId() noexcept {
+    sessionId_ = 0;
+    pendingCancel_.clearPending();
+}
+
+void CTextService::sendServerCancelIfConnected(std::uint64_t targetSessionId) noexcept {
+    if (!pipeClient_ || targetSessionId == 0) {
+        return;
+    }
+    if (!pipeClient_->isConnected()) {
+        if (sessionId_ == targetSessionId) {
+            invalidateSessionId();
+        }
+        return;
+    }
+    try {
+        const auto res = pipeClient_->commitAction(targetSessionId, ipc::CommitActionKind::Cancel);
+        if (!res.ok() || res.value.status == ipc::Status::UnknownSession) {
+            if (sessionId_ == targetSessionId) {
+                invalidateSessionId();
+            }
+        }
+    } catch (...) {
+        if (sessionId_ == targetSessionId) {
+            invalidateSessionId();
+        }
+    }
+}
+
+void CTextService::requestOrDeferServerCancel() noexcept {
+    if (!pipeClient_ || sessionId_ == 0) {
+        pendingCancel_.clearPending();
+        return;
+    }
+    if (!pipeClient_->isConnected()) {
+        invalidateSessionId();
+        return;
+    }
+    // 4-2: DoEditSession / OnCompositionTerminated のドキュメントロック保持中は
+    // 同期 IPC Cancel を直接呼ばず sessionId のみ記録し、ロック外で flushPendingServerCancel() する。
+    if (pendingCancel_.requestCancel(sessionId_)) {
+        sendServerCancelIfConnected(sessionId_);
+    }
+}
+
+void CTextService::flushPendingServerCancel() noexcept {
+    if (pendingCancel_.inDocumentLock() || !pendingCancel_.hasPending()) {
+        return;
+    }
+    if (!pipeClient_) {
+        pendingCancel_.clearPending();
+        return;
+    }
+    if (!pipeClient_->isConnected()) {
+        invalidateSessionId();
+        return;
+    }
+    const std::uint64_t targetSid = pendingCancel_.takePendingIfMatches(sessionId_);
+    if (targetSid == 0) {
+        return;
+    }
+    sendServerCancelIfConnected(targetSid);
+}
+
 void CTextService::resetCompositionStateOnAbort(bool clearLocalComposition) noexcept {
     if (clearLocalComposition) {
         composition_.reset();
@@ -1643,13 +1729,7 @@ void CTextService::resetCompositionStateOnAbort(bool clearLocalComposition) noex
     candidateWindow_.hide();
     writeKeyboardOpenClose(mirror_.effectiveImeOpen());
     updateLangBar();
-    if (pipeClient_ && sessionId_ != 0) {
-        if (pipeClient_->isConnected()) {
-            (void)pipeClient_->commitAction(sessionId_, ipc::CommitActionKind::Cancel);
-        } else {
-            sessionId_ = 0;
-        }
-    }
+    requestOrDeferServerCancel();
 }
 
 void CTextService::dispatchEditSession(ComPtr<ITfContext> ctx) noexcept {
@@ -1704,6 +1784,8 @@ void CTextService::dispatchEditSession(ComPtr<ITfContext> ctx) noexcept {
             }
 
             session->Release();
+            // 同期 RequestEditSession 完了直後（ドキュメントロック解放済み）に保留中 Cancel を即フラッシュ
+            flushPendingServerCancel();
             return;
         } catch (...) {
             auto next = editQueue_.onRequestFailed(ctx);
@@ -1717,6 +1799,7 @@ void CTextService::dispatchEditSession(ComPtr<ITfContext> ctx) noexcept {
             ctx = next ? std::move(*next) : ComPtr<ITfContext>{};
         }
     }
+    flushPendingServerCancel();
 }
 
 void CTextService::onEditSessionAborted(ComPtr<ITfContext> ctx, std::uint64_t expectedToken) noexcept {
@@ -1749,6 +1832,10 @@ void CTextService::onEditSessionAborted(ComPtr<ITfContext> ctx, std::uint64_t ex
 }
 
 HRESULT CTextService::drainEditSessionQueueInEditSession(ITfContext* pic, TfEditCookie ec) {
+    // 4-2: finishGuard のコールバック実行や例外脱出を含む DoEditSession 全期間で
+    // ドキュメントロック保持中とみなし、同期 IPC Cancel のロック内実行を構造的に禁止する。
+    const auto docLockGuard = pendingCancel_.enterDocumentLock();
+
     // I-5: applySnapshotInEditSession() 例外送出時を含め、あらゆる脱出経路で
     // finishEditSession() を確実に実行して inFlight_ 恒久デッドロックを防ぐ。
     auto finishGuard = editQueue_.makeFinishGuard([this](ComPtr<ITfContext> nextCtx) noexcept {
@@ -1770,6 +1857,7 @@ HRESULT CTextService::drainEditSessionQueueInEditSession(ITfContext* pic, TfEdit
         if (batch.empty()) {
             break;
         }
+        bool abortedBatch = false;
         for (std::size_t i = 0; i < batch.size(); ++i) {
             const auto& op = batch[i];
             if (op.kind == EditSessionOpKind::ApplySnapshot) {
@@ -1778,13 +1866,19 @@ HRESULT CTextService::drainEditSessionQueueInEditSession(ITfContext* pic, TfEdit
                 const bool isLastInBatch = (i + 1 == batch.size());
                 const HRESULT hrApply = applySnapshotInEditSession(pic, ec, op.snapshot, isLastInBatch);
                 if (FAILED(hrApply)) {
-                    // StartComposition / SetText 等の致命的失敗時は後続の同一コンテキスト未処理スナップショットを破棄
+                    // 4-1 / 4-3: StartComposition / SetText / InsertTextAtSelection 失敗・Undo 失敗・
+                    // 編集中 OnCompositionTerminated 発生時は同一バッチの後続および未処理スナップショットを
+                    // すべて破棄して幽霊コンポジション再生成を防ぐ。
                     editQueue_.cancelPendingSnapshotsForContext(ctxKey);
+                    abortedBatch = true;
                     break;
                 }
             } else {
                 (void)failSafeEndCompositionInEditSession(pic, ec);
             }
+        }
+        if (abortedBatch) {
+            break;
         }
     }
 
@@ -1982,14 +2076,9 @@ HRESULT CTextService::applySnapshotInEditSession(ITfContext* pic,
             }
         }
         if (!undoOk) {
-            mirror_.clearComposition();
-            candidateWindow_.hide();
-            writeKeyboardOpenClose(mirror_.effectiveImeOpen());
-            updateLangBar();
-            if (pipeClient_ && sessionId_ != 0 && pipeClient_->isConnected()) {
-                (void)pipeClient_->commitAction(sessionId_, ipc::CommitActionKind::Cancel);
-            }
-            return S_OK;
+            // 4-2: DoEditSession ロック内では同期 IPC Cancel を直接呼ばず、遅延リセット + E_ABORT で中断する
+            resetCompositionStateOnAbort(false);
+            return E_ABORT;
         }
         (void)startAnchor;
     }
@@ -2002,6 +2091,18 @@ HRESULT CTextService::applySnapshotInEditSession(ITfContext* pic,
         explicit MutatingGuard(bool& f) noexcept : flag(f), prev(f) { flag = true; }
         ~MutatingGuard() noexcept { flag = prev; }
     } mutatingGuard(mutatingComposition_);
+
+    auto abortOnTerminatedDuringMutation = [&]() noexcept -> HRESULT {
+        terminatedDuringMutation_ = false;
+        if (composition_) {
+            endingComposition_ = true;
+            (void)composition_->EndComposition(ec);
+            composition_.reset();
+            endingComposition_ = false;
+        }
+        resetCompositionStateOnAbort(false);
+        return E_ABORT;
+    };
 
     // ステップ A: 確定文字列がある場合は先に確定して既存 Composition を閉じる
     if (!snap.committedText.empty()) {
@@ -2020,26 +2121,44 @@ HRESULT CTextService::applySnapshotInEditSession(ITfContext* pic,
             } else {
                 hrCommitSet = FAILED(hrGet) ? hrGet : E_FAIL;
             }
-            endingComposition_ = true;
-            const HRESULT hrEnd = composition_->EndComposition(ec);
-            composition_.reset();
-            endingComposition_ = false;
+            HRESULT hrEnd = S_OK;
+            if (composition_) {
+                endingComposition_ = true;
+                hrEnd = composition_->EndComposition(ec);
+                composition_.reset();
+                endingComposition_ = false;
+            }
             if (FAILED(hrCommitSet) || FAILED(hrEnd)) {
+                terminatedDuringMutation_ = false;
                 resetCompositionStateOnAbort(false);
                 return FAILED(hrCommitSet) ? hrCommitSet : hrEnd;
             }
+            if (terminatedDuringMutation_) {
+                return abortOnTerminatedDuringMutation();
+            }
         } else {
             ComPtr<ITfInsertAtSelection> insertAtSel;
-            if (SUCCEEDED(pic->QueryInterface(IID_ITfInsertAtSelection, insertAtSel.putVoid())) && insertAtSel) {
-                ComPtr<ITfRange> insertedRange;
-                const HRESULT hrIns = insertAtSel->InsertTextAtSelection(
-                    ec, 0, committedW.c_str(), static_cast<LONG>(committedW.size()), insertedRange.put());
-                if (SUCCEEDED(hrIns) && insertedRange) {
-                    setCaretToEndOfRange(pic, ec, insertedRange.get());
-                } else if (FAILED(hrIns) && !snap.hasComposition) {
-                    resetCompositionStateOnAbort(false);
-                    return hrIns;
-                }
+            const HRESULT hrQi = pic->QueryInterface(IID_ITfInsertAtSelection, insertAtSel.putVoid());
+            if (FAILED(hrQi) || !insertAtSel) {
+                terminatedDuringMutation_ = false;
+                resetCompositionStateOnAbort(false);
+                return FAILED(hrQi) ? hrQi : E_FAIL;
+            }
+            ComPtr<ITfRange> insertedRange;
+            const HRESULT hrIns = insertAtSel->InsertTextAtSelection(
+                ec, 0, committedW.c_str(), static_cast<LONG>(committedW.size()), insertedRange.put());
+            if (FAILED(hrIns)) {
+                // 4-3: snap.hasComposition の有無に関わらず InsertTextAtSelection 失敗時は
+                // 確定文字列サイレント消失を防ぐため即異常終了リセットしバッチを中断する。
+                terminatedDuringMutation_ = false;
+                resetCompositionStateOnAbort(false);
+                return hrIns;
+            }
+            if (insertedRange) {
+                setCaretToEndOfRange(pic, ec, insertedRange.get());
+            }
+            if (terminatedDuringMutation_) {
+                return abortOnTerminatedDuringMutation();
             }
         }
     }
@@ -2071,6 +2190,7 @@ HRESULT CTextService::applySnapshotInEditSession(ITfContext* pic,
             ComPtr<ITfContextComposition> ctxComp;
             if (!insertRange ||
                 FAILED(pic->QueryInterface(IID_ITfContextComposition, ctxComp.putVoid())) || !ctxComp) {
+                terminatedDuringMutation_ = false;
                 resetCompositionStateOnAbort(true);
                 return E_FAIL;
             }
@@ -2080,8 +2200,12 @@ HRESULT CTextService::applySnapshotInEditSession(ITfContext* pic,
                 static_cast<ITfCompositionSink*>(this),
                 composition_.put());
             if (FAILED(hrStart) || !composition_) {
+                terminatedDuringMutation_ = false;
                 resetCompositionStateOnAbort(true);
                 return FAILED(hrStart) ? hrStart : E_FAIL;
+            }
+            if (terminatedDuringMutation_) {
+                return abortOnTerminatedDuringMutation();
             }
         }
 
@@ -2089,10 +2213,13 @@ HRESULT CTextService::applySnapshotInEditSession(ITfContext* pic,
             ComPtr<ITfRange> compRange;
             const HRESULT hrGet = composition_->GetRange(compRange.put());
             if (FAILED(hrGet) || !compRange) {
-                endingComposition_ = true;
-                (void)composition_->EndComposition(ec);
-                composition_.reset();
-                endingComposition_ = false;
+                if (composition_) {
+                    endingComposition_ = true;
+                    (void)composition_->EndComposition(ec);
+                    composition_.reset();
+                    endingComposition_ = false;
+                }
+                terminatedDuringMutation_ = false;
                 resetCompositionStateOnAbort(false);
                 return FAILED(hrGet) ? hrGet : E_FAIL;
             }
@@ -2100,12 +2227,18 @@ HRESULT CTextService::applySnapshotInEditSession(ITfContext* pic,
             const HRESULT hrSet = compRange->SetText(
                 ec, 0, fullPreeditW.c_str(), static_cast<LONG>(fullPreeditW.size()));
             if (FAILED(hrSet)) {
-                endingComposition_ = true;
-                (void)composition_->EndComposition(ec);
-                composition_.reset();
-                endingComposition_ = false;
+                if (composition_) {
+                    endingComposition_ = true;
+                    (void)composition_->EndComposition(ec);
+                    composition_.reset();
+                    endingComposition_ = false;
+                }
+                terminatedDuringMutation_ = false;
                 resetCompositionStateOnAbort(false);
                 return hrSet;
+            }
+            if (terminatedDuringMutation_) {
+                return abortOnTerminatedDuringMutation();
             }
             applySegmentDisplayAttributes(
                 pic, ec, compRange.get(), snap.mode, snap.activeSegmentIndex,
@@ -2128,16 +2261,16 @@ HRESULT CTextService::applySnapshotInEditSession(ITfContext* pic,
             (void)compRange->SetText(ec, 0, L"", 0);
             setCaretToEndOfRange(pic, ec, compRange.get());
         }
-        endingComposition_ = true;
-        (void)composition_->EndComposition(ec);
-        composition_.reset();
-        endingComposition_ = false;
+        if (composition_) {
+            endingComposition_ = true;
+            (void)composition_->EndComposition(ec);
+            composition_.reset();
+            endingComposition_ = false;
+        }
     }
 
     if (terminatedDuringMutation_) {
-        terminatedDuringMutation_ = false;
-        resetCompositionStateOnAbort(false);
-        return S_OK;
+        return abortOnTerminatedDuringMutation();
     }
 
     if (!snap.hasComposition && !mirror_.hasComposition) {

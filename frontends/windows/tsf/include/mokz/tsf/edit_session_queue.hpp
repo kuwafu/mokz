@@ -258,4 +258,83 @@ private:
     std::size_t                           droppedCount_  = 0;
 };
 
+// TSF ドキュメントロック（DoEditSession / OnCompositionTerminated）保持中に
+// 同期 IPC Cancel を直接送出しないための遅延キャンセル状態管理（OS 非依存純粋 C++20）。
+// - ロック保持中（lockDepth_ > 0）は対象 sessionId を記録して遅延する。
+// - ロック外（lockDepth_ == 0）で flush 時に現在の sessionId と一致する場合のみ送出を許可する。
+// - セッション再作成・切断・Deactivate 時は古い Cancel による新セッション誤爆を防ぐため即破棄する。
+class PendingServerCancel {
+public:
+    class ScopedLockGuard {
+    public:
+        explicit ScopedLockGuard(PendingServerCancel& state) noexcept : state_(&state) {
+            ++state_->lockDepth_;
+        }
+        ~ScopedLockGuard() noexcept {
+            if (state_ != nullptr && state_->lockDepth_ > 0u) {
+                --state_->lockDepth_;
+            }
+        }
+
+        ScopedLockGuard(const ScopedLockGuard&) = delete;
+        ScopedLockGuard& operator=(const ScopedLockGuard&) = delete;
+
+    private:
+        PendingServerCancel* state_ = nullptr;
+    };
+
+    [[nodiscard]] ScopedLockGuard enterDocumentLock() noexcept {
+        return ScopedLockGuard(*this);
+    }
+
+    bool inDocumentLock() const noexcept { return lockDepth_ > 0u; }
+    std::uint32_t lockDepth() const noexcept { return lockDepth_; }
+    std::uint64_t pendingSessionId() const noexcept { return pendingSessionId_; }
+    bool hasPending() const noexcept { return pendingSessionId_ != 0u; }
+
+    // Cancel 要求を受理する。
+    // - ロック保持中なら対象 sessionId を記録して false（遅延）を返す。
+    // - ロック外なら記録をクリアし、currentSessionId != 0 のとき true（即時送出可）を返す。
+    bool requestCancel(std::uint64_t currentSessionId) noexcept {
+        if (currentSessionId == 0u) {
+            pendingSessionId_ = 0u;
+            return false;
+        }
+        if (lockDepth_ > 0u) {
+            pendingSessionId_ = currentSessionId;
+            return false;
+        }
+        pendingSessionId_ = 0u;
+        return true;
+    }
+
+    // ロック外で保留中 Cancel を取り出す（ワンショット消費）。
+    // - lockDepth_ > 0 の間は保留を維持して 0 を返す。
+    // - ロック外で currentSessionId と不一致（または 0）の場合は古い保留を破棄して 0 を返す。
+    std::uint64_t takePendingIfMatches(std::uint64_t currentSessionId) noexcept {
+        if (lockDepth_ > 0u || pendingSessionId_ == 0u) {
+            return 0u;
+        }
+        const std::uint64_t target = pendingSessionId_;
+        pendingSessionId_ = 0u;
+        if (currentSessionId == 0u || target != currentSessionId) {
+            return 0u;
+        }
+        return target;
+    }
+
+    void clearPending() noexcept {
+        pendingSessionId_ = 0u;
+    }
+
+    void resetAll() noexcept {
+        pendingSessionId_ = 0u;
+        lockDepth_        = 0u;
+    }
+
+private:
+    std::uint32_t lockDepth_        = 0u;
+    std::uint64_t pendingSessionId_ = 0u;
+};
+
 } // namespace mokz::tsf

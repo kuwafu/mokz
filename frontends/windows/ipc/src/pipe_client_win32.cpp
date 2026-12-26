@@ -228,7 +228,8 @@ std::wstring PipeClient::resolveTrustedServerExePathLocked() const {
     return {};
 }
 
-PipeClient::AutoStartResult PipeClient::waitForServerReadyEventLocked(bool requireExisting) const {
+PipeClient::AutoStartResult PipeClient::waitForServerReadyEventLocked(
+    bool requireExisting, SteadyClock::time_point waitEnd) const {
     if (config_.autoStartReadyWaitMs == 0) {
         return AutoStartResult::NotAttempted;
     }
@@ -237,7 +238,6 @@ PipeClient::AutoStartResult PipeClient::waitForServerReadyEventLocked(bool requi
         return AutoStartResult::NotAttempted;
     }
 
-    const auto waitEnd = SteadyClock::now() + std::chrono::milliseconds(config_.autoStartReadyWaitMs);
     for (;;) {
         HANDLE hReady = ::OpenEventW(READ_CONTROL | SYNCHRONIZE, FALSE, readyName.c_str());
         if (hReady != nullptr) {
@@ -246,12 +246,19 @@ PipeClient::AutoStartResult PipeClient::waitForServerReadyEventLocked(bool requi
             if (!verifyKernelObjectOwnerAndIntegrity(
                     hReady, identity_, SECURITY_MANDATORY_MEDIUM_RID, &evIl, &evErr)) {
                 ::CloseHandle(hReady);
-                return AutoStartResult::VerifyFailed;
+                // 2-1: Low IL による readyEvent スクワッティング時はこのイベントを待機・信用せず、
+                // 起動／パイプ接続へフォールバックし、実接続先認証は verifyConnectedPipeServer() に委ねる。
+                return AutoStartResult::EventUntrusted;
             }
             const DWORD rem = detail::remainingTimeoutMs(waitEnd);
             const DWORD res = ::WaitForSingleObject(hReady, rem);
             ::CloseHandle(hReady);
             return (res == WAIT_OBJECT_0) ? AutoStartResult::Ready : AutoStartResult::TimedOut;
+        }
+        const DWORD openErr = ::GetLastError();
+        if (openErr == ERROR_ACCESS_DENIED) {
+            // 排他 DACL による readyEvent スクワッティング時も待機・中断せずパイプ接続側へフォールバックする
+            return AutoStartResult::EventUntrusted;
         }
         if (requireExisting) {
             return AutoStartResult::NotAttempted;
@@ -264,16 +271,22 @@ PipeClient::AutoStartResult PipeClient::waitForServerReadyEventLocked(bool requi
     }
 }
 
-PipeClient::AutoStartResult PipeClient::tryAutoStartServerLocked() {
+PipeClient::AutoStartResult PipeClient::tryAutoStartServerLocked(const std::wstring& pipeName,
+                                                                 std::uint32_t* outWinError,
+                                                                 RpcError* outPollError) {
+    if (outPollError) *outPollError = RpcError::PipeNotFound;
     if (!identityReady_ || identity_.isAppContainer) {
         return AutoStartResult::NotAttempted;
     }
 
-    // 既に Run\MokzServer や別プロセス／先行ウォームアップがサーバーを起動中で
-    // Ready Event が存在する場合は、重複起動せず完了待機のみ行う（High IL でも安全）。
+    const auto waitEnd = SteadyClock::now() + std::chrono::milliseconds(config_.autoStartReadyWaitMs);
+
+    // 既に Task Scheduler / Run や別プロセス／先行ウォームアップがサーバーを起動中で
+    // 検証済みの Ready Event が存在する場合は、重複起動せず完了待機のみ行う（High IL でも安全）。
+    // イベントが未信頼（EventUntrusted）の場合は待機・中断せず起動／パイプ接続へフォールバックする。
     if (config_.autoStartReadyWaitMs > 0 && identity_.isMediumOrHigherNonAppContainer()) {
-        const AutoStartResult existing = waitForServerReadyEventLocked(true);
-        if (existing != AutoStartResult::NotAttempted) {
+        const AutoStartResult existing = waitForServerReadyEventLocked(true, waitEnd);
+        if (existing == AutoStartResult::Ready || existing == AutoStartResult::TimedOut) {
             return existing;
         }
     }
@@ -325,7 +338,29 @@ PipeClient::AutoStartResult PipeClient::tryAutoStartServerLocked() {
     if (config_.autoStartReadyWaitMs == 0) {
         return AutoStartResult::Ready;
     }
-    return waitForServerReadyEventLocked(false);
+    const auto postLaunchEnd = SteadyClock::now() + std::chrono::milliseconds(config_.autoStartReadyWaitMs);
+    const AutoStartResult waitRes = waitForServerReadyEventLocked(false, postLaunchEnd);
+    if (waitRes != AutoStartResult::EventUntrusted) {
+        return waitRes;
+    }
+
+    // 2-1: readyEvent がスクワッティング等で検証失敗した場合はイベントを信用せず、
+    // 実パイプの出現を上限 postLaunchEnd までポーリングして verifyConnectedPipeServer() で認証する。
+    for (;;) {
+        const RpcError pollErr = openPipeOnceLocked(pipeName, postLaunchEnd, outWinError);
+        if (pollErr == RpcError::Ok) {
+            return AutoStartResult::Ready;
+        }
+        if (pollErr != RpcError::PipeNotFound) {
+            if (outPollError) *outPollError = pollErr;
+            return (pollErr == RpcError::Timeout) ? AutoStartResult::TimedOut : AutoStartResult::Ready;
+        }
+        const DWORD rem = detail::remainingTimeoutMs(postLaunchEnd);
+        if (rem == 0) {
+            return AutoStartResult::TimedOut;
+        }
+        ::Sleep((std::min<DWORD>)(rem, 25));
+    }
 }
 
 RpcError PipeClient::openPipeOnceLocked(const std::wstring& pipeName,
@@ -433,8 +468,14 @@ RpcError PipeClient::connectLocked(std::uint32_t* outWinError) {
     RpcError err = openPipeOnceLocked(pipeName, deadline, outWinError);
 
     if (err == RpcError::PipeNotFound) {
-        const AutoStartResult startRes = tryAutoStartServerLocked();
-        if (startRes == AutoStartResult::Ready || startRes == AutoStartResult::TimedOut) {
+        RpcError pollErr = RpcError::PipeNotFound;
+        const AutoStartResult startRes = tryAutoStartServerLocked(pipeName, outWinError, &pollErr);
+        if (pipe_ != INVALID_HANDLE_VALUE) {
+            err = RpcError::Ok;
+        } else if (pollErr != RpcError::PipeNotFound) {
+            // 偽パイプ検知 (AccessDenied) や TransportError / Timeout 等は再試行で上書きせず即返却する
+            err = pollErr;
+        } else if (startRes == AutoStartResult::Ready || startRes == AutoStartResult::TimedOut) {
             const auto retryDeadline = SteadyClock::now() + std::chrono::milliseconds(config_.connectTimeoutMs);
             err = openPipeOnceLocked(pipeName, retryDeadline, outWinError);
             if (err == RpcError::PipeNotFound && startRes == AutoStartResult::TimedOut) {

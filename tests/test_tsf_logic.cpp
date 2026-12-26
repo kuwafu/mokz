@@ -1369,4 +1369,125 @@ MOKZ_TEST(V4UndoCtrlBackSpaceAndOverrideGridCols) {
     }
 }
 
+MOKZ_TEST(PackBPendingServerCancelLockDepthAndSessionSafety) {
+    PendingServerCancel cancel;
+    EXPECT_FALSE(cancel.inDocumentLock());
+    EXPECT_FALSE(cancel.hasPending());
+    EXPECT_EQ(cancel.lockDepth(), 0u);
+
+    // 1. ロック外では即時送出可（true）を返し、保留状態は残らない
+    EXPECT_TRUE(cancel.requestCancel(101u));
+    EXPECT_FALSE(cancel.hasPending());
+    EXPECT_EQ(cancel.takePendingIfMatches(101u), 0u);
+
+    // sessionId == 0 は即時送出不可かつ保留クリア
+    EXPECT_FALSE(cancel.requestCancel(0u));
+    EXPECT_FALSE(cancel.hasPending());
+
+    // 2. DoEditSession ロック内（ネスト含む）では必ず遅延（false）し、ロック中は取り出せない
+    {
+        const auto outerGuard = cancel.enterDocumentLock();
+        EXPECT_TRUE(cancel.inDocumentLock());
+        EXPECT_EQ(cancel.lockDepth(), 1u);
+
+        {
+            const auto innerGuard = cancel.enterDocumentLock();
+            EXPECT_EQ(cancel.lockDepth(), 2u);
+            EXPECT_FALSE(cancel.requestCancel(202u));
+            EXPECT_TRUE(cancel.hasPending());
+            EXPECT_EQ(cancel.pendingSessionId(), 202u);
+            // ロック中は takePendingIfMatches が 0 を返し、保留も消さない
+            EXPECT_EQ(cancel.takePendingIfMatches(202u), 0u);
+            EXPECT_TRUE(cancel.hasPending());
+        }
+
+        // 外側ガードが残っている間もロック扱い
+        EXPECT_TRUE(cancel.inDocumentLock());
+        EXPECT_EQ(cancel.lockDepth(), 1u);
+        EXPECT_EQ(cancel.takePendingIfMatches(202u), 0u);
+        EXPECT_TRUE(cancel.hasPending());
+    }
+
+    // ロック解放後に同一 sessionId で 1 回だけ取り出せる（ワンショット）
+    EXPECT_FALSE(cancel.inDocumentLock());
+    EXPECT_EQ(cancel.takePendingIfMatches(202u), 202u);
+    EXPECT_FALSE(cancel.hasPending());
+    EXPECT_EQ(cancel.takePendingIfMatches(202u), 0u);
+
+    // 3. セッション不一致時は古い Cancel を破棄して新セッションへ絶対に誤爆しない
+    {
+        const auto lockGuard = cancel.enterDocumentLock();
+        EXPECT_FALSE(cancel.requestCancel(303u));
+    }
+    EXPECT_EQ(cancel.takePendingIfMatches(404u), 0u);
+    EXPECT_FALSE(cancel.hasPending());
+    EXPECT_EQ(cancel.takePendingIfMatches(303u), 0u);
+
+    // 4. セッション切断・再作成時の clearPending() で同一数値 ID 再利用時も誤爆しない
+    {
+        const auto lockGuard = cancel.enterDocumentLock();
+        EXPECT_FALSE(cancel.requestCancel(1u));
+    }
+    cancel.clearPending();
+    EXPECT_FALSE(cancel.hasPending());
+    EXPECT_EQ(cancel.takePendingIfMatches(1u), 0u);
+}
+
+MOKZ_TEST(PackBEditSessionBatchAbortDiscardsRemainingSnapshotsForSameContext) {
+    EditSessionQueue<int> queue;
+
+    // 4-1 / 4-3 相当: ctx=1 に [snap1(Commit+Preedit), snap2(Preedit)], ctx=2 に [snap3] を積む
+    SessionSnapshot snap1;
+    snap1.committedText  = "確定";
+    snap1.hasComposition = true;
+    snap1.preedit.push_back(PreeditSegment{"あ", PreeditStyle::Underline});
+
+    SessionSnapshot snap2;
+    snap2.hasComposition = true;
+    snap2.preedit.push_back(PreeditSegment{"あい", PreeditStyle::Underline});
+
+    SessionSnapshot snap3;
+    snap3.hasComposition = true;
+    snap3.preedit.push_back(PreeditSegment{"別", PreeditStyle::Underline});
+
+    EXPECT_TRUE(queue.enqueueSnapshot(1, snap1));
+    EXPECT_FALSE(queue.enqueueSnapshot(1, snap2));
+    EXPECT_FALSE(queue.enqueueSnapshot(2, snap3));
+
+    std::vector<std::string> applied;
+    std::optional<int>       nextCtx;
+
+    // drainEditSessionQueueInEditSession のバッチ中断挙動を検証
+    {
+        auto finishGuard = queue.makeFinishGuard([&](int ctx) { nextCtx = ctx; });
+        auto batch       = queue.drainForContext(1);
+        EXPECT_EQ(batch.size(), 2u);
+
+        for (std::size_t i = 0; i < batch.size(); ++i) {
+            // snap1 適用中に再入スナップショットが積まれた直後に abort (E_ABORT / FAILED(hrIns)) したと仮定
+            SessionSnapshot reentrantSnap;
+            reentrantSnap.hasComposition = true;
+            reentrantSnap.preedit.push_back(PreeditSegment{"再入", PreeditStyle::Underline});
+            EXPECT_FALSE(queue.enqueueSnapshot(1, reentrantSnap));
+
+            applied.push_back("aborted:" + batch[i].snapshot.committedText);
+            queue.cancelPendingSnapshotsForContext(1);
+            break;
+        }
+        finishGuard.finish();
+    }
+
+    // snap2 および ctx=1 への再入スナップショットは破棄され、別コンテキスト ctx=2 は保全される
+    EXPECT_EQ(applied.size(), 1u);
+    EXPECT_EQ(applied[0], std::string("aborted:確定"));
+    EXPECT_TRUE(nextCtx.has_value());
+    EXPECT_EQ(*nextCtx, 2);
+
+    auto batch2 = queue.drainForContext(2);
+    EXPECT_EQ(batch2.size(), 1u);
+    EXPECT_EQ(batch2[0].snapshot.preedit[0].text, std::string("別"));
+    EXPECT_FALSE(queue.finishEditSession().has_value());
+    EXPECT_FALSE(queue.inFlight());
+}
+
 MOKZ_TEST_MAIN()

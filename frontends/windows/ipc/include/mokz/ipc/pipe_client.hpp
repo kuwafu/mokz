@@ -126,7 +126,7 @@ private:
         NotAttempted = 0,
         Ready,
         TimedOut,
-        VerifyFailed,
+        EventUntrusted,
     };
 
     bool     ensureIdentityLocked(std::uint32_t* outWinError);
@@ -136,8 +136,11 @@ private:
                                 SteadyClock::time_point deadline,
                                 std::uint32_t* outWinError);
     bool            canAutoStartLocked() const noexcept;
-    AutoStartResult waitForServerReadyEventLocked(bool requireExisting) const;
-    AutoStartResult tryAutoStartServerLocked();
+    AutoStartResult waitForServerReadyEventLocked(bool requireExisting,
+                                                  SteadyClock::time_point waitEnd) const;
+    AutoStartResult tryAutoStartServerLocked(const std::wstring& pipeName,
+                                             std::uint32_t* outWinError,
+                                             RpcError* outPollError);
     std::wstring resolveTrustedServerExePathLocked() const;
     void     recordSuccessLocked() noexcept;
     void     recordFailureLocked() noexcept;

@@ -434,25 +434,32 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     UniqueKernelHandle readyEvent(::CreateEventW(readySa.get(), TRUE, FALSE, readyName.c_str()));
     if (!readyEvent.valid()) {
-        logger.log(mokz::server::LogLevel::Error, "ready_event_create_failed", {
+        // 2-1: 攻撃者が排他 DACL で readyEvent を先取りした場合でもサーバー起動 DoS を防ぐため、
+        // 警告ログのみ出力して readyEvent を使わず FILE_FLAG_FIRST_PIPE_INSTANCE ガードで起動を継続する。
+        logger.log(mokz::server::LogLevel::Warn, "ready_event_create_failed", {
+            {"event", mokz::ipc::wideToUtf8(readyName)},
             {"win32_error", std::to_string(::GetLastError())},
+            {"action", "disabling_ready_event_continuing_with_first_pipe_instance_guard"},
         });
-        return 1;
-    }
-    if (::GetLastError() == ERROR_ALREADY_EXISTS) {
-        std::uint32_t evIl = 0;
+    } else if (::GetLastError() == ERROR_ALREADY_EXISTS) {
+        std::uint32_t evIl  = 0;
         std::uint32_t evErr = ERROR_SUCCESS;
         if (!mokz::ipc::verifyKernelObjectOwnerAndIntegrity(
                 readyEvent.get(), identity, SECURITY_MANDATORY_MEDIUM_RID, &evIl, &evErr)) {
-            logger.log(mokz::server::LogLevel::Error, "ready_event_squatting_detected", {
+            // 2-1: Low IL 等による readyEvent スクワッティング検知時はハンドルを閉じて一切操作せず、
+            // instanceMutex と同じく FILE_FLAG_FIRST_PIPE_INSTANCE ガードを信頼して起動を継続する。
+            logger.log(mokz::server::LogLevel::Warn, "ready_event_squatting_detected", {
                 {"event", mokz::ipc::wideToUtf8(readyName)},
                 {"integrity_rid", std::to_string(evIl)},
                 {"win32_error", std::to_string(evErr)},
+                {"action", "disabling_ready_event_continuing_with_first_pipe_instance_guard"},
             });
-            return 1;
+            readyEvent.reset();
         }
     }
-    ::ResetEvent(readyEvent.get());
+    if (readyEvent.valid()) {
+        ::ResetEvent(readyEvent.get());
+    }
 
     // 辞書・モデル探索と設定ロード + EngineRuntime 初期化
     const std::filesystem::path configPath = resolveServerConfigPath(opt, userDataDir);
@@ -602,8 +609,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         return 1;
     }
 
-    // 初回パイプ作成 (FILE_FLAG_FIRST_PIPE_INSTANCE) と受付開始が完了した時点で Ready Event を発火
-    ::SetEvent(readyEvent.get());
+    // 初回パイプ作成 (FILE_FLAG_FIRST_PIPE_INSTANCE) と受付開始が完了した時点で検証済み Ready Event を発火
+    if (readyEvent.valid()) {
+        ::SetEvent(readyEvent.get());
+    }
 
     const std::filesystem::path trayDataDir = userDataDir;
     mokz::server::TrayIcon trayIcon;

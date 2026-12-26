@@ -149,6 +149,10 @@ private:
                                ITfRange* anchorRange,
                                RECT& outRect) noexcept;
     void resetCompositionStateOnAbort(bool clearLocalComposition) noexcept;
+    void invalidateSessionId() noexcept;
+    void sendServerCancelIfConnected(std::uint64_t targetSessionId) noexcept;
+    void requestOrDeferServerCancel() noexcept;
+    void flushPendingServerCancel() noexcept;
     void clearLastValidTargetRect() noexcept;
 
     struct TestedKeyCache {
@@ -207,6 +211,7 @@ private:
     std::shared_ptr<ipc::PipeClient>          pipeClient_;
     std::shared_ptr<WarmupContext>            warmupCtx_;
     std::uint64_t                             sessionId_ = 0;
+    PendingServerCancel                       pendingCancel_;
     LocalMirrorState                          mirror_;
     EditSessionQueue<ComPtr<ITfContext>>      editQueue_;
     TestedKeyCache                            lastTested_;
