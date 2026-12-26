@@ -279,11 +279,19 @@ try {
     New-Item -Path "HKLM:\SOFTWARE\Mokz" -Force | Out-Null
     Set-ItemProperty -Path "HKLM:\SOFTWARE\Mokz" -Name "ServerPath" -Value $serverExe -Type String
 
-    $runKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
-    if (-not (Test-Path $runKey)) {
-        New-Item -Path $runKey -Force | Out-Null
+    $taskRegistered = Register-MokzServerLogonTask -ServerExePath $serverExe
+    if ($taskRegistered) {
+        # 旧バージョン (HKLM\...\Run\MokzServer) からのアップグレード時に二重起動を防ぐため削除する
+        if (Remove-MokzLegacyRunKey) {
+            Write-Host "  旧自動起動レジストリ (Run\MokzServer) を削除し、タスクスケジューラへ移行しました。" -ForegroundColor Green
+        }
+    } else {
+        Write-Host "  [補足] タスクスケジューラ登録に失敗したため Run レジストリへフォールバックします。" -ForegroundColor Yellow
+        if (-not (Test-Path $script:MokzLegacyRunKeyPath)) {
+            New-Item -Path $script:MokzLegacyRunKeyPath -Force | Out-Null
+        }
+        Set-ItemProperty -Path $script:MokzLegacyRunKeyPath -Name $script:MokzLegacyRunValueName -Value "`"$serverExe`"" -Type String
     }
-    Set-ItemProperty -Path $runKey -Name "MokzServer" -Value "`"$serverExe`"" -Type String
 
     $settingsExe = Join-Path $InstallDir "mokz_settings.exe"
     if (Test-Path -LiteralPath $settingsExe) {

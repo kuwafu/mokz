@@ -3,6 +3,10 @@
 
 $script:MokzServerProcessName          = "mokz_server"
 $script:MokzServerExeFileName          = "mokz_server.exe"
+$script:MokzServerTaskName             = "MokzServer"
+$script:MokzServerTaskPath             = "\"
+$script:MokzLegacyRunKeyPath           = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
+$script:MokzLegacyRunValueName         = "MokzServer"
 $script:MokzGracefulCliTimeoutMs       = 2000
 $script:MokzGracefulStopTimeoutSec     = 3
 $script:MokzForceStopTimeoutSec        = 5
@@ -622,5 +626,77 @@ function Invoke-MokzAtomicBinarySwap {
         ReplacedCount    = $journal.Count
         StaleRemoved     = $staleResult.Removed
         StaleStillLocked = $staleResult.StillLocked
+    }
+}
+
+function Remove-MokzLegacyRunKey {
+    if (Test-Path $script:MokzLegacyRunKeyPath) {
+        $existing = Get-ItemProperty -LiteralPath $script:MokzLegacyRunKeyPath -Name $script:MokzLegacyRunValueName -ErrorAction SilentlyContinue
+        if ($null -ne $existing) {
+            Remove-ItemProperty -LiteralPath $script:MokzLegacyRunKeyPath -Name $script:MokzLegacyRunValueName -ErrorAction SilentlyContinue
+            return $true
+        }
+    }
+    return $false
+}
+
+function Register-MokzServerLogonTask {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ServerExePath
+    )
+
+    try {
+        $workDir = Split-Path -Parent $ServerExePath
+        $usersGroup = "BUILTIN\Users"
+        try {
+            $sid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-545")
+            $usersGroup = $sid.Translate([System.Security.Principal.NTAccount]).Value
+        } catch {
+            $usersGroup = "BUILTIN\Users"
+        }
+
+        $action = New-ScheduledTaskAction -Execute $ServerExePath -WorkingDirectory $workDir
+        $trigger = New-ScheduledTaskTrigger -AtLogOn
+        $trigger.Delay = "PT0S"
+
+        # 全対話ユーザーのログオン時に各自の通常権限 (Medium IL / Limited) で起動する
+        $principal = New-ScheduledTaskPrincipal -GroupId $usersGroup -RunLevel Limited
+
+        $settings = New-ScheduledTaskSettingsSet `
+            -AllowStartIfOnBatteries `
+            -DontStopIfGoingOnBatteries `
+            -ExecutionTimeLimit ([TimeSpan]::Zero) `
+            -MultipleInstances IgnoreNew `
+            -RestartCount 3 `
+            -RestartInterval (New-TimeSpan -Minutes 1)
+        $settings.Priority = 4
+
+        Register-ScheduledTask `
+            -TaskName $script:MokzServerTaskName `
+            -TaskPath $script:MokzServerTaskPath `
+            -Action $action `
+            -Trigger $trigger `
+            -Principal $principal `
+            -Settings $settings `
+            -Description "Mokz Japanese IME Conversion Server" `
+            -Force | Out-Null
+        return $true
+    } catch {
+        Write-Host "  [警告] タスクスケジューラ登録に失敗しました: $($_.Exception.Message)" -ForegroundColor Yellow
+        return $false
+    }
+}
+
+function Unregister-MokzServerLogonTask {
+    try {
+        $existing = Get-ScheduledTask -TaskName $script:MokzServerTaskName -TaskPath $script:MokzServerTaskPath -ErrorAction SilentlyContinue
+        if ($null -ne $existing) {
+            Unregister-ScheduledTask -TaskName $script:MokzServerTaskName -TaskPath $script:MokzServerTaskPath -Confirm:$false -ErrorAction Stop
+        }
+        return $true
+    } catch {
+        Write-Host "  [警告] タスクスケジューラ削除に失敗しました: $($_.Exception.Message)" -ForegroundColor Yellow
+        return $false
     }
 }

@@ -218,9 +218,25 @@ try {
     }
 
     Write-Host "[3/4] レジストリ設定および自動起動を削除しています..."
-    $runKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
-    if (Test-Path $runKey) {
-        Remove-ItemProperty -Path $runKey -Name "MokzServer" -ErrorAction SilentlyContinue
+    if (Get-Command Unregister-MokzServerLogonTask -ErrorAction SilentlyContinue) {
+        [void](Unregister-MokzServerLogonTask)
+    } else {
+        try {
+            $legacyTask = Get-ScheduledTask -TaskName "MokzServer" -TaskPath "\" -ErrorAction SilentlyContinue
+            if ($null -ne $legacyTask) {
+                Unregister-ScheduledTask -TaskName "MokzServer" -TaskPath "\" -Confirm:$false -ErrorAction Stop
+            }
+        } catch {
+            Write-Host "  [警告] タスクスケジューラ削除に失敗しました: $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
+    if (Get-Command Remove-MokzLegacyRunKey -ErrorAction SilentlyContinue) {
+        [void](Remove-MokzLegacyRunKey)
+    } else {
+        $runKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
+        if (Test-Path $runKey) {
+            Remove-ItemProperty -Path $runKey -Name "MokzServer" -ErrorAction SilentlyContinue
+        }
     }
     if (Test-Path "HKLM:\SOFTWARE\Mokz") {
         Remove-Item -Path "HKLM:\SOFTWARE\Mokz" -Recurse -Force -ErrorAction SilentlyContinue
