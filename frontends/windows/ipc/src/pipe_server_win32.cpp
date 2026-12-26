@@ -178,34 +178,9 @@ void PipeServer::reapFinishedWorkers() {
 }
 
 void PipeServer::acceptLoop(HANDLE firstPipe) {
-    constexpr std::size_t kSpareListeningPipes = 2;
-
     HANDLE acceptEvent   = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
     HANDLE listeningPipe = firstPipe;
-    std::vector<HANDLE> sparePipes;
-    sparePipes.reserve(kSpareListeningPipes);
-
-    auto closeSparePipes = [&]() noexcept {
-        for (HANDLE h : sparePipes) {
-            if (h != INVALID_HANDLE_VALUE) {
-                ::CloseHandle(h);
-            }
-        }
-        sparePipes.clear();
-    };
-
-    auto replenishSparePipes = [&]() {
-        while (!stopping_.load(std::memory_order_acquire) &&
-               sparePipes.size() < kSpareListeningPipes) {
-            DWORD spareErr = ERROR_SUCCESS;
-            HANDLE h = createPipeInstance(false, &spareErr);
-            if (h == INVALID_HANDLE_VALUE) {
-                log(2, "pipe_create_spare_failed", "win32=" + std::to_string(spareErr));
-                break;
-            }
-            sparePipes.push_back(h);
-        }
-    };
+    HANDLE nextPipe      = INVALID_HANDLE_VALUE;
 
     if (acceptEvent == nullptr) {
         log(3, "pipe_accept_event_failed", "CreateEventW failed");
@@ -215,16 +190,13 @@ void PipeServer::acceptLoop(HANDLE firstPipe) {
         return;
     }
 
-    // 起動直後の複数アプリ同時接続で待ち受け 0 本の空白時間を作らないよう予備パイプを先行作成
-    replenishSparePipes();
-
     while (!stopping_.load(std::memory_order_acquire)) {
         reapFinishedWorkers();
 
         if (listeningPipe == INVALID_HANDLE_VALUE) {
-            if (!sparePipes.empty()) {
-                listeningPipe = sparePipes.back();
-                sparePipes.pop_back();
+            if (nextPipe != INVALID_HANDLE_VALUE) {
+                listeningPipe = nextPipe;
+                nextPipe      = INVALID_HANDLE_VALUE;
             } else {
                 DWORD createErr = ERROR_SUCCESS;
                 listeningPipe = createPipeInstance(false, &createErr);
@@ -237,7 +209,6 @@ void PipeServer::acceptLoop(HANDLE firstPipe) {
                 }
             }
         }
-        replenishSparePipes();
 
         ::ResetEvent(acceptEvent);
         OVERLAPPED ov{};
@@ -282,8 +253,15 @@ void PipeServer::acceptLoop(HANDLE firstPipe) {
         HANDLE clientPipe = listeningPipe;
         listeningPipe     = INVALID_HANDLE_VALUE;
 
-        // 接続成立直後（認証・スレッド生成前）に予備パイプを即補充し 0 本の瞬間ギャップを排除
-        replenishSparePipes();
+        // 接続成立直後（認証・スレッド生成前）に単一の予備パイプ nextPipe を 1 本だけ作成し、
+        // 待ち受け 0 本の瞬間ギャップを潰しつつ複数予備インスタンスの取り違えを防ぐ。
+        if (!stopping_.load(std::memory_order_acquire) && nextPipe == INVALID_HANDLE_VALUE) {
+            DWORD nextErr = ERROR_SUCCESS;
+            nextPipe = createPipeInstance(false, &nextErr);
+            if (nextPipe == INVALID_HANDLE_VALUE) {
+                log(2, "pipe_create_next_failed", "win32=" + std::to_string(nextErr));
+            }
+        }
 
         // I-3: 総数上限および PID 別接続上限を受付直後（スレッド生成前）に検証する
         ULONG rawClientPid = 0;
@@ -316,7 +294,9 @@ void PipeServer::acceptLoop(HANDLE firstPipe) {
     if (listeningPipe != INVALID_HANDLE_VALUE) {
         ::CloseHandle(listeningPipe);
     }
-    closeSparePipes();
+    if (nextPipe != INVALID_HANDLE_VALUE) {
+        ::CloseHandle(nextPipe);
+    }
     ::CloseHandle(acceptEvent);
     reapFinishedWorkers();
 }
