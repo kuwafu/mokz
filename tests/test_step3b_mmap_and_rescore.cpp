@@ -863,6 +863,92 @@ void testPackAHistoryUndoGcReseedAndAtomicTmp() {
     }
 }
 
+void testSession4Regressions() {
+    TempDirGuard tmp("session4");
+
+    // 1. MappedUserDict::probeGeneration() が破損 CRC / 範囲外オフセット / 過大サイズを拒否すること (1-1)
+    {
+        const fs::path goodPath = tmp.dir / "ud_valid.g7.bin";
+        const std::vector<mokz::UserDictEntry> entries = {
+            {"もくず", "Mokz", 1851u, 1851u, 2000},
+        };
+        std::string err;
+        EXPECT_TRUE(mokz::MappedUserDict::compileToFileAtomically(goodPath, entries, 7u, &err));
+
+        uint64_t gen = 0u;
+        EXPECT_TRUE(mokz::MappedUserDict::probeGeneration(goodPath, gen));
+        EXPECT_EQ(gen, uint64_t{7u});
+
+        std::ifstream ifs(goodPath, std::ios::binary);
+        std::string bytes((std::istreambuf_iterator<char>(ifs)),
+                          std::istreambuf_iterator<char>());
+        EXPECT_TRUE(bytes.size() > sizeof(mokz::UserDictBinHeader));
+
+        // 1-a. ペイロード 1 バイト反転（CRC 不一致）
+        {
+            const fs::path badCrcPath = tmp.dir / "ud_bad_crc.g7.bin";
+            std::string bad = bytes;
+            bad.back() = static_cast<char>(bad.back() ^ 0xFF);
+            std::ofstream ofs(badCrcPath, std::ios::binary);
+            ofs.write(bad.data(), static_cast<std::streamsize>(bad.size()));
+            ofs.close();
+            uint64_t badGen = 99u;
+            EXPECT_FALSE(mokz::MappedUserDict::probeGeneration(badCrcPath, badGen));
+        }
+
+        // 1-b. string_pool_off をファイル末尾超の範囲外へ改竄
+        {
+            const fs::path badOffPath = tmp.dir / "ud_bad_off.g7.bin";
+            std::string bad = bytes;
+            mokz::UserDictBinHeader hdr{};
+            std::memcpy(&hdr, bad.data(), sizeof(hdr));
+            hdr.string_pool_off = static_cast<uint64_t>(bad.size()) + 64ULL;
+            std::memcpy(bad.data(), &hdr, sizeof(hdr));
+            std::ofstream ofs(badOffPath, std::ios::binary);
+            ofs.write(bad.data(), static_cast<std::streamsize>(bad.size()));
+            ofs.close();
+            uint64_t badGen = 99u;
+            EXPECT_FALSE(mokz::MappedUserDict::probeGeneration(badOffPath, badGen));
+        }
+    }
+
+    // 2. 9〜15 文字（25〜47B）の読みが HistoryManager -> history.bin に学習され、
+    //    DecayHistory の 24B 上限は維持されること
+    {
+        const fs::path userDir = tmp.dir / "long_yomi_hist";
+        fs::create_directories(userDir);
+        mokz::HistoryManager hm;
+        hm.initFromDirectory(userDir);
+
+        // 10 文字 (30B): 24B 超かつ 47B 以下
+        const std::string longYomi = "あいうえおかきくけこ";
+        const std::string longWord = "十文字の長い表記";
+        EXPECT_TRUE(longYomi.size() == 30u);
+        EXPECT_FALSE(mokz::DecayHistory::isLearnableWord(longYomi, longWord));
+        EXPECT_TRUE(mokz::HistoryBin::isStorableKey(longYomi, longWord));
+
+        hm.recordCommit(longYomi, longWord);
+        const auto h1 = hm.lookupHistoryBin(longYomi, longWord);
+        EXPECT_TRUE(h1.found);
+        EXPECT_TRUE(h1.effectiveScore > 0.0f);
+        EXPECT_TRUE(hm.getDecayExact(longYomi).empty());
+        EXPECT_TRUE(hm.getCommitExact(longYomi).empty());
+
+        hm.recordUndo(longYomi, longWord);
+        const auto h2 = hm.lookupHistoryBin(longYomi, longWord);
+        EXPECT_TRUE(h2.found);
+        EXPECT_EQ(h2.undoCount, uint16_t{1u});
+        EXPECT_TRUE(h2.effectiveScore < h1.effectiveScore);
+
+        // 16 文字 (48B): history.bin 上限 47B を超えるため拒否されること
+        const std::string tooLongYomi = "あいうえおかきくけこさしすせそた";
+        EXPECT_TRUE(tooLongYomi.size() == 48u);
+        EXPECT_FALSE(mokz::HistoryBin::isStorableKey(tooLongYomi, "表記"));
+        hm.recordCommit(tooLongYomi, "表記");
+        EXPECT_FALSE(hm.lookupHistoryBin(tooLongYomi, "表記").found);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -874,6 +960,7 @@ int main() {
     testParentChildToggleTruthTableAndHotReload();
     testUnifiedRescoreRankingUndoAndToggles();
     testPackAHistoryUndoGcReseedAndAtomicTmp();
+    testSession4Regressions();
 
     if (gFailures != 0) {
         std::cerr << "FAILURES=" << gFailures << "\n";

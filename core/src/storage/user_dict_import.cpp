@@ -105,6 +105,11 @@ bool decodeCp932ToUtf8(std::string_view raw, std::string& outUtf8) {
     outUtf8.resize(static_cast<size_t>(u8Written));
     return true;
 #else
+    constexpr size_t kMaxOutputBytes = 32u * 1024u * 1024u; // 32 MiB 上限
+    if (raw.size() > kMaxOutputBytes) {
+        return false;
+    }
+
     iconv_t cd = ::iconv_open("UTF-8", "CP932");
     if (cd == reinterpret_cast<iconv_t>(-1)) {
         return false;
@@ -112,13 +117,31 @@ bool decodeCp932ToUtf8(std::string_view raw, std::string& outUtf8) {
 
     char*  inPtr  = const_cast<char*>(raw.data());
     size_t inLeft = raw.size();
-    outUtf8.resize(std::max<size_t>(64u, raw.size() * 2u));
+    const size_t initCap = (raw.size() > kMaxOutputBytes / 2u)
+                               ? kMaxOutputBytes
+                               : std::max<size_t>(64u, raw.size() * 2u);
+    outUtf8.resize(initCap);
     size_t outPos = 0u;
+
+    auto growBuffer = [&]() -> bool {
+        if (outUtf8.size() >= kMaxOutputBytes) {
+            return false;
+        }
+        const size_t nextSize = (outUtf8.size() > kMaxOutputBytes / 2u)
+                                    ? kMaxOutputBytes
+                                    : (outUtf8.size() * 2u);
+        if (nextSize <= outUtf8.size() || nextSize - outPos < 16u) {
+            return false;
+        }
+        outUtf8.resize(nextSize);
+        return true;
+    };
 
     bool ok = true;
     while (inLeft > 0u) {
-        if (outUtf8.size() - outPos < 16u) {
-            outUtf8.resize(outUtf8.size() * 2u);
+        if (outUtf8.size() - outPos < 16u && !growBuffer()) {
+            ok = false;
+            break;
         }
         char*  outPtr  = outUtf8.data() + outPos;
         size_t outLeft = outUtf8.size() - outPos;
@@ -126,7 +149,10 @@ bool decodeCp932ToUtf8(std::string_view raw, std::string& outUtf8) {
         outPos = static_cast<size_t>(outPtr - outUtf8.data());
         if (rc == static_cast<size_t>(-1)) {
             if (errno == E2BIG) {
-                outUtf8.resize(outUtf8.size() * 2u);
+                if (!growBuffer()) {
+                    ok = false;
+                    break;
+                }
                 continue;
             }
             ok = false;
@@ -135,8 +161,9 @@ bool decodeCp932ToUtf8(std::string_view raw, std::string& outUtf8) {
     }
     if (ok) {
         while (true) {
-            if (outUtf8.size() - outPos < 16u) {
-                outUtf8.resize(outUtf8.size() * 2u);
+            if (outUtf8.size() - outPos < 16u && !growBuffer()) {
+                ok = false;
+                break;
             }
             char*  outPtr  = outUtf8.data() + outPos;
             size_t outLeft = outUtf8.size() - outPos;
@@ -144,7 +171,10 @@ bool decodeCp932ToUtf8(std::string_view raw, std::string& outUtf8) {
             outPos = static_cast<size_t>(outPtr - outUtf8.data());
             if (rc == static_cast<size_t>(-1)) {
                 if (errno == E2BIG) {
-                    outUtf8.resize(outUtf8.size() * 2u);
+                    if (!growBuffer()) {
+                        ok = false;
+                        break;
+                    }
                     continue;
                 }
                 ok = false;

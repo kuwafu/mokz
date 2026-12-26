@@ -191,16 +191,54 @@ bool MappedUserDict::compileToFileAtomically(const std::filesystem::path& dstPat
     }
 }
 
+bool validateUserDictHeaderAndPayload(const uint8_t* base,
+                                      size_t total,
+                                      UserDictBinHeader& outHdr) noexcept {
+    if (base == nullptr || total < sizeof(UserDictBinHeader) ||
+        total > MappedUserDict::kMaxFileBytes) {
+        return false;
+    }
+
+    std::memcpy(&outHdr, base, sizeof(outHdr));
+    if (std::memcmp(outHdr.magic, MappedUserDict::kMagic, sizeof(MappedUserDict::kMagic)) != 0 ||
+        outHdr.version != MappedUserDict::kFormatVer) {
+        return false;
+    }
+    if ((outHdr.reading_table_off & 63ULL) != 0ULL ||
+        (outHdr.entry_table_off & 63ULL) != 0ULL ||
+        (outHdr.string_pool_off & 63ULL) != 0ULL ||
+        outHdr.reading_table_off < sizeof(UserDictBinHeader)) {
+        return false;
+    }
+
+    uint64_t readingBytes = 0u;
+    uint64_t entryBytes   = 0u;
+    if (!safeMulU64(outHdr.reading_count, sizeof(ReadingBucket), readingBytes) ||
+        !safeMulU64(outHdr.entry_count, sizeof(UserDictBinEntry), entryBytes) ||
+        !inBoundsU64(outHdr.reading_table_off, readingBytes, total) ||
+        !inBoundsU64(outHdr.entry_table_off, entryBytes, total) ||
+        !inBoundsU64(outHdr.string_pool_off, outHdr.string_pool_size, total) ||
+        outHdr.reading_table_off + readingBytes > outHdr.entry_table_off ||
+        outHdr.entry_table_off + entryBytes > outHdr.string_pool_off) {
+        return false;
+    }
+
+    const uint32_t actualCrc = storage::computeCrc32c(
+        base + outHdr.reading_table_off,
+        static_cast<size_t>(total - outHdr.reading_table_off));
+    return actualCrc == outHdr.payload_crc32c;
+}
+
 bool MappedUserDict::probeGeneration(const std::filesystem::path& path,
                                      uint64_t& outGeneration) noexcept {
     outGeneration = 0u;
     platform::MappedFile probe;
-    if (!probe.open(path, false) || probe.size() < sizeof(UserDictBinHeader) || probe.data() == nullptr) {
+    if (!probe.open(path, false)) {
         return false;
     }
     UserDictBinHeader hdr{};
-    std::memcpy(&hdr, probe.data(), sizeof(hdr));
-    if (std::memcmp(hdr.magic, kMagic, sizeof(kMagic)) != 0 || hdr.version != kFormatVer) {
+    if (!validateUserDictHeaderAndPayload(
+            static_cast<const uint8_t*>(probe.data()), probe.size(), hdr)) {
         return false;
     }
     outGeneration = hdr.generation;
@@ -215,40 +253,12 @@ std::shared_ptr<const MappedUserDict> MappedUserDict::open(const std::filesystem
         }
         const size_t total = obj->file_.size();
         const auto* base = static_cast<const uint8_t*>(obj->file_.data());
-        if (base == nullptr || total < sizeof(UserDictBinHeader) || total > kMaxFileBytes) {
+        UserDictBinHeader validatedHdr{};
+        if (!validateUserDictHeaderAndPayload(base, total, validatedHdr)) {
             return nullptr;
         }
 
         const auto* hdr = reinterpret_cast<const UserDictBinHeader*>(base);
-        if (std::memcmp(hdr->magic, kMagic, sizeof(kMagic)) != 0 ||
-            hdr->version != kFormatVer) {
-            return nullptr;
-        }
-        if ((hdr->reading_table_off & 63ULL) != 0ULL ||
-            (hdr->entry_table_off & 63ULL) != 0ULL ||
-            (hdr->string_pool_off & 63ULL) != 0ULL ||
-            hdr->reading_table_off < sizeof(UserDictBinHeader)) {
-            return nullptr;
-        }
-
-        uint64_t readingBytes = 0u;
-        uint64_t entryBytes   = 0u;
-        if (!safeMulU64(hdr->reading_count, sizeof(ReadingBucket), readingBytes) ||
-            !safeMulU64(hdr->entry_count, sizeof(UserDictBinEntry), entryBytes) ||
-            !inBoundsU64(hdr->reading_table_off, readingBytes, total) ||
-            !inBoundsU64(hdr->entry_table_off, entryBytes, total) ||
-            !inBoundsU64(hdr->string_pool_off, hdr->string_pool_size, total) ||
-            hdr->reading_table_off + readingBytes > hdr->entry_table_off ||
-            hdr->entry_table_off + entryBytes > hdr->string_pool_off) {
-            return nullptr;
-        }
-
-        const uint32_t actualCrc = storage::computeCrc32c(
-            base + hdr->reading_table_off,
-            static_cast<size_t>(total - hdr->reading_table_off));
-        if (actualCrc != hdr->payload_crc32c) {
-            return nullptr;
-        }
 
         obj->header_     = hdr;
         obj->readings_   = reinterpret_cast<const ReadingBucket*>(base + hdr->reading_table_off);

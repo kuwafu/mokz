@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -57,16 +58,26 @@ using PfnGetDpiForSystem = UINT(WINAPI*)();
 using PfnSysParamsForDpi = BOOL(WINAPI*)(UINT, UINT, PVOID, UINT, UINT);
 
 std::wstring utf8ToWide(std::string_view utf8) {
-    if (utf8.empty()) return {};
-    const int needed = ::MultiByteToWideChar(
-        CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    return mokz::ipc::utf8ToWide(utf8);
+}
+
+// std::error_code::message() など Windows ロケール（CP_ACP）文字列を含み得る診断表示用。
+// まず厳格な UTF-8 変換を試み、不正バイト列で空文字になった場合のみ INT_MAX ガード付き CP_ACP へフォールバックする。
+std::wstring diagnosticToWide(std::string_view text) {
+    if (text.empty()) return {};
+    std::wstring wide = mokz::ipc::utf8ToWide(text);
+    if (!wide.empty()) return wide;
+    if (text.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
+        return {};
+    }
+    const int srcLen = static_cast<int>(text.size());
+    const int needed = ::MultiByteToWideChar(CP_ACP, 0, text.data(), srcLen, nullptr, 0);
     if (needed <= 0) return {};
-    std::wstring out(static_cast<std::size_t>(needed), L'\0');
-    const int written = ::MultiByteToWideChar(
-        CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), needed);
+    wide.resize(static_cast<std::size_t>(needed), L'\0');
+    const int written = ::MultiByteToWideChar(CP_ACP, 0, text.data(), srcLen, wide.data(), needed);
     if (written <= 0) return {};
-    out.resize(static_cast<std::size_t>(written));
-    return out;
+    wide.resize(static_cast<std::size_t>(written));
+    return wide;
 }
 
 int queryWindowDpi(HWND hwnd) noexcept {
@@ -291,7 +302,7 @@ bool ensureDirectoryExists(HWND hwnd, const std::filesystem::path& dir) {
         msg += dir.wstring();
         if (ec) {
             msg += L"\n";
-            msg += utf8ToWide(ec.message());
+            msg += diagnosticToWide(ec.message());
         }
         ::MessageBoxW(hwnd, msg.c_str(), kAppTitle, MB_OK | MB_ICONWARNING);
         return false;
@@ -635,7 +646,7 @@ bool saveSettings(HWND hwnd, const SettingsState& st) {
     std::string writeError;
     if (!mokz::updateConfigFileAtomically(st.configPath, patch, &writeError)) {
         std::wstring msg = L"設定の保存に失敗しました。\n";
-        msg += utf8ToWide(writeError);
+        msg += diagnosticToWide(writeError);
         ::MessageBoxW(hwnd, msg.c_str(), kAppTitle, MB_OK | MB_ICONERROR);
         return false;
     }

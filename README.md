@@ -33,7 +33,7 @@ LLM による文章生成は行わず、**候補の生成**と**並び替え**�
   - `kenlm.binary`（`kenlm_200k_clean.trie.bin` / `46,689,350 B`、query-only KenLM を既定 `ON` で同梱）・`reranker_v2.bin`（87 木 / `178,560 B`）
   - `kwdlc_clean_all`（15,795 文・空履歴/空ユーザー辞書）: Top-1 exact `36.14%`（`5,708`）/ Top-1 norm `40.77%`（`6,440`）/ Miss@16 `8,297`、mean `0.520 ms`（p50 `0.492 ms` / p95 `0.958 ms`）
 - **Windows IPC**: `mokz_tsf_x64.dll` / `mokz_tsf_x86.dll` と `mokz_server.exe` を Named Pipe IPC v4 で分離。
-- **非公開の詳細トグル（`config.ini` / `mokz config`）**: 親トグル `user_dict` / `learning` 配下に `user_dict_rescore` / `learning_rescore`（既定 `true`）を備え、再算出のみ個別に無効化できます（例: `mokz config --user-dict-rescore off` / `mokz config --learning-rescore off`。親が `false` の場合は全遮断、Win32 設定 UI には非表示）。
+- **詳細トグル（`config.ini` / `mokz config` / 各設定 UI）**: 親トグル `user_dict` / `learning` 配下に `user_dict_rescore` / `learning_rescore`（既定 `true`）を備え、再算出のみ個別に無効化できます（例: `mokz config --user-dict-rescore off` / `mokz config --learning-rescore off`。`mokz_settings.exe`・`configure.ps1`・`fcitx5-configtool` からも変更可能、親が `false` の場合は全遮断。`user_dict_rescore = false` でも Stage 1 候補注入は維持されます）。
 
 </details>
 

@@ -735,7 +735,7 @@ MOKZ_TEST(Issue26And27_SyntheticNoUnrequestedMiddleDotAndSurnameBalance) {
         uint16_t    rpos;
         int16_t     cost;
     };
-    const std::vector<Entry> entries = {
+    std::vector<Entry> entries = {
         // Issue #26: 実辞書と同構造の未入力「・」混入エントリ vs 自然な分解
         {"なんなんだ", "なん・なんだ", 1920, 1920, 9329},
         {"なん",       "何",          1906, 1906, 4192},
@@ -772,6 +772,16 @@ MOKZ_TEST(Issue26And27_SyntheticNoUnrequestedMiddleDotAndSurnameBalance) {
         {"うえ",       "植え",         701,  701, 4800},
         {"た",         "た",           142,  142, 1583},
     };
+    // Session 4: topN > 16 回帰テスト用（同一読みに 20 候補）
+    for (int i = 0; i < 20; ++i) {
+        entries.push_back(Entry{
+            "こうほ",
+            "候補" + std::to_string(i),
+            1851,
+            1851,
+            static_cast<int16_t>(3000 + i * 100),
+        });
+    }
 
     marisa::Keyset ks;
     std::map<std::string, std::vector<Entry>> grouped;
@@ -974,6 +984,30 @@ MOKZ_TEST(Issue26And27_SyntheticNoUnrequestedMiddleDotAndSurnameBalance) {
         std::vector<std::string> satouRanked;
         mokz::ViterbiEngine::rankTopCandidates(rt, ws, "さとう", 8, satouRanked);
         EXPECT_TRUE(findIndex(satouRanked, "佐藤") >= 0);
+
+        // Session 4: topN > 16 でも RerankerV2 経路が維持され（GruV1 へ暗黙降格せず）、
+        // 先頭 16 件の順序が topN == 16 と一致し、17 件目以降も重複・欠落なく並ぶこと
+        if (backend == mokz::RerankerBackend::CnnGbdtV2) {
+            std::vector<std::string> top16, top24;
+            mokz::ViterbiEngine::rankTopCandidates(rt, ws, "こうほ", 16, top16);
+            mokz::ViterbiEngine::rankTopCandidates(rt, ws, "こうほ", 24, top24);
+            EXPECT_EQ(top16.size(), size_t{16});
+            EXPECT_EQ(top24.size(), size_t{20});
+            for (size_t i = 0; i < 16u; ++i) {
+                EXPECT_EQ(top24[i], top16[i]);
+            }
+            std::vector<bool> seen(20, false);
+            for (const auto& c : top24) {
+                EXPECT_TRUE(c.rfind("候補", 0) == 0);
+                const int idx = std::stoi(c.substr(std::string("候補").size()));
+                EXPECT_TRUE(idx >= 0 && idx < 20);
+                EXPECT_FALSE(seen[static_cast<size_t>(idx)]);
+                seen[static_cast<size_t>(idx)] = true;
+            }
+            for (size_t i = 0; i < 20u; ++i) {
+                EXPECT_TRUE(seen[i]);
+            }
+        }
 
         // 3. Issue #27: 純粋な人名読み・人名文脈（さん / 下の名）では人名・名字が 1 位に出現すること
         EXPECT_EQ(convertYomi(backend, "たなか"), std::string("田中"));

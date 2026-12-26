@@ -116,6 +116,9 @@ public:
     void appendLeftContextForTest(std::string_view utf8) noexcept {
         leftContext_.appendCommitted(utf8, &runtime_.stage1());
     }
+    const std::string& rawInputForTest() const noexcept {
+        return rawInput_;
+    }
     SessionOutput snapshot(bool consumed = false, std::string committedText = {}) const;
 
 private:
@@ -408,7 +411,7 @@ private:
     std::vector<ViterbiSegment> segmentCurrentPreedit();
     void flushPendingAtCursor();
     void insertConfirmedAtCursor(std::string_view s);
-    void insertUnitsAtCursor(const std::vector<RomajiConverter::EmittedUnit>& units,
+    bool insertUnitsAtCursor(const std::vector<RomajiConverter::EmittedUnit>& units,
                              uint8_t extraFlags = FLAG_NONE);
     void insertExplicitAsciiAtCursor(char c);
     bool tryPromotePrecedingAsciiPunctuation(char nextAscii);

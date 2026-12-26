@@ -330,6 +330,10 @@ STDMETHODIMP CTextService::Deactivate() {
             warmupCtx_->cancelled.store(true, std::memory_order_release);
             warmupRunning = warmupCtx_->inFlight.load(std::memory_order_acquire);
         }
+        // ウォームアップスレッドが inFlight 中のとき pipeClient_ へ同時アクセスしないよう
+        // ここでの destroySession() / disconnect() をスキップする。
+        // WarmupContext は shared_ptr 共有により安全に寿命管理され、pipeClient_ の最終破棄で
+        // パイプが閉じられるため、孤立セッションは切断検知または TTL でサーバー側が回収する。
         if (pipeClient_ && !warmupRunning) {
             flushPendingServerCancel();
             if (sessionId_ != 0 && pipeClient_->isConnected()) {

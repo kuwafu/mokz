@@ -165,12 +165,20 @@ public:
     HistoryBin& historyBin() noexcept { return historyBin_; }
 
     void recordCommit(const std::string& yomi, const std::string& word) {
-        if (!DecayHistory::isLearnableWord(yomi, word)) return;
+        const bool decayLearnable = DecayHistory::isLearnableWord(yomi, word);
+        const bool binStorable    = HistoryBin::isStorableKey(yomi, word);
+        if (!decayLearnable && !binStorable) return;
 
         std::unique_lock lock(mutex_);
         if (!learningEnabled_) return;
+        if (binStorable) {
+            (void)historyBin_.recordCommit(yomi, word);
+        }
+        // DecayHistory / user_history.dat は既存の 24B（読み 8 文字）上限とフォーマット互換を維持する。
+        // 25〜47B（約 9〜15 文字）の読みは HistoryBin 側のみで学習する。
+        if (!decayLearnable) return;
+
         decayHistory_.recordCommit(yomi, word);
-        (void)historyBin_.recordCommit(yomi, word);
 
         auto it = std::find_if(commitHistory_.begin(), commitHistory_.end(),
             [&](const std::pair<std::string, std::string>& entry) {

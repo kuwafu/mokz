@@ -74,9 +74,10 @@ public:
     static inline void applyRerankerV2NodePenalties(
         const hp_ime::Stage1Workspace& s1ws,
         std::vector<float>& scores,
-        const hp_ime::NodeScoringConfig& scoringCfg) noexcept
+        const hp_ime::NodeScoringConfig& scoringCfg,
+        size_t scoredCount = hp_ime::kMaxRankCandidates) noexcept
     {
-        const size_t penLimit = std::min(scores.size(), hp_ime::kMaxRankCandidates);
+        const size_t penLimit = std::min({scores.size(), hp_ime::kMaxRankCandidates, scoredCount});
         const float yomiChars = (s1ws.cand_feature_count > 0u)
                                     ? s1ws.cand_features[0].v[hp_ime::S1F_YOMI_CHARS]
                                     : 0.0f;
@@ -416,12 +417,31 @@ public:
         std::iota(order.begin(), order.end(), 0);
 
         const auto& scoringCfg = hp_ime::kDefaultNodeScoringConfig;
-        if (runtime.activeRerankerBackend() == RerankerBackend::CnnGbdtV2 &&
-            ws.stage1().cand_feature_count >= cands.size()) {
+        const size_t v2ScoredCount =
+            (runtime.activeRerankerBackend() == RerankerBackend::CnnGbdtV2 &&
+             ws.stage1().cand_feature_count > 0u)
+                ? std::min(cands.size(),
+                           std::min(ws.stage1().cand_feature_count, hp_ime::kMaxRankCandidates))
+                : 0u;
+        if (v2ScoredCount > 0u) {
+            // topN > 16 でも GruV1 へ暗黙降格せず、先頭 v2ScoredCount 件（最大 16 件）を
+            // RerankerV2 で採点し、17 件目以降は Stage 1 コスト順で後続配置する。
             runtime.rerankerV2().scoreCandidates(
                 ws.reranker().v2, cands, ws.stage1().cand_features,
-                ws.stage1().cand_feature_count, leftCtx, scores.data());
-            applyRerankerV2NodePenalties(ws.stage1(), scores, scoringCfg);
+                v2ScoredCount, leftCtx, scores.data());
+            applyRerankerV2NodePenalties(ws.stage1(), scores, scoringCfg, v2ScoredCount);
+            applyUnifiedLogOddsRescore(runtime, yomi, cands, &segLists, scores);
+            const auto headEnd = order.begin() + static_cast<std::ptrdiff_t>(v2ScoredCount);
+            std::stable_sort(order.begin(), headEnd, [&](size_t a, size_t b) {
+                return scores[a] > scores[b];
+            });
+            if (v2ScoredCount < cands.size()) {
+                std::stable_sort(headEnd, order.end(), [&](size_t a, size_t b) {
+                    const int32_t ca = (a < costs.size()) ? costs[a] : INF_COST;
+                    const int32_t cb = (b < costs.size()) ? costs[b] : INF_COST;
+                    return ca < cb;
+                });
+            }
         } else {
             size_t evalNodes = 0;
             runtime.reranker().scoreCandidatesTrie(ws.reranker(), cands, scores.data(), evalNodes);
@@ -432,11 +452,11 @@ public:
                     saturateCombineGruCost(i < costs.size() ? costs[i] : 0, scores[i], gruWeight);
                 scores[i] = sanitizeRankScore(-static_cast<float>(combined) * scale);
             }
+            applyUnifiedLogOddsRescore(runtime, yomi, cands, &segLists, scores);
+            std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                return scores[a] > scores[b];
+            });
         }
-        applyUnifiedLogOddsRescore(runtime, yomi, cands, &segLists, scores);
-        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-            return scores[a] > scores[b];
-        });
 
         std::unordered_set<std::string> seen;
         seen.reserve(topN * 2);

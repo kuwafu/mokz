@@ -612,11 +612,13 @@ bool verifyConnectedPipeServer(HANDLE pipeHandle,
     UniqueHandle serverToken;
     if (!::OpenProcessToken(serverProc.get(), TOKEN_QUERY, serverToken.put())) {
         const DWORD tokErr = ::GetLastError();
-        // AppContainer / Low IL -> Medium+ IL、または Medium IL -> High IL 昇格サーバーでは
-        // OpenProcessToken が ERROR_ACCESS_DENIED を返し得る。Low IL / AppContainer 偽サーバーは
-        // ステップ 1 で既に拒否済みかつ Medium+ IL から TOKEN_QUERY 可能なため、
-        // ステップ 1 通過後の ERROR_ACCESS_DENIED は上位 IL サーバーへの正規接続として許可する。
-        if (tokErr == ERROR_ACCESS_DENIED) {
+        // ステップ 1 で同一ユーザー SID + Medium IL 以上は既に検証済み。
+        // AppContainer / Low IL -> Medium+ IL、および Medium IL -> High IL 昇格サーバーでは
+        // Windows 仕様により OpenProcessToken が ERROR_ACCESS_DENIED を返し得るため、
+        // クライアント IL が High 未満（AppContainer / Low / Medium）の場合のみ許可する。
+        const bool clientBelowHigh =
+            clientIsLowOrAc || clientIdentity.integrityRid < SECURITY_MANDATORY_HIGH_RID;
+        if (tokErr == ERROR_ACCESS_DENIED && clientBelowHigh) {
             if (outInfo) *outInfo = info;
             return true;
         }

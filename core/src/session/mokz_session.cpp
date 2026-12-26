@@ -627,18 +627,19 @@ void MokzSession::insertConfirmedAtCursor(std::string_view s) {
     charPos_ = std::clamp(charPos_, 0, totalChars);
 }
 
-void MokzSession::insertUnitsAtCursor(const std::vector<RomajiConverter::EmittedUnit>& units,
+bool MokzSession::insertUnitsAtCursor(const std::vector<RomajiConverter::EmittedUnit>& units,
                                       uint8_t extraFlags) {
-    if (units.empty()) return;
+    if (units.empty()) return false;
     std::string combinedKana;
     for (const auto& u : units) {
         combinedKana += u.kana;
     }
-    if (combinedKana.empty()) return;
+    if (combinedKana.empty()) return false;
     const size_t addChars = KanaUtils::countUtf8Chars(combinedKana);
-    if (!canAppendToPreedit(currentPreedit_, combinedKana.size(), addChars)) return;
+    if (!canAppendToPreedit(currentPreedit_, combinedKana.size(), addChars)) return false;
     dualBuffer_.insertUnitsAt(charPos_, units, extraFlags);
     insertConfirmedAtCursor(combinedKana);
+    return true;
 }
 
 void MokzSession::insertExplicitAsciiAtCursor(char c) {
@@ -3274,9 +3275,10 @@ SessionOutput MokzSession::handleInputtingKey(const KeyEvent& ev, const Resolved
             const IntentEvaluation curIntent = evaluateCurrentIntent();
             if (curIntent.intent == InputIntent::LikelyEnglish) {
                 flushPendingAtCursor();
-                appendRawInputBounded(rawInput_, ev.ascii);
                 const std::string sym(1, ev.ascii);
-                insertUnitsAtCursor({{sym, sym, false}}, FLAG_NONE);
+                if (insertUnitsAtCursor({{sym, sym, false}}, FLAG_NONE)) {
+                    appendRawInputBounded(rawInput_, ev.ascii);
+                }
                 state_ = (!currentPreedit_.empty() || !romajiConverter_.pending().empty())
                              ? SessionState::ALPHA
                              : SessionState::IDLE;
@@ -3284,10 +3286,17 @@ SessionOutput MokzSession::handleInputtingKey(const KeyEvent& ev, const Resolved
                 return snapshot(true);
             }
         }
-        appendRawInputBounded(rawInput_, ev.ascii);
+        const RomajiConverter prevRomaji = romajiConverter_;
         auto res = romajiConverter_.feedWithUnits(ev.ascii);
         if (!res.units.empty()) {
-            insertUnitsAtCursor(res.units);
+            if (insertUnitsAtCursor(res.units)) {
+                appendRawInputBounded(rawInput_, ev.ascii);
+            } else {
+                // 上限超過でかなが破棄された場合、rawInput_ と pending を進めず整合を保つ
+                romajiConverter_ = prevRomaji;
+            }
+        } else {
+            appendRawInputBounded(rawInput_, ev.ascii);
         }
         state_ = (!currentPreedit_.empty() || !romajiConverter_.pending().empty())
                      ? SessionState::ALPHA

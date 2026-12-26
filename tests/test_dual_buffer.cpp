@@ -423,4 +423,32 @@ MOKZ_TEST(I4PreeditUpperBoundProtection) {
     assertBufferInvariants(session.dualBufferView(), session.currentPreedit());
 }
 
+MOKZ_TEST(Session4InsertCharCapNoRawDrift) {
+    mokz::EngineRuntime rt;
+    initCleanRuntime(rt, "mokz_test_insert_cap_raw_drift");
+    mokz::MokzSession session(rt);
+
+    // バイト上限の 3B 手前まで 'a' ("あ" 3B) で埋める
+    const size_t fillChars = (mokz::kMaxPreeditBytes / 3u) - 1u;
+    for (size_t i = 0; i < fillChars; ++i) {
+        sendKeyChecked(session, makeAsciiKey('a'));
+    }
+    const std::string preBefore = session.currentPreedit();
+    const std::string rawBefore = session.rawInputForTest();
+    EXPECT_EQ(preBefore.size(), fillChars * 3u);
+    EXPECT_EQ(rawBefore.size(), fillChars);
+
+    // "kya" -> "きゃ" (6B) は残り 3B しかないため insertUnitsAtCursor が拒否される。
+    // 'a' 確定時に rawInput_ だけ進まず、pending が残っても currentPreedit_ と整合すること。
+    sendKeyChecked(session, makeAsciiKey('k'));
+    sendKeyChecked(session, makeAsciiKey('y'));
+    const std::string rawAfterKy = session.rawInputForTest();
+    EXPECT_EQ(rawAfterKy.size(), rawBefore.size() + 2u);
+
+    sendKeyChecked(session, makeAsciiKey('a'));
+    EXPECT_EQ(session.currentPreedit(), preBefore);
+    EXPECT_EQ(session.rawInputForTest(), rawAfterKy);
+    assertBufferInvariants(session.dualBufferView(), session.currentPreedit());
+}
+
 MOKZ_TEST_MAIN()

@@ -21,7 +21,9 @@
 - **Windows**: `%LOCALAPPDATA%\Mokz\config.ini`
 - **Linux**: `${XDG_CONFIG_HOME:-$HOME/.config}/mokz/config.ini`
 - 辞書ファイル・学習履歴は既存のデータディレクトリ（Windows: `%LOCALAPPDATA%\Mokz\`、Linux: `$HOME/.local/share/fcitx5/mokz`）に配置し、`config.ini` とは関心を分離する。
-- **学習履歴ファイル名**: データディレクトリ直下の `user_history.dat` / `user_history.dat.decay`（`core/include/mokz/storage/history_manager.hpp`）。
+- **学習履歴ファイル名**: データディレクトリ直下の `history.bin`（`MKZHIST1`、128 B 固定長ハッシュ RW `mmap`・`seqlock` 読取・破損時退避復旧）および互換・移行用の `user_history.dat` / `user_history.dat.decay`（`core/include/mokz/storage/history_manager.hpp`・`core/include/mokz/storage/history_bin.hpp`）。
+- **ユーザー辞書バイナリ**: `user_dict.tsv` から世代ファイル方式でコンパイルされる `user_dict.g*.bin`（`MKZUDIC1`、RO `mmap`・CRC32C 検証付き）。
+- **詳細リスコア制御**: `config.ini` の `user_dict_rescore` / `learning_rescore`（既定 `true`）で統一対数オッズ再計算（Stage 2 後段 `S = S_base + Δ_user + Δ_hist`）を個別に切替可能。親トグル `user_dict` / `learning` が `false` の場合は全遮断。
 - **環境変数オーバーライド**:
   - `MOKZ_CONFIG_PATH`: `config.ini` のパスを最優先で上書きする（`core/src/config/mokz_config.cpp`・`frontends/windows/server/src/win_main.cpp`）。
   - `MOKZ_DATA_DIR`: 辞書・言語モデルディレクトリの探索先を上書きする（Fcitx5・IBus・Windows `mokz_server.exe`）。Windows `mokz_server.exe` では `--data-dir` の次点。
@@ -30,9 +32,11 @@
 ### 1.1.1 手動ユーザー辞書仕様（`user_dict.tsv`）
 - 配置先: 各 OS のユーザーデータディレクトリ直下の `user_dict.tsv`（Windows: `%LOCALAPPDATA%\Mokz\user_dict.tsv`、Linux: `$HOME/.local/share/fcitx5/mokz/user_dict.tsv`）。
 - 形式: **UTF-8（BOM 任意）**、タブ区切り `読み\t表記\t品詞`（`#` コメント行と空行は無視）。
-- 上限（`core/src/storage/user_dict.cpp` / `core/include/mokz/storage/user_dict.hpp`）:
+- **取り込み（`user_dict_import`）**: 設定 UI への D&D / ファイル選択および CLI `mokz dict import` に対応。UTF-8 に加え **CP932（Shift_JIS）** を自動変換し、最大 **10 MiB** まで読込可能。`#` に加え `!` 行もコメントとして無視し、4 列目以降は無視、未知品詞は `"名詞"` へ変換する。各フィールドは最大 **128 文字**、C0/C1 制御文字・不正 UTF-8 は無効行としてスキップする。
+- **上限（`core/src/storage/user_dict.cpp` / `core/include/mokz/storage/user_dict.hpp`）**:
   - ファイルサイズ上限: **2 MiB**（`kMaxFileBytes = 2u * 1024u * 1024u`）。超過時はファイル全体を読み込まずスキップし警告を出す。
   - エントリ件数上限: **20,000 件**（`kMaxEntries = 20000u`）。上限到達時点で読み込みを打ち切り警告を出す。
+- **`user_dict_rescore = false` 時の挙動**: Stage 2 後段の対数オッズ再計算加算（`Δ_user`）のみ無効化する。`user_dict = true` のままのため、Stage 1 の候補注入（Recall 確保）は継続する（完全遮断する場合は `user_dict = false`）。
 - スキップ・警告対象（1 行警告を出して継続）:
   - 非通常ファイル / シンボリックリンク、サイズ検査・オープン・読込失敗
   - NUL バイトを含む行、不正 UTF-8 を含む行
@@ -107,6 +111,7 @@
 - **Windows（TSF）**:
   - 設定 UI の正本は別プロセスの軽量 Win32 GUI `mokz_settings.exe`（スタートメニュー「Mokz 設定」・通知領域の `mokz_server.exe` アイコンから起動、TSF DLL 非同梱）。
   - 初回ウィザード・互換用途として `packaging/windows/configure.ps1` / `configure.bat`（`PowerShell + WinForms`、`install.ps1 -NoWizard` 対応）も同梱する。
+  - サーバー自動起動はタスクスケジューラ（`\MokzServer`、`RunLevel=Limited`、`MultipleInstances=Parallel`）を既定とし、制限環境等で登録に失敗した場合のみ `HKLM\...\Run\MokzServer` へフォールバックする（配置先の非管理者書込可 ACL / リパースポイント検知時は登録拒否）。
 
 ## 3. 状態機械仕様（`MokzSession`）
 
@@ -166,7 +171,8 @@
 - 確定後に別入力・カーソル移動・フォーカス喪失・リセット・部分確定が来た場合は即座に `lastCommit` を破棄する。
 - `IDLE` かつ `lastCommit` 有効時の `Ctrl+BackSpace` で、周囲削除要求（`UndoCommitRequest`: `utf8Chars` / `utf16Units` / `expectedText`）と復元状態（`α` / `β`）を返す。`lastCommit` 無効時は `consumed = false` でアプリへ貫通する。
 - **誤爆防止**: Windows TSF は `TS_SD_READONLY`・非空選択・`ShiftStart(-utf16Units)` 後の完全一致を確認。Fcitx5 / IBus は SurroundingText 対応・選択なし・直前文字列完全一致を確認。不一致・非対応時は絶対に削除せずセッションをリセットして終了する。
-- 学習履歴ロールバックは `HistoryManager` / `DecayHistory` に単発ロールバック API がないため、テキスト復元のみとする。
+- 学習履歴ロールバックは `HistoryManager::recordUndo()` 経由で `historyBin_.recordUndo()` ＋ `decayHistory_.recordUndo()`（および `score <= 0` / `Removed` 時の `commitHistory_` 除去）を実装済み。
+- `history.bin` への記録は `HistoryBin::isStorableKey()`（読み・表記とも最大 47 B）で判定し、`DecayHistory` / `user_history.dat` 側は既存フォーマット互換の `MAX_WORD_YOMI_BYTES = 24`（読み 8 文字）上限を維持する。
 
 ## 4. コマンド一覧
 
@@ -193,7 +199,7 @@
 | `SegmentFocusLeft` / `Right` / `First` / `Last` | 文節移動（Bモード時の`Right`は3.4） | 条件付 | `β` / `γ` |
 | `SegmentWidthShrink` / `Expand` | 文節区切りを±1文字伸縮し再変換 | – | `β` / `γ`維持 |
 | `ConvertTo*` | F6〜F10文字種変換 | – | `β` |
-| `Revert` / `Undo` | 直前学習取消 / 確定取消（予約・no-op可） | – | `IDLE` |
+| `Revert` / `Undo` | 直前学習取消 / 確定取消（§3.5 で `recordUndo()` 連動済み） | – | `IDLE` |
 | `IMEOff` / `IMEOn` | IME有効 / 無効切替 | – | `IDLE` / `OFF` |
 
 ## 5. キーマップテーブル
