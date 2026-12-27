@@ -749,28 +749,51 @@ ConfigLoadResult loadConfigFile(const std::filesystem::path& path) {
 
 bool writeTextFileAtomically(const std::filesystem::path& targetPath,
                              std::string_view content,
-                             std::string* outError) noexcept {
+                             std::string* outError,
+                             AtomicWriteParentPolicy parentPolicy) noexcept {
     if (targetPath.empty()) {
-        setError(outError, "config path is empty");
+        setError(outError, "target file path is empty");
         return false;
     }
 
     try {
         const std::filesystem::path parent = targetPath.parent_path();
         if (!parent.empty()) {
+            if (parentPolicy == AtomicWriteParentPolicy::EnsurePrivateDirectory) {
 #if defined(_WIN32)
-            if (!platform::ensurePrivateDirectory(parent)) {
-                setError(outError, "failed to create private config directory");
-                return false;
-            }
+                if (!platform::ensurePrivateDirectory(parent)) {
+                    setError(outError, "failed to create private config directory");
+                    return false;
+                }
 #else
-            std::error_code ec;
-            std::filesystem::create_directories(parent, ec);
-            if (ec) {
-                setError(outError, "failed to create config directory: " + ec.message());
-                return false;
-            }
+                std::error_code ec;
+                std::filesystem::create_directories(parent, ec);
+                if (ec) {
+                    setError(outError, "failed to create config directory: " + ec.message());
+                    return false;
+                }
 #endif
+            } else {
+                // ユーザー指定の任意出力先では既存親ディレクトリの DACL / 権限を一切変更しない
+                std::error_code ec;
+                const bool parentExists = std::filesystem::exists(parent, ec);
+                if (ec) {
+                    setError(outError, "failed to inspect destination parent directory: " + ec.message());
+                    return false;
+                }
+                if (parentExists) {
+                    if (!std::filesystem::is_directory(parent, ec) || ec) {
+                        setError(outError, "destination parent path is not a directory");
+                        return false;
+                    }
+                } else {
+                    std::filesystem::create_directories(parent, ec);
+                    if (ec) {
+                        setError(outError, "failed to create destination directory: " + ec.message());
+                        return false;
+                    }
+                }
+            }
         }
 
 #if defined(_WIN32)

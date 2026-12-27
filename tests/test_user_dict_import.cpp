@@ -1,5 +1,7 @@
 #include "test_framework.hpp"
 
+#include "mokz/config/mokz_config.hpp"
+#include "mokz/platform/storage_paths.hpp"
 #include "mokz/storage/user_dict.hpp"
 #include "mokz/storage/user_dict_import.hpp"
 
@@ -12,8 +14,19 @@
 #include <thread>
 #include <vector>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
+#else
 #include <iconv.h>
+#include <sys/stat.h>
 #endif
 
 namespace {
@@ -68,6 +81,61 @@ size_t countTempFiles(const std::filesystem::path& dir) {
     }
     return count;
 }
+
+#if defined(_WIN32)
+bool queryWin32DirDacl(const std::filesystem::path& dir,
+                       bool& outProtected,
+                       std::wstring& outSddl) {
+    outProtected = false;
+    outSddl.clear();
+
+    std::wstring pathBuf = dir.wstring();
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    const DWORD err = ::GetNamedSecurityInfoW(
+        pathBuf.data(),
+        SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        &sd);
+    if (err != ERROR_SUCCESS || sd == nullptr) {
+        return false;
+    }
+
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+    const BOOL ctrlOk = ::GetSecurityDescriptorControl(sd, &control, &revision);
+
+    LPWSTR rawSddl = nullptr;
+    const BOOL sddlOk = ::ConvertSecurityDescriptorToStringSecurityDescriptorW(
+        sd,
+        SDDL_REVISION_1,
+        DACL_SECURITY_INFORMATION,
+        &rawSddl,
+        nullptr);
+
+    if (ctrlOk && sddlOk && rawSddl != nullptr) {
+        outProtected = ((control & SE_DACL_PROTECTED) != 0);
+        outSddl.assign(rawSddl);
+    }
+    if (rawSddl != nullptr) {
+        ::LocalFree(rawSddl);
+    }
+    ::LocalFree(sd);
+    return ctrlOk && sddlOk && !outSddl.empty();
+}
+#else
+bool getPosixMode(const std::filesystem::path& path, mode_t& outMode) {
+    struct stat st {};
+    if (::lstat(path.c_str(), &st) != 0) {
+        return false;
+    }
+    outMode = st.st_mode & 07777;
+    return true;
+}
+#endif
 
 } // namespace
 
@@ -416,6 +484,112 @@ MOKZ_TEST(UserDictExportAndRoundTrip) {
 
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
+}
+
+MOKZ_TEST(UserDictExportPreservesParentDirectoryAclAndPermissions) {
+    const auto srcDir     = makeTempDir("export_acl_src");
+    const auto exportDir  = makeTempDir("export_acl_dst");
+    const auto privateDir = makeTempDir("export_acl_priv");
+    const auto srcDict    = srcDir / "user_dict.tsv";
+    const auto exported   = exportDir / "backup.tsv";
+    const auto nestedOut  = exportDir / "nested" / "backup2.tsv";
+    const auto imported   = privateDir / "user_dict.tsv";
+
+    writeBytes(srcDict, "\xEF\xBB\xBF" "# header\nもくず\t藻屑\t名詞\nあい\t愛\t名詞\n");
+
+#if defined(_WIN32)
+    bool beforeProtected = false;
+    std::wstring beforeSddl;
+    EXPECT_TRUE(queryWin32DirDacl(exportDir, beforeProtected, beforeSddl));
+
+    const auto expRes = mokz::exportUserDictFile(srcDict, exported);
+    EXPECT_TRUE(expRes.ok);
+    EXPECT_EQ(expRes.entryCount, size_t{2});
+    EXPECT_EQ(readBytes(exported), std::string("# header\nもくず\t藻屑\t名詞\nあい\t愛\t名詞\n"));
+
+    bool afterProtected = false;
+    std::wstring afterSddl;
+    EXPECT_TRUE(queryWin32DirDacl(exportDir, afterProtected, afterSddl));
+    EXPECT_EQ(afterProtected, beforeProtected);
+    EXPECT_TRUE(afterSddl == beforeSddl);
+
+    // 未存在サブディレクトリへのエクスポートでも親 DACL 不変かつ保護 DACL 強制なし
+    const auto nestedRes = mokz::exportUserDictFile(srcDict, nestedOut);
+    EXPECT_TRUE(nestedRes.ok);
+    EXPECT_EQ(nestedRes.entryCount, size_t{2});
+    bool afterNestedParentProtected = false;
+    std::wstring afterNestedParentSddl;
+    EXPECT_TRUE(queryWin32DirDacl(exportDir, afterNestedParentProtected, afterNestedParentSddl));
+    EXPECT_EQ(afterNestedParentProtected, beforeProtected);
+    EXPECT_TRUE(afterNestedParentSddl == beforeSddl);
+    bool nestedProtected = false;
+    std::wstring nestedSddl;
+    EXPECT_TRUE(queryWin32DirDacl(nestedOut.parent_path(), nestedProtected, nestedSddl));
+    if (!beforeProtected) {
+        EXPECT_FALSE(nestedProtected);
+    }
+
+    // 対照: 内部 user_dict.tsv へのインポートは従来どおり親ディレクトリを保護 DACL 硬化する
+    const auto impRes = mokz::importUserDictFile(exported, imported);
+    EXPECT_TRUE(impRes.ok);
+    bool privProtected = false;
+    std::wstring privSddl;
+    EXPECT_TRUE(queryWin32DirDacl(privateDir, privProtected, privSddl));
+    EXPECT_TRUE(privProtected);
+#else
+    EXPECT_EQ(::chmod(exportDir.c_str(), 0755), 0);
+    EXPECT_EQ(::chmod(privateDir.c_str(), 0755), 0);
+
+    mode_t beforeMode = 0;
+    EXPECT_TRUE(getPosixMode(exportDir, beforeMode));
+    EXPECT_EQ(beforeMode, mode_t{0755});
+
+    // エクスポート時に親ディレクトリの権限（0755）を 0700 へ変更しない
+    const auto expRes = mokz::exportUserDictFile(srcDict, exported);
+    EXPECT_TRUE(expRes.ok);
+    EXPECT_EQ(expRes.entryCount, size_t{2});
+    EXPECT_EQ(readBytes(exported), std::string("# header\nもくず\t藻屑\t名詞\nあい\t愛\t名詞\n"));
+
+    mode_t afterMode = 0;
+    EXPECT_TRUE(getPosixMode(exportDir, afterMode));
+    EXPECT_EQ(afterMode, mode_t{0755});
+
+    // 未存在サブディレクトリへのエクスポートでも既存親ディレクトリ権限を維持する
+    const auto nestedRes = mokz::exportUserDictFile(srcDict, nestedOut);
+    EXPECT_TRUE(nestedRes.ok);
+    EXPECT_EQ(nestedRes.entryCount, size_t{2});
+    EXPECT_TRUE(getPosixMode(exportDir, afterMode));
+    EXPECT_EQ(afterMode, mode_t{0755});
+
+    // シンボリックリンク親ディレクトリ経由でも ensurePrivateDirectory (O_NOFOLLOW + fchmod 0700)
+    // を通らずに書き出せ、実親ディレクトリ権限 0755 も維持されることを確認
+    const auto linkParent = std::filesystem::temp_directory_path() / "mokz_test_ud_import_export_link";
+    std::error_code linkEc;
+    std::filesystem::remove(linkParent, linkEc);
+    std::filesystem::create_directory_symlink(exportDir, linkParent, linkEc);
+    if (!linkEc) {
+        const auto viaLinkRes = mokz::exportUserDictFile(srcDict, linkParent / "via_link.tsv");
+        EXPECT_TRUE(viaLinkRes.ok);
+        EXPECT_EQ(viaLinkRes.entryCount, size_t{2});
+        EXPECT_TRUE(getPosixMode(exportDir, afterMode));
+        EXPECT_EQ(afterMode, mode_t{0755});
+        std::filesystem::remove(linkParent, linkEc);
+    }
+
+    // 対照: 内部ディレクトリ硬化経路 (ensurePrivateDirectory / importUserDictFile) は 0700 へ硬化する
+    const auto impRes = mokz::importUserDictFile(exported, imported);
+    EXPECT_TRUE(impRes.ok);
+    mode_t privMode = 0;
+    EXPECT_TRUE(getPosixMode(privateDir, privMode));
+    EXPECT_EQ(privMode, mode_t{0700});
+#endif
+
+    EXPECT_EQ(countTempFiles(exportDir), size_t{0});
+
+    std::error_code ec;
+    std::filesystem::remove_all(srcDir, ec);
+    std::filesystem::remove_all(exportDir, ec);
+    std::filesystem::remove_all(privateDir, ec);
 }
 
 MOKZ_TEST_MAIN()

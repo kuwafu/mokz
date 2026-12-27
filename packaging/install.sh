@@ -1,12 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+RAW_SCRIPT_DIR="$(dirname "${BASH_SOURCE[0]}")"
+if [ -L "${BASH_SOURCE[0]}" ] || [ -L "$RAW_SCRIPT_DIR" ]; then
+  echo "エラー: インストールスクリプトまたは展開元ディレクトリがシンボリックリンクのため中止しました。" >&2
+  exit 1
+fi
+SCRIPT_DIR="$(cd "$RAW_SCRIPT_DIR" && pwd)"
+
+if [ -n "$(find "$SCRIPT_DIR" -type l -print -quit)" ]; then
+  echo "エラー: 展開元ディレクトリ (${SCRIPT_DIR}) にシンボリックリンクが含まれているため中止しました。" >&2
+  exit 1
+fi
+
 if [ "$EUID" -ne 0 ]; then
   echo "エラー: root権限で実行してください (例: sudo ./install.sh)"
   exit 1
 fi
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 DATA_DIR="/usr/share/fcitx5/mokz"
 ADDON_CONF_DIR="/usr/share/fcitx5/addon"
@@ -67,8 +77,18 @@ fi
 # 注意: 通常の上書き更新時もユーザーデータ（~/.config/mokz/config.ini・
 #       ~/.local/share/fcitx5/mokz/ 配下の user_dict.tsv / history.bin / user_history.dat*）には一切触れない。
 install -d -m 755 "$DATA_DIR"
-cp -f --remove-destination "${SCRIPT_DIR}/data/"* "${DATA_DIR}/"
-chmod -R a+rX "$DATA_DIR"
+for f in dict.bin kenlm.binary reranker.bin; do
+  if [ ! -f "${SCRIPT_DIR}/data/${f}" ] || [ -L "${SCRIPT_DIR}/data/${f}" ]; then
+    echo "エラー: 必須データファイル ${SCRIPT_DIR}/data/${f} が見つかりません。" >&2
+    exit 1
+  fi
+  install -m 644 "${SCRIPT_DIR}/data/${f}" "${DATA_DIR}/${f}"
+done
+for f in connection.bin en_dict.bin bio_tagger.bin reranker_v2.bin; do
+  if [ -f "${SCRIPT_DIR}/data/${f}" ] && [ ! -L "${SCRIPT_DIR}/data/${f}" ]; then
+    install -m 644 "${SCRIPT_DIR}/data/${f}" "${DATA_DIR}/${f}"
+  fi
+done
 
 # 5. アイコン配置（hicolor 既定: kelp、および 4 カラー SVG/PNG 同梱）
 if [ -d "${SCRIPT_DIR}/icons" ]; then
@@ -83,9 +103,19 @@ if [ -d "${SCRIPT_DIR}/icons" ]; then
         "/usr/share/icons/hicolor/${sz}x${sz}/apps/mokz.png"
     fi
   done
-  install -d -m 755 "${DATA_DIR}/icons"
-  cp -rf "${SCRIPT_DIR}/icons/"* "${DATA_DIR}/icons/"
-  chmod -R a+rX "${DATA_DIR}/icons"
+  install -d -m 755 "${DATA_DIR}/icons" "${DATA_DIR}/icons/png"
+  for variant in kelp dark light mono; do
+    if [ -f "${SCRIPT_DIR}/icons/mokz-${variant}.svg" ]; then
+      install -m 644 "${SCRIPT_DIR}/icons/mokz-${variant}.svg" \
+        "${DATA_DIR}/icons/mokz-${variant}.svg"
+    fi
+    for sz in 16 24 32 48 64 128 256; do
+      if [ -f "${SCRIPT_DIR}/icons/png/mokz-${variant}-${sz}.png" ]; then
+        install -m 644 "${SCRIPT_DIR}/icons/png/mokz-${variant}-${sz}.png" \
+          "${DATA_DIR}/icons/png/mokz-${variant}-${sz}.png"
+      fi
+    done
+  done
   if command -v gtk-update-icon-cache >/dev/null 2>&1; then
     gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
   fi

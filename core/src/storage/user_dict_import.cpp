@@ -679,7 +679,10 @@ UserDictExportResult exportUserDictFile(const std::filesystem::path& sourceDictP
     }
 
     std::string writeErr;
-    if (!writeTextFileAtomically(destPath, std::string(body), &writeErr)) {
+    if (!writeTextFileAtomically(destPath,
+                                 body,
+                                 &writeErr,
+                                 AtomicWriteParentPolicy::PreserveExistingParent)) {
         res.errorReason = "出力先への書き込みに失敗しました（" + writeErr + "）。";
         return res;
     }

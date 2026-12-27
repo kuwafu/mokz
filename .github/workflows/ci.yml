@@ -2,12 +2,12 @@ name: Multi-Distro CI
 
 on:
   push:
-    branches: [main, feat/windows-tsf-port, rebuild/v2-stage1-clean]
+    branches: [main]
     paths-ignore:
       - '**.md'
       - 'docs/**'
   pull_request:
-    branches: [main, feat/windows-tsf-port, rebuild/v2-stage1-clean]
+    branches: [main]
     paths-ignore:
       - '**.md'
       - 'docs/**'
@@ -50,9 +50,6 @@ jobs:
             image: archlinux:latest@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334
             pkg_manager: pacman
             addon_dir: /usr/lib/fcitx5
-
-    env:
-      PKG_VERSION: "2.0.0-exp.1"
 
     steps:
       - name: Install dependencies (${{ matrix.distro }})
@@ -120,6 +117,19 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Validate version metadata & packaging scripts
+        run: |
+          set -euo pipefail
+          CMAKE_VERSION="$(sed -nE 's/^project\([^)]*VERSION[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' CMakeLists.txt | head -n1)"
+          PKGBUILD_VERSION="$(sed -nE 's/^pkgver=([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' packaging/arch/PKGBUILD | head -n1)"
+          if [ -z "$CMAKE_VERSION" ] || [ -z "$PKGBUILD_VERSION" ] || [ "$CMAKE_VERSION" != "$PKGBUILD_VERSION" ]; then
+            echo "Error: version mismatch CMakeLists.txt='${CMAKE_VERSION}' packaging/arch/PKGBUILD='${PKGBUILD_VERSION}'" >&2
+            exit 1
+          fi
+          bash -n packaging/install.sh packaging/build_and_install.sh packaging/deb/build-deb.sh packaging/arch/PKGBUILD
+          echo "PKG_VERSION=${CMAKE_VERSION}" >> "$GITHUB_ENV"
+          echo "Validated PKG_VERSION=${CMAKE_VERSION}"
+
       - name: Source build verification (Fcitx5 + IBus + CTest)
         run: |
           set -euo pipefail
@@ -153,6 +163,7 @@ jobs:
           fi
           ./build/ibus-engine-mokz --xml | grep -F "<layout>default</layout>" >/dev/null
           ./build/ibus-engine-mokz --xml | grep -F "<language>ja</language>" >/dev/null
+          ./build/cli/mokz --version | grep -F "${PKG_VERSION}" >/dev/null
 
           echo "=== ctest (all suites) ==="
           ctest --test-dir build --output-on-failure -V
@@ -170,7 +181,7 @@ jobs:
           DATA_SRC="$(find "$WORK_DIR" -maxdepth 3 -type d -name data | head -n1)"
 
           STAGE_DIR="${WORK_DIR}/mokz-v${PKG_VERSION}-x86_64"
-          mkdir -p "${STAGE_DIR}/conf" "${STAGE_DIR}/data" "${STAGE_DIR}/ibus"
+          mkdir -p "${STAGE_DIR}/conf" "${STAGE_DIR}/data" "${STAGE_DIR}/ibus" "${STAGE_DIR}/icons/png"
           cp build/libmokz.so "${STAGE_DIR}/"
           cp build/cli/mokz "${STAGE_DIR}/"
           cp build/ibus-engine-mokz "${STAGE_DIR}/ibus/"
@@ -182,6 +193,20 @@ jobs:
           chmod +x "${STAGE_DIR}/install.sh"
           cp -f "${DATA_SRC}/"* "${STAGE_DIR}/data/"
           cp -f dict_tools/en_dict.bin dict_tools/bio_tagger.bin dict_tools/reranker_v2.bin "${STAGE_DIR}/data/"
+          for variant in kelp dark light mono; do
+            cp "assets/icons/mokz-${variant}.svg" "${STAGE_DIR}/icons/"
+            for sz in 16 24 32 48 64 128 256; do
+              cp "assets/icons/png/mokz-${variant}-${sz}.png" "${STAGE_DIR}/icons/png/"
+            done
+          done
+
+          # AUD-08 回帰確認: シンボリックリンク混入ツリーを install.sh が拒否すること
+          ln -s /etc/passwd "${STAGE_DIR}/data/evil_symlink"
+          if (cd "$STAGE_DIR" && ./install.sh >/dev/null 2>&1); then
+            echo "Error: install.sh accepted a directory containing a symlink" >&2
+            exit 1
+          fi
+          rm -f "${STAGE_DIR}/data/evil_symlink"
 
           (
             cd "$STAGE_DIR"
@@ -197,6 +222,16 @@ jobs:
           test -x /usr/bin/mokz
           for f in dict.bin kenlm.binary reranker.bin en_dict.bin bio_tagger.bin reranker_v2.bin; do
             test -f "/usr/share/fcitx5/mokz/${f}"
+          done
+          test -f /usr/share/icons/hicolor/scalable/apps/mokz.svg
+          for sz in 16 24 32 48 64 128 256; do
+            test -f "/usr/share/icons/hicolor/${sz}x${sz}/apps/mokz.png"
+          done
+          for variant in kelp dark light mono; do
+            test -f "/usr/share/fcitx5/mokz/icons/mokz-${variant}.svg"
+            for sz in 16 24 32 48 64 128 256; do
+              test -f "/usr/share/fcitx5/mokz/icons/png/mokz-${variant}-${sz}.png"
+            done
           done
 
           echo "=== ldd (installed libmokz.so & ibus-engine-mokz) ==="
@@ -225,7 +260,10 @@ jobs:
             --build-dir ./build \
             --data-dir /usr/share/fcitx5/mokz \
             --output "${WORK_DIR}/mokz_${PKG_VERSION}_amd64.deb"
-          dpkg-deb --info "${WORK_DIR}/mokz_${PKG_VERSION}_amd64.deb"
+          DEB_INFO="$(dpkg-deb --info "${WORK_DIR}/mokz_${PKG_VERSION}_amd64.deb")"
+          echo "$DEB_INFO"
+          echo "$DEB_INFO" | grep -F "Version: ${PKG_VERSION}" >/dev/null
+          echo "$DEB_INFO" | grep -F "Depends: fcitx5 | ibus," >/dev/null
           DEB_LIST="$(dpkg-deb --contents "${WORK_DIR}/mokz_${PKG_VERSION}_amd64.deb")"
           echo "$DEB_LIST" | grep -F "./usr/lib/x86_64-linux-gnu/fcitx5/libmokz.so" >/dev/null
           echo "$DEB_LIST" | grep -F "./usr/libexec/ibus-engine-mokz" >/dev/null
@@ -253,6 +291,19 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+
+      - name: Validate version metadata & packaging scripts
+        run: |
+          set -euo pipefail
+          CMAKE_VERSION="$(sed -nE 's/^project\([^)]*VERSION[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' CMakeLists.txt | head -n1)"
+          PKGBUILD_VERSION="$(sed -nE 's/^pkgver=([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' packaging/arch/PKGBUILD | head -n1)"
+          if [ -z "$CMAKE_VERSION" ] || [ -z "$PKGBUILD_VERSION" ] || [ "$CMAKE_VERSION" != "$PKGBUILD_VERSION" ]; then
+            echo "Error: version mismatch CMakeLists.txt='${CMAKE_VERSION}' packaging/arch/PKGBUILD='${PKGBUILD_VERSION}'" >&2
+            exit 1
+          fi
+          bash -n packaging/install.sh packaging/build_and_install.sh packaging/deb/build-deb.sh packaging/arch/PKGBUILD
+          echo "PKG_VERSION=${CMAKE_VERSION}" >> "$GITHUB_ENV"
+          echo "Validated PKG_VERSION=${CMAKE_VERSION}"
 
       - name: Configure and build (MSVC x64 Release)
         shell: pwsh

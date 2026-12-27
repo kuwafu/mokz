@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v2.0.0-exp.1)'
+        description: 'Release tag (e.g. v2.5.1)'
         required: true
         type: string
 
@@ -94,6 +94,23 @@ jobs:
           ref: refs/tags/${{ needs.prepare.outputs.tag }}
           persist-credentials: false
 
+      - name: Validate tag version against CMakeLists.txt
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $baseVersion = ($env:VERSION -split '-')[0]
+          $cmakeContent = Get-Content -LiteralPath "CMakeLists.txt" -Raw
+          if ($cmakeContent -notmatch 'project\([^)]*VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)') {
+            throw "Failed to extract VERSION from CMakeLists.txt"
+          }
+          $cmakeVersion = $Matches[1]
+          if ($cmakeVersion -ne $baseVersion) {
+            throw "Version mismatch: tag='$($env:VERSION)' (base='$baseVersion') CMakeLists.txt='$cmakeVersion'"
+          }
+          Write-Host "Validated Windows release version=$env:VERSION (CMakeLists.txt=$cmakeVersion)"
+
       - name: Fetch dictionary & language model data
         run: |
           set -euo pipefail
@@ -117,10 +134,11 @@ jobs:
           set -euo pipefail
           chmod +x package.sh packaging/install.sh packaging/uninstall.sh packaging/build_and_install.sh packaging/deb/build-deb.sh
 
+          BASE_VERSION="${VERSION%%-*}"
           CMAKE_VERSION="$(sed -nE 's/^project\([^)]*VERSION[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' CMakeLists.txt | head -n1)"
           PKGBUILD_VERSION="$(sed -nE 's/^pkgver=([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' packaging/arch/PKGBUILD | head -n1)"
-          if [ -z "$CMAKE_VERSION" ] || [ -z "$PKGBUILD_VERSION" ] || [ "$CMAKE_VERSION" != "$PKGBUILD_VERSION" ]; then
-            echo "エラー: バージョン不一致 CMakeLists.txt='${CMAKE_VERSION}' packaging/arch/PKGBUILD='${PKGBUILD_VERSION}'" >&2
+          if [ -z "$CMAKE_VERSION" ] || [ -z "$PKGBUILD_VERSION" ] || [ "$CMAKE_VERSION" != "$PKGBUILD_VERSION" ] || [ "$CMAKE_VERSION" != "$BASE_VERSION" ]; then
+            echo "エラー: バージョン不一致 tag='${VERSION}' (base='${BASE_VERSION}') CMakeLists.txt='${CMAKE_VERSION}' packaging/arch/PKGBUILD='${PKGBUILD_VERSION}'" >&2
             exit 1
           fi
 
@@ -159,6 +177,8 @@ jobs:
           DEB_INFO="$(dpkg-deb --info "$DEB_PKG")"
           echo "$DEB_INFO"
           echo "$DEB_INFO" | grep -F "Package: mokz" >/dev/null
+          echo "$DEB_INFO" | grep -F "Version: ${VERSION}" >/dev/null
+          echo "$DEB_INFO" | grep -F "Depends: fcitx5 | ibus," >/dev/null
           echo "$DEB_INFO" | grep -F "Replaces: fcitx5-mokz" >/dev/null
           echo "$DEB_INFO" | grep -F "Breaks: fcitx5-mokz" >/dev/null
           DEB_LIST="$(dpkg-deb --contents "$DEB_PKG")"
@@ -193,6 +213,23 @@ jobs:
         with:
           ref: refs/tags/${{ needs.prepare.outputs.tag }}
           persist-credentials: false
+
+      - name: Validate tag version against CMakeLists.txt
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $baseVersion = ($env:VERSION -split '-')[0]
+          $cmakeContent = Get-Content -LiteralPath "CMakeLists.txt" -Raw
+          if ($cmakeContent -notmatch 'project\([^)]*VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)') {
+            throw "Failed to extract VERSION from CMakeLists.txt"
+          }
+          $cmakeVersion = $Matches[1]
+          if ($cmakeVersion -ne $baseVersion) {
+            throw "Version mismatch: tag='$($env:VERSION)' (base='$baseVersion') CMakeLists.txt='$cmakeVersion'"
+          }
+          Write-Host "Validated Windows release version=$env:VERSION (CMakeLists.txt=$cmakeVersion)"
 
       - name: Configure, build, and test (MSVC x64 Release)
         shell: pwsh
@@ -248,11 +285,11 @@ jobs:
       - name: Package Windows x64 ZIP
         shell: pwsh
         env:
-          PKG_VERSION: ${{ needs.prepare.outputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
           DATA_DIR: ${{ steps.models.outputs.data_dir }}
         run: |
           & .\packaging\windows\package.ps1 `
-            -Version $env:PKG_VERSION `
+            -Version $env:VERSION `
             -X64BuildDir "build-win64" `
             -X86BuildDir "build-win32" `
             -DataDir $env:DATA_DIR `
@@ -336,16 +373,12 @@ jobs:
 
           ### 主な変更点（__TAG__）
 
-          - **`mokz_server` / コア クラッシュ修正（Linux / Windows 共通）**:
-            - `Stage1Engine::decodeTopNJapaneseFixed()` で `MOKZ_USE_KENLM_TRIE` 使用時（`lm_hdr_ == nullptr`）に `lm_hdr_->counts[0]` を直接参照していた箇所を `hasUnigramTable()` へ統一し、「ありばば」等の Space 変換時に発生していた NULL ポインタ逆参照クラッシュ（Windows での `handleServerFailure` / 未確定消失、Linux での `SIGSEGV`）を修正しました。
-          - **Windows TSF コンポジション強制終了の修正**:
-            - 未確定文字列保持中（`hasComposition == true`）の一時英数（`tmpAsc`）遷移・英数切替時に `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE` / `INPUTMODE_CONVERSION` を `0` / `ALPHANUMERIC` へ書き換えないよう修正し、PC 版 LINE（Qt 等）で発生していた `OnCompositionTerminated` 連鎖による強制破棄を防ぎます（言語バー表示は即時更新、コンパートメントはコンポジション終了後に同期）。
-          - **回帰テスト追加・更新**:
-            - `test_node_scoring` に KenLM trie 下での「ありばば」回帰チェックを追加。
-            - `test_tsf_logic` の `Issue4And6CompositionPreservingOpenCloseAndTempAsciiMirror` をコンポジション維持契約に合わせて更新。
-          - **モデル構成（`v2.3.0` 据え置き）**:
-            - `mokz-models-v2.3.0.tar.gz`（`d_v226_drop_web_auto` + `kenlm_200k_clean.trie.bin` + `reranker.bin`）および同梱 `reranker_v2.bin`（`87` 木、`178,560 B`）は `v2.3.0` から据え置きです。
-          - **更新時の注意点**: `fcitx5-remote -r` ではプロセス内の既存 `mmap` が再オープンされないため、KDE Wayland 等では仮想キーボード切替または再ログインで Fcitx5 を再起動してください。
+          - このリリースの詳細な変更点は、GitHub Releases の変更履歴（Full Changelog）および関連 Issue / PR を参照してください。
+          - **モデル構成（`mokz-models-v2.3.0` ベース）**:
+            - ベースモデル 3 点（`dict.bin` / `kenlm.binary` / `reranker.bin`）およびリポジトリ同梱 v2 アセット 3 点（`en_dict.bin` / `bio_tagger.bin` / `reranker_v2.bin`）を配布パッケージへ同梱しています。
+          - **更新時の注意点**:
+            - **Windows**: 更新前から起動していたアプリへ最新 TSF DLL を反映するため、該当アプリの再起動または再サインインを行ってください。
+            - **Linux (Fcitx5)**: `fcitx5-remote -r` ではプロセス内の既存 `mmap` が再オープンされないため、KDE Wayland 等では仮想キーボード切替または再ログインで Fcitx5 を再起動してください。
 
           ---
 
@@ -375,7 +408,7 @@ jobs:
 
           - **リポジトリ同梱 v2 アセット合計**: `en_dict.bin`（495,168 B / 483.6 KiB）+ `bio_tagger.bin`（55,744 B / 54.4 KiB）+ `reranker_v2.bin`（178,560 B / 174.4 KiB）= **729,472 B（712.4 KiB）**
           - **ベースモデル 3 点（`mokz-models-v2.3.0.tar.gz`、SHA-256 検証付き）**: `dict.bin`（61,192,960 B）/ `kenlm.binary`（46,689,350 B）/ `reranker.bin`（513,088 B）。
-          - **ベンチマーク**: `kwdlc_clean_all`（15,795 文）で Top-1 exact `36.90%`（5,829）/ Top-1 norm `41.75%`（6,595）、mean `0.506 ms`（p50 `0.479 ms` / p95 `0.934 ms`）。`stage2_test`（300 文）で exact `66.33%`（199/300）。
+          - **ベンチマーク（`v2.3.1` 計測・空履歴/空ユーザー辞書、`mokz-models-v2.3.0` ベース）**: `kwdlc_clean_all`（15,795 文）で Top-1 exact `36.90%`（5,829）/ Top-1 norm `41.75%`（6,595）、mean `0.506 ms`（p50 `0.479 ms` / p95 `0.934 ms`）。`stage2_test`（300 文）で exact `66.33%`（199/300）。
 
           ---
 

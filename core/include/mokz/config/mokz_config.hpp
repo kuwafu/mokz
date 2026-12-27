@@ -79,10 +79,19 @@ ConfigLoadResult parseConfigText(std::string_view text,
 // ファイルから読み込む。欠損時は既定値を返し（自動作成・上書きしない）、異常時は警告のみ記録する。
 ConfigLoadResult loadConfigFile(const std::filesystem::path& path);
 
+enum class AtomicWriteParentPolicy : std::uint8_t {
+    EnsurePrivateDirectory = 0, // 内部設定・ユーザーデータ領域向け（親ディレクトリ作成＋ACL/権限硬化）
+    PreserveExistingParent = 1, // ユーザー指定の任意出力先向け（既存親ディレクトリの ACL/権限を一切変更しない）
+};
+
 // 内容を親ディレクトリ作成＋一時ファイル出力＋アトミックリネームで保存する。
-bool writeTextFileAtomically(const std::filesystem::path& targetPath,
-                             std::string_view content,
-                             std::string* outError = nullptr) noexcept;
+// EnsurePrivateDirectory: 内部データディレクトリ向け（Windows では保護 DACL を適用）。
+// PreserveExistingParent: ユーザー指定のエクスポート先向け（既存親ディレクトリの DACL/権限を変更しない）。
+bool writeTextFileAtomically(
+    const std::filesystem::path& targetPath,
+    std::string_view content,
+    std::string* outError = nullptr,
+    AtomicWriteParentPolicy parentPolicy = AtomicWriteParentPolicy::EnsurePrivateDirectory) noexcept;
 
 // 既定テンプレート形式で全項目を書き出す（--reset 等）。
 bool writeConfigFileAtomically(const std::filesystem::path& targetPath,

@@ -11,11 +11,17 @@ optdepends=('ibus: IBus frontend support')
 provides=('fcitx5-mokz')
 conflicts=('fcitx5-mokz')
 source=("https://github.com/kuwafu/mokz/releases/download/v${pkgver}/mokz-v${pkgver}-x86_64.tar.gz")
-sha256sums=('SKIP')
+# SHA-256 verified against GitHub Release v2.5.1 SHA256SUMS.txt (update from SHA256SUMS.txt after each release)
+sha256sums=('203e53cb3a63e959618545bd7aa8a391eed79122db6e0acc4e27f58b64eb4f2b')
 options=('!strip' '!debug')
 
 package() {
     local _srcdir="${srcdir}/mokz-v${pkgver}-x86_64"
+
+    if [ -n "$(find "${_srcdir}" -type l -print -quit)" ]; then
+        echo "Error: extracted archive contains symlinks" >&2
+        return 1
+    fi
 
     install -Dm755 "${_srcdir}/libmokz.so" \
         "${pkgdir}/usr/lib/fcitx5/libmokz.so"
@@ -25,9 +31,17 @@ package() {
     install -Dm644 "${_srcdir}/conf/inputmethod/mokz.conf" \
         "${pkgdir}/usr/share/fcitx5/inputmethod/mokz.conf"
 
-    install -dm755 "${pkgdir}/usr/share/fcitx5/mokz"
-    install -m644 "${_srcdir}/data/"* \
-        "${pkgdir}/usr/share/fcitx5/mokz/"
+    local _f
+    for _f in dict.bin kenlm.binary reranker.bin; do
+        install -Dm644 "${_srcdir}/data/${_f}" \
+            "${pkgdir}/usr/share/fcitx5/mokz/${_f}"
+    done
+    for _f in connection.bin en_dict.bin bio_tagger.bin reranker_v2.bin; do
+        if [ -f "${_srcdir}/data/${_f}" ]; then
+            install -Dm644 "${_srcdir}/data/${_f}" \
+                "${pkgdir}/usr/share/fcitx5/mokz/${_f}"
+        fi
+    done
 
     install -Dm755 "${_srcdir}/mokz" "${pkgdir}/usr/bin/mokz"
 
@@ -38,14 +52,19 @@ package() {
 
     install -Dm644 "${_srcdir}/icons/mokz-kelp.svg" \
         "${pkgdir}/usr/share/icons/hicolor/scalable/apps/mokz.svg"
-    local _sz
+    local _sz _variant
     for _sz in 16 24 32 48 64 128 256; do
         install -Dm644 "${_srcdir}/icons/png/mokz-kelp-${_sz}.png" \
             "${pkgdir}/usr/share/icons/hicolor/${_sz}x${_sz}/apps/mokz.png"
     done
-    install -dm755 "${pkgdir}/usr/share/fcitx5/mokz/icons"
-    cp -rf "${_srcdir}/icons/"* "${pkgdir}/usr/share/fcitx5/mokz/icons/"
-    chmod -R a+rX "${pkgdir}/usr/share/fcitx5/mokz/icons"
+    for _variant in kelp dark light mono; do
+        install -Dm644 "${_srcdir}/icons/mokz-${_variant}.svg" \
+            "${pkgdir}/usr/share/fcitx5/mokz/icons/mokz-${_variant}.svg"
+        for _sz in 16 24 32 48 64 128 256; do
+            install -Dm644 "${_srcdir}/icons/png/mokz-${_variant}-${_sz}.png" \
+                "${pkgdir}/usr/share/fcitx5/mokz/icons/png/mokz-${_variant}-${_sz}.png"
+        done
+    done
 
     install -Dm644 "${_srcdir}/LICENSE" \
         "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"

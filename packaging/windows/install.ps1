@@ -102,7 +102,37 @@ try {
     if (-not (Test-MokzIsAdministrator)) {
         throw "管理者権限が必要です（配置先: $InstallDir）。install.bat を実行するか、管理者として起動した PowerShell から実行してください。"
     }
+    if ([string]::IsNullOrWhiteSpace($InstallDir)) {
+        throw "インストール先ディレクトリが指定されていません。"
+    }
     Assert-MokzNoAncestorReparsePoints -Path $InstallDir
+
+    # AUD-02: 既存のインストール先または親ディレクトリが非管理者書込可能であれば、
+    # サーバー停止・ファイル配置・HKLM/TSF COM DLL 登録を行う前に即時中断する。
+    $installFullPath = [System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
+    $installRootPath = [System.IO.Path]::GetPathRoot($installFullPath)
+    $existingInstallAncestor = $installFullPath
+    while (-not [string]::IsNullOrWhiteSpace($existingInstallAncestor)) {
+        if ($installRootPath -and ($existingInstallAncestor.TrimEnd('\') -ieq $installRootPath.TrimEnd('\'))) {
+            $existingInstallAncestor = ""
+            break
+        }
+        if (Test-Path -LiteralPath $existingInstallAncestor) {
+            break
+        }
+        $parentDir = [System.IO.Path]::GetDirectoryName($existingInstallAncestor)
+        if ([string]::IsNullOrWhiteSpace($parentDir) -or ($parentDir -ieq $existingInstallAncestor)) {
+            $existingInstallAncestor = ""
+            break
+        }
+        $existingInstallAncestor = $parentDir
+    }
+    if ($existingInstallAncestor) {
+        $preCheckSafety = Test-MokzSafeAutoStartTarget -Path $existingInstallAncestor
+        if (-not $preCheckSafety.Safe) {
+            throw "安全でない配置先のためインストールを中止しました（HKLM 登録・自動起動・TSF COM DLL 登録は実行されません）: $($preCheckSafety.Reason) 管理者のみ書込可能なフォルダ（例: C:\Program Files\Mokz）を指定してください。"
+        }
+    }
 
     $rawSrcBinDir = $PSScriptRoot
     $rawSrcDataDir = Join-Path $rawSrcBinDir "data"
@@ -279,28 +309,36 @@ try {
 
     Write-Host "[4/7] レジストリ設定および自動起動を登録しています..."
     $serverExe = Join-Path $InstallDir "mokz_server.exe"
+    $dll64     = Join-Path $InstallDir "mokz_tsf_x64.dll"
+    $dll32     = Join-Path $InstallDir "mokz_tsf_x86.dll"
+
+    # AUD-02: 非管理者書込可能な配置先で自動起動だけスキップして続行すると、直後の HKLM ServerPath /
+    # regsvr32.exe によるシステム全体 TSF COM DLL 登録が権限昇格経路となるため、ここで即中断する。
+    foreach ($securityTarget in @($InstallDir, $serverExe, $dll64, $dll32)) {
+        if (-not (Test-Path -LiteralPath $securityTarget)) {
+            continue
+        }
+        $targetSafety = Test-MokzSafeAutoStartTarget -Path $securityTarget
+        if (-not $targetSafety.Safe) {
+            throw "安全でない配置先のためインストールを中止しました（HKLM 登録・自動起動・TSF COM DLL 登録は実行されません）: $($targetSafety.Reason) 管理者のみ書込可能なフォルダ（例: C:\Program Files\Mokz）へインストールしてください。"
+        }
+    }
+
     New-Item -Path "HKLM:\SOFTWARE\Mokz" -Force | Out-Null
     Set-ItemProperty -Path "HKLM:\SOFTWARE\Mokz" -Name "ServerPath" -Value $serverExe -Type String
 
-    # 2-2: 全ユーザー AtLogOn タスク / HKLM\...\Run 登録前に配置先のリパースポイント不在と管理者限定 ACL を検証する
-    $autoStartSafety = Test-MokzSafeAutoStartTarget -Path $serverExe
-    if (-not $autoStartSafety.Safe) {
-        Write-Host "  [警告] 安全でない配置先のため、全ユーザー対象の自動起動登録（タスクスケジューラおよび Run レジストリ）を拒否しました: $($autoStartSafety.Reason)" -ForegroundColor Yellow
-        Write-Host "  [補足] 全ユーザー自動起動を有効にするには、管理者のみ書込可能な既定フォルダ（例: C:\Program Files\Mokz）へインストールしてください。" -ForegroundColor Yellow
-    } else {
-        $taskRegistered = Register-MokzServerLogonTask -ServerExePath $serverExe
-        if ($taskRegistered) {
-            # 旧バージョン (HKLM\...\Run\MokzServer) からのアップグレード時に二重起動を防ぐため削除する
-            if (Remove-MokzLegacyRunKey) {
-                Write-Host "  旧自動起動レジストリ (Run\MokzServer) を削除し、タスクスケジューラへ移行しました。" -ForegroundColor Green
-            }
-        } else {
-            Write-Host "  [補足] タスクスケジューラ登録に失敗したため Run レジストリへフォールバックします。" -ForegroundColor Yellow
-            if (-not (Test-Path $script:MokzLegacyRunKeyPath)) {
-                New-Item -Path $script:MokzLegacyRunKeyPath -Force | Out-Null
-            }
-            Set-ItemProperty -Path $script:MokzLegacyRunKeyPath -Name $script:MokzLegacyRunValueName -Value "`"$serverExe`"" -Type String
+    $taskRegistered = Register-MokzServerLogonTask -ServerExePath $serverExe
+    if ($taskRegistered) {
+        # 旧バージョン (HKLM\...\Run\MokzServer) からのアップグレード時に二重起動を防ぐため削除する
+        if (Remove-MokzLegacyRunKey) {
+            Write-Host "  旧自動起動レジストリ (Run\MokzServer) を削除し、タスクスケジューラへ移行しました。" -ForegroundColor Green
         }
+    } else {
+        Write-Host "  [補足] タスクスケジューラ登録に失敗したため Run レジストリへフォールバックします。" -ForegroundColor Yellow
+        if (-not (Test-Path $script:MokzLegacyRunKeyPath)) {
+            New-Item -Path $script:MokzLegacyRunKeyPath -Force | Out-Null
+        }
+        Set-ItemProperty -Path $script:MokzLegacyRunKeyPath -Name $script:MokzLegacyRunValueName -Value "`"$serverExe`"" -Type String
     }
 
     $settingsExe = Join-Path $InstallDir "mokz_settings.exe"
@@ -324,14 +362,12 @@ try {
 
     Write-Host "[5/7] TSF TIP DLL (x64 / x86) を登録しています..."
     $regsvr64 = Join-Path $env:SystemRoot "System32\regsvr32.exe"
-    $dll64 = Join-Path $InstallDir "mokz_tsf_x64.dll"
     $p64 = Start-Process -FilePath $regsvr64 -ArgumentList @("/s", "`"$dll64`"") -Wait -PassThru
     if ($p64.ExitCode -ne 0) {
         throw "64bit TSF DLL の登録に失敗しました (regsvr32 終了コード: $($p64.ExitCode))"
     }
 
     $regsvr32 = Join-Path $env:SystemRoot "SysWOW64\regsvr32.exe"
-    $dll32 = Join-Path $InstallDir "mokz_tsf_x86.dll"
     if ((Test-Path -LiteralPath $regsvr32) -and (Test-Path -LiteralPath $dll32)) {
         $p32 = Start-Process -FilePath $regsvr32 -ArgumentList @("/s", "`"$dll32`"") -Wait -PassThru
         if ($p32.ExitCode -ne 0) {
