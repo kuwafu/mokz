@@ -579,6 +579,82 @@ bool appendPrivateFile(const std::filesystem::path& targetPath,
     }
 }
 
+BoundedReadStatus readRegularFileBounded(const std::filesystem::path& path,
+                                         size_t maxBytes,
+                                         bool allowMissing,
+                                         std::string& outBytes,
+                                         bool& outExists,
+                                         std::uint32_t* outOsError) noexcept {
+    outBytes.clear();
+    outExists = false;
+    if (outOsError != nullptr) *outOsError = 0u;
+    if (path.empty()) {
+        return allowMissing ? BoundedReadStatus::Ok : BoundedReadStatus::Missing;
+    }
+
+    HANDLE h = ::CreateFileW(
+        path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        const DWORD err = ::GetLastError();
+        if (outOsError != nullptr) *outOsError = static_cast<std::uint32_t>(err);
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+            return allowMissing ? BoundedReadStatus::Ok : BoundedReadStatus::Missing;
+        }
+        outExists = true;
+        return BoundedReadStatus::OpenFailed;
+    }
+
+    struct HandleGuard {
+        HANDLE h;
+        ~HandleGuard() noexcept {
+            if (h != INVALID_HANDLE_VALUE && h != nullptr) ::CloseHandle(h);
+        }
+    } guard{h};
+
+    outExists = true;
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (::GetFileType(h) != FILE_TYPE_DISK ||
+        !::GetFileInformationByHandle(h, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+        return BoundedReadStatus::NotRegularFile;
+    }
+
+    LARGE_INTEGER fileSize{};
+    if (::GetFileSizeEx(h, &fileSize) && fileSize.QuadPart > 0 &&
+        static_cast<uint64_t>(fileSize.QuadPart) > static_cast<uint64_t>(maxBytes)) {
+        return BoundedReadStatus::TooLarge;
+    }
+
+    try {
+        char buf[4096];
+        while (true) {
+            DWORD readBytes = 0;
+            if (!::ReadFile(h, buf, static_cast<DWORD>(sizeof(buf)), &readBytes, nullptr)) {
+                const DWORD err = ::GetLastError();
+                if (outOsError != nullptr) *outOsError = static_cast<std::uint32_t>(err);
+                outBytes.clear();
+                return BoundedReadStatus::ReadFailed;
+            }
+            if (readBytes == 0u) break;
+            if (static_cast<size_t>(readBytes) > maxBytes - outBytes.size()) {
+                outBytes.clear();
+                return BoundedReadStatus::TooLarge;
+            }
+            outBytes.append(buf, static_cast<size_t>(readBytes));
+        }
+        return BoundedReadStatus::Ok;
+    } catch (...) {
+        outBytes.clear();
+        return BoundedReadStatus::ReadFailed;
+    }
+}
+
 ScopedFileLock::ScopedFileLock(const std::filesystem::path& lockPath)
     : handle_(nullptr), acquired_(false), counted_(false) {
     if (lockPath.empty()) return;

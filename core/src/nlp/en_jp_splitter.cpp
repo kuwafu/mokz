@@ -233,11 +233,4 @@ bool EnglishJapaneseSplitter::splitMixedToken(std::string_view token,
     return splitRuleOnlyBacktrack(token, &runtime, &ws, out, liveTypingMode);
 }
 
-bool EnglishJapaneseSplitter::splitMixedTokenRuleOnly(std::string_view token,
-                                                      SplitResult& out,
-                                                      bool liveTypingMode)
-{
-    return splitRuleOnlyBacktrack(token, nullptr, nullptr, out, liveTypingMode);
-}
-
 } // namespace mokz

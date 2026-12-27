@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -45,6 +46,25 @@ bool writePrivateFileAtomically(const std::filesystem::path& dstTarget,
 bool appendPrivateFile(const std::filesystem::path& targetPath,
                        const void* data,
                        size_t size) noexcept;
+
+enum class BoundedReadStatus : std::uint8_t {
+    Ok = 0,
+    Missing,        // ENOENT / ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND
+    OpenFailed,     // その他の open / CreateFileW 失敗
+    NotRegularFile, // シンボリックリンク / リパースポイント / ディレクトリ / 非通常ファイル
+    TooLarge,       // maxBytes 超過
+    ReadFailed,     // read / ReadFile 失敗（またはメモリ確保失敗）
+};
+
+// シンボリックリンク / リパースポイント非追従かつサイズ上限付きで通常ファイルを読み込む。
+// allowMissing=true かつファイル未存在時は Ok を返し outExists=false とする。
+// outOsError が非 null の場合、失敗時の errno / GetLastError() を格納する。
+BoundedReadStatus readRegularFileBounded(const std::filesystem::path& path,
+                                         size_t maxBytes,
+                                         bool allowMissing,
+                                         std::string& outBytes,
+                                         bool& outExists,
+                                         std::uint32_t* outOsError = nullptr) noexcept;
 
 // プロセス間・パス別スレッド再入対応の排他ファイルロック
 class ScopedFileLock {

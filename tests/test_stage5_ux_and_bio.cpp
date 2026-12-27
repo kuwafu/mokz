@@ -318,7 +318,6 @@ MOKZ_TEST(Stage5UxPreeditSpaceCommitAndSymbolProtection) {
         EXPECT_TRUE(out.hasComposition);
         EXPECT_FALSE(out.candidates.visible);
         EXPECT_EQ(joinPreedit(out), std::string("GitHub"));
-        EXPECT_FALSE(session.lastCommitWasAsciiSpace());
 
         auto commitOut = sendChecked(session, specialKey(mokz::KeyCode::Enter));
         EXPECT_EQ(commitOut.committedText, std::string("GitHub"));
@@ -338,7 +337,6 @@ MOKZ_TEST(Stage5UxPreeditSpaceCommitAndSymbolProtection) {
         EXPECT_FALSE(out.tempAsciiMode);
         EXPECT_FALSE(out.candidates.visible);
         EXPECT_EQ(joinPreedit(out), std::string("I"));
-        EXPECT_FALSE(session.lastCommitWasAsciiSpace());
 
         out = sendChecked(session, specialKey(mokz::KeyCode::Enter));
         EXPECT_EQ(out.committedText, std::string("I"));

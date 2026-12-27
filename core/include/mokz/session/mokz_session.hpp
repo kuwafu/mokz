@@ -100,7 +100,6 @@ public:
     }
     int activeSegmentIndex() const noexcept { return focusedSegmentIndex_; }
     bool tempAsciiMode() const noexcept { return tempAsciiMode_; }
-    bool lastCommitWasAsciiSpace() const noexcept { return false; }
     InputIntent currentInputIntent() const;
     bool singleKanjiExpanded() const noexcept { return singleKanjiExpanded_; }
     bool isGridColumnNavigationActive() const noexcept;
@@ -268,7 +267,6 @@ private:
         DualInputBuffer             rollbackDual;
         std::vector<ViterbiSegment> rollbackSegments;
         std::vector<CandidateEntry> rollbackCandidates;
-        std::string                 rollbackPreSingleKanjiWord;
         bool                        rollbackHasGammaBackup          = false;
         int                         rollbackGammaBackupFocusedIndex = 0;
         std::vector<ViterbiSegment> rollbackGammaBackupSegments;
@@ -294,7 +292,6 @@ private:
             rollbackDual.clear();
             rollbackSegments.clear();
             rollbackCandidates.clear();
-            rollbackPreSingleKanjiWord.clear();
             rollbackHasGammaBackup = false;
             rollbackGammaBackupFocusedIndex = 0;
             rollbackGammaBackupSegments.clear();
@@ -426,7 +423,6 @@ private:
     void moveGammaCandidateByColumnOrPage(bool moveRight);
     bool tryMoveGammaGridColumn(bool moveRight);
     void closeGammaPopupToBeta(int segmentDelta);
-    void reconvertInStage2();
     void resegmentFromFocused(int chosenCharLen, const std::string& chosenWord);
     void buildSegmentCandidateList(bool showPopup);
     void cancelConversionToInputting();
@@ -458,7 +454,6 @@ private:
 
     std::string                 rawInput_;
     std::string                 currentPreedit_;
-    std::string                 preSingleKanjiWord_;
     std::vector<ViterbiSegment> currentSegments_;
     bool                        hasGammaBackup_          = false;
     int                         gammaBackupFocusedIndex_ = 0;

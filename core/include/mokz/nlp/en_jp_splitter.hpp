@@ -28,11 +28,6 @@ public:
                                 EngineWorkspace& ws,
                                 SplitResult& out,
                                 bool liveTypingMode = false);
-
-    // 辞書未ロード・ワークスペース不要の軽量版（単体テスト・フォールバック用）
-    static bool splitMixedTokenRuleOnly(std::string_view token,
-                                        SplitResult& out,
-                                        bool liveTypingMode = false);
 };
 
 } // namespace mokz

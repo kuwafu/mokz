@@ -1,4 +1,5 @@
 #include "mokz/config/mokz_config.hpp"
+#include "mokz/input/kana_utils.hpp"
 #include "mokz/platform/storage_paths.hpp"
 
 #include <algorithm>
@@ -24,7 +25,6 @@
 #include <shlobj.h>
 #else
 #include <fcntl.h>
-#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -55,51 +55,6 @@ void finalizeWarnings(std::vector<std::string>& warnings, std::size_t suppressed
         warnings.push_back("config.ini: ... and " + std::to_string(suppressedCount) +
                            " more warning(s) suppressed");
     }
-}
-
-bool isValidUtf8Strict(std::string_view s) noexcept {
-    for (std::size_t i = 0; i < s.size();) {
-        const unsigned char c0 = static_cast<unsigned char>(s[i]);
-        if (c0 < 0x80u) {
-            ++i;
-            continue;
-        }
-        if (c0 >= 0xC2u && c0 <= 0xDFu) {
-            if (i + 1u >= s.size()) return false;
-            const unsigned char c1 = static_cast<unsigned char>(s[i + 1u]);
-            if ((c1 & 0xC0u) != 0x80u) return false;
-            i += 2u;
-            continue;
-        }
-        if (c0 >= 0xE0u && c0 <= 0xEFu) {
-            if (i + 2u >= s.size()) return false;
-            const unsigned char c1 = static_cast<unsigned char>(s[i + 1u]);
-            const unsigned char c2 = static_cast<unsigned char>(s[i + 2u]);
-            if ((c1 & 0xC0u) != 0x80u || (c2 & 0xC0u) != 0x80u) return false;
-            const std::uint32_t cp = ((static_cast<std::uint32_t>(c0) & 0x0Fu) << 12) |
-                                     ((static_cast<std::uint32_t>(c1) & 0x3Fu) << 6) |
-                                     (static_cast<std::uint32_t>(c2) & 0x3Fu);
-            if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) return false;
-            i += 3u;
-            continue;
-        }
-        if (c0 >= 0xF0u && c0 <= 0xF4u) {
-            if (i + 3u >= s.size()) return false;
-            const unsigned char c1 = static_cast<unsigned char>(s[i + 1u]);
-            const unsigned char c2 = static_cast<unsigned char>(s[i + 2u]);
-            const unsigned char c3 = static_cast<unsigned char>(s[i + 3u]);
-            if ((c1 & 0xC0u) != 0x80u || (c2 & 0xC0u) != 0x80u || (c3 & 0xC0u) != 0x80u) return false;
-            const std::uint32_t cp = ((static_cast<std::uint32_t>(c0) & 0x07u) << 18) |
-                                     ((static_cast<std::uint32_t>(c1) & 0x3Fu) << 12) |
-                                     ((static_cast<std::uint32_t>(c2) & 0x3Fu) << 6) |
-                                     (static_cast<std::uint32_t>(c3) & 0x3Fu);
-            if (cp < 0x10000u || cp > 0x10FFFFu) return false;
-            i += 4u;
-            continue;
-        }
-        return false;
-    }
-    return true;
 }
 
 bool hasDisallowedControlChars(std::string_view s) noexcept {
@@ -213,96 +168,6 @@ std::filesystem::path makeTempSiblingPath(const std::filesystem::path& targetPat
 #endif
 }
 
-class LocalConfigFileLock {
-public:
-    explicit LocalConfigFileLock(const std::filesystem::path& lockPath) noexcept {
-        if (lockPath.empty()) return;
-#if defined(_WIN32)
-        HANDLE h = ::CreateFileW(
-            lockPath.c_str(),
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            nullptr,
-            OPEN_ALWAYS,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-            nullptr);
-        if (h == INVALID_HANDLE_VALUE) return;
-        BY_HANDLE_FILE_INFORMATION info{};
-        if (!::GetFileInformationByHandle(h, &info) ||
-            (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
-            ::CloseHandle(h);
-            return;
-        }
-        OVERLAPPED ov{};
-        DWORD delayMs = 10;
-        for (int attempt = 0; attempt < 20; ++attempt) {
-            if (::LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
-                             0, MAXDWORD, MAXDWORD, &ov) != 0) {
-                handle_ = h;
-                locked_ = true;
-                return;
-            }
-            const DWORD err = ::GetLastError();
-            if (err != ERROR_LOCK_VIOLATION) {
-                break;
-            }
-            ::Sleep(delayMs);
-            if (delayMs < 50) delayMs += 10;
-        }
-        ::CloseHandle(h);
-#else
-        const int fd = ::open(lockPath.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
-        if (fd < 0) return;
-        struct stat st {};
-        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-            ::close(fd);
-            return;
-        }
-        int res = 0;
-        do {
-            res = ::flock(fd, LOCK_EX);
-        } while (res != 0 && errno == EINTR);
-        if (res == 0) {
-            fd_ = fd;
-            locked_ = true;
-        } else {
-            ::close(fd);
-        }
-#endif
-    }
-
-    ~LocalConfigFileLock() noexcept {
-        if (!locked_) return;
-#if defined(_WIN32)
-        if (handle_ != nullptr) {
-            OVERLAPPED ov{};
-            ::UnlockFileEx(static_cast<HANDLE>(handle_), 0, MAXDWORD, MAXDWORD, &ov);
-            ::CloseHandle(static_cast<HANDLE>(handle_));
-            handle_ = nullptr;
-        }
-#else
-        if (fd_ >= 0) {
-            ::flock(fd_, LOCK_UN);
-            ::close(fd_);
-            fd_ = -1;
-        }
-#endif
-    }
-
-    LocalConfigFileLock(const LocalConfigFileLock&) = delete;
-    LocalConfigFileLock& operator=(const LocalConfigFileLock&) = delete;
-
-    bool isLocked() const noexcept { return locked_; }
-
-private:
-#if defined(_WIN32)
-    void* handle_ = nullptr;
-#else
-    int fd_ = -1;
-#endif
-    bool locked_ = false;
-};
-
 #if defined(_WIN32)
 bool writeAllHandle(HANDLE h, const char* data, std::size_t size) noexcept {
     std::size_t writtenTotal = 0;
@@ -317,109 +182,49 @@ bool writeAllHandle(HANDLE h, const char* data, std::size_t size) noexcept {
     }
     return true;
 }
-
-bool readBoundedFileWin32(const std::filesystem::path& path,
-                          std::size_t maxBytes,
-                          std::string& outContent,
-                          bool& outExists,
-                          std::string& outWarning) {
-    outContent.clear();
-    outExists = false;
-    HANDLE h = ::CreateFileW(
-        path.c_str(),
-        GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-        nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-        const DWORD err = ::GetLastError();
-        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
-            return true;
-        }
-        outExists = true;
-        outWarning = "config.ini: failed to open for reading (win32 error " + std::to_string(err) + ")";
-        return false;
-    }
-
-    outExists = true;
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (!::GetFileInformationByHandle(h, &info) ||
-        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
-        ::CloseHandle(h);
-        outWarning = "config.ini: target path is a reparse point or not a regular file";
-        return false;
-    }
-
-    char buf[4096];
-    while (true) {
-        DWORD readBytes = 0;
-        if (!::ReadFile(h, buf, static_cast<DWORD>(sizeof(buf)), &readBytes, nullptr)) {
-            const DWORD err = ::GetLastError();
-            ::CloseHandle(h);
-            outWarning = "config.ini: failed to read content (win32 error " + std::to_string(err) + ")";
-            return false;
-        }
-        if (readBytes == 0) break;
-        if (outContent.size() + static_cast<std::size_t>(readBytes) > maxBytes) {
-            ::CloseHandle(h);
-            outWarning = "config.ini: file size exceeds limit (1 MiB)";
-            return false;
-        }
-        outContent.append(buf, static_cast<std::size_t>(readBytes));
-    }
-    ::CloseHandle(h);
-    return true;
-}
-#else
-bool readBoundedFilePosix(const std::filesystem::path& path,
-                          std::size_t maxBytes,
-                          std::string& outContent,
-                          bool& outExists,
-                          std::string& outWarning) {
-    outContent.clear();
-    outExists = false;
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) {
-        if (errno == ENOENT) {
-            return true;
-        }
-        outExists = true;
-        outWarning = "config.ini: failed to open for reading (errno " + std::to_string(errno) + ")";
-        return false;
-    }
-
-    outExists = true;
-    struct stat st {};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        ::close(fd);
-        outWarning = "config.ini: target path is not a regular file";
-        return false;
-    }
-
-    char buf[4096];
-    while (true) {
-        const ssize_t n = ::read(fd, buf, sizeof(buf));
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            const int err = errno;
-            ::close(fd);
-            outWarning = "config.ini: failed to read content (errno " + std::to_string(err) + ")";
-            return false;
-        }
-        if (n == 0) break;
-        if (outContent.size() + static_cast<std::size_t>(n) > maxBytes) {
-            ::close(fd);
-            outWarning = "config.ini: file size exceeds limit (1 MiB)";
-            return false;
-        }
-        outContent.append(buf, static_cast<std::size_t>(n));
-    }
-    ::close(fd);
-    return true;
-}
 #endif
+
+bool readConfigFileBounded(const std::filesystem::path& path,
+                           std::size_t maxBytes,
+                           std::string& outContent,
+                           bool& outExists,
+                           std::string& outWarning) {
+    std::uint32_t osErr = 0u;
+    const platform::BoundedReadStatus st = platform::readRegularFileBounded(
+        path, maxBytes, true, outContent, outExists, &osErr);
+    if (st == platform::BoundedReadStatus::Ok) {
+        return true;
+    }
+    switch (st) {
+    case platform::BoundedReadStatus::OpenFailed:
+#if defined(_WIN32)
+        outWarning = "config.ini: failed to open for reading (win32 error " + std::to_string(osErr) + ")";
+#else
+        outWarning = "config.ini: failed to open for reading (errno " + std::to_string(osErr) + ")";
+#endif
+        break;
+    case platform::BoundedReadStatus::NotRegularFile:
+#if defined(_WIN32)
+        outWarning = "config.ini: target path is a reparse point or not a regular file";
+#else
+        outWarning = "config.ini: target path is not a regular file";
+#endif
+        break;
+    case platform::BoundedReadStatus::TooLarge:
+        outWarning = "config.ini: file size exceeds limit (1 MiB)";
+        break;
+    case platform::BoundedReadStatus::ReadFailed:
+    case platform::BoundedReadStatus::Missing:
+    case platform::BoundedReadStatus::Ok:
+#if defined(_WIN32)
+        outWarning = "config.ini: failed to read content (win32 error " + std::to_string(osErr) + ")";
+#else
+        outWarning = "config.ini: failed to read content (errno " + std::to_string(osErr) + ")";
+#endif
+        break;
+    }
+    return false;
+}
 
 #if !defined(_WIN32)
 bool writeAllFd(int fd, const char* data, std::size_t size) noexcept {
@@ -608,7 +413,7 @@ ConfigLoadResult parseConfigText(std::string_view text,
                               ": contains NUL byte (ignored)");
             continue;
         }
-        if (!isValidUtf8Strict(lines[i])) {
+        if (!KanaUtils::isValidUtf8(lines[i])) {
             addBoundedWarning(result.warnings, suppressedWarnings,
                               "config.ini line " + std::to_string(lineNo) +
                               ": contains invalid UTF-8 (ignored)");
@@ -727,11 +532,7 @@ ConfigLoadResult loadConfigFile(const std::filesystem::path& path) {
     std::string content;
     bool exists = false;
     std::string warnMsg;
-#if defined(_WIN32)
-    const bool ok = readBoundedFileWin32(path, kMaxConfigFileBytes, content, exists, warnMsg);
-#else
-    const bool ok = readBoundedFilePosix(path, kMaxConfigFileBytes, content, exists, warnMsg);
-#endif
+    const bool ok = readConfigFileBounded(path, kMaxConfigFileBytes, content, exists, warnMsg);
     result.fileExists = exists;
     if (!ok) {
         result.readFailed = true;
@@ -951,7 +752,7 @@ bool updateConfigFileAtomically(const std::filesystem::path& targetPath,
 
         std::filesystem::path lockPath = targetPath;
         lockPath += ".lock";
-        LocalConfigFileLock fileLock(lockPath);
+        platform::ScopedFileLock fileLock(lockPath);
         if (!fileLock.isLocked()) {
             setError(outError, "failed to acquire config file lock");
             return false;
@@ -960,11 +761,7 @@ bool updateConfigFileAtomically(const std::filesystem::path& targetPath,
         std::string raw;
         bool exists = false;
         std::string readWarn;
-#if defined(_WIN32)
-        const bool readOk = readBoundedFileWin32(targetPath, kMaxConfigFileBytes, raw, exists, readWarn);
-#else
-        const bool readOk = readBoundedFilePosix(targetPath, kMaxConfigFileBytes, raw, exists, readWarn);
-#endif
+        const bool readOk = readConfigFileBounded(targetPath, kMaxConfigFileBytes, raw, exists, readWarn);
         if (!readOk) {
             setError(outError, readWarn.empty() ? "failed to read existing config file" : readWarn);
             return false;

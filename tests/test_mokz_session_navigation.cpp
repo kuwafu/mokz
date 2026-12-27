@@ -417,52 +417,7 @@ MOKZ_TEST(Issue15GridLeftRightColumnNavigationMatchesLayout) {
 }
 
 MOKZ_TEST(Issue9ShiftUppercaseAutoEnglishJapaneseBoundary) {
-    // 1. EnglishJapaneseSplitter ルールベース単体テスト
-    {
-        mokz::EnglishJapaneseSplitter::SplitResult res;
-
-        // 明示変換モード (liveTypingMode = false)
-        EXPECT_TRUE(mokz::EnglishJapaneseSplitter::splitMixedTokenRuleOnly("GitHubwotsukau", res, false));
-        EXPECT_EQ(res.englishPart, std::string("GitHub"));
-        EXPECT_EQ(res.kanaPart, std::string("をつかう"));
-
-        EXPECT_TRUE(mokz::EnglishJapaneseSplitter::splitMixedTokenRuleOnly("Windowsnosettei", res, false));
-        EXPECT_EQ(res.englishPart, std::string("Windows"));
-        EXPECT_EQ(res.kanaPart, std::string("のせってい"));
-
-        EXPECT_TRUE(mokz::EnglishJapaneseSplitter::splitMixedTokenRuleOnly("Applenitsuite", res, false));
-        EXPECT_EQ(res.englishPart, std::string("Apple"));
-        EXPECT_EQ(res.kanaPart, std::string("について"));
-
-        EXPECT_TRUE(mokz::EnglishJapaneseSplitter::splitMixedTokenRuleOnly("Windows11nosettei", res, false));
-        EXPECT_EQ(res.englishPart, std::string("Windows11"));
-        EXPECT_EQ(res.kanaPart, std::string("のせってい"));
-
-        EXPECT_TRUE(mokz::EnglishJapaneseSplitter::splitMixedTokenRuleOnly("GitHubdesu", res, false));
-        EXPECT_EQ(res.englishPart, std::string("GitHub"));
-        EXPECT_EQ(res.kanaPart, std::string("です"));
-
-        // ライブ入力モード (liveTypingMode = true): 誤爆しないこと
-        EXPECT_TRUE(mokz::EnglishJapaneseSplitter::splitMixedTokenRuleOnly("GitHubwo", res, true));
-        EXPECT_EQ(res.englishPart, std::string("GitHub"));
-        EXPECT_EQ(res.kanaPart, std::string("を"));
-
-        EXPECT_TRUE(mokz::EnglishJapaneseSplitter::splitMixedTokenRuleOnly("GitHubdesu", res, true));
-        EXPECT_EQ(res.englishPart, std::string("GitHub"));
-        EXPECT_EQ(res.kanaPart, std::string("です"));
-
-        // 純粋な英単語は絶対に分割されないこと
-        const std::vector<std::string> pureEnglish = {
-            "GitHub", "Apple", "Windows", "Chrome", "Google", "Code", "Mode",
-            "Create", "Update", "Delete", "Message", "Firefox", "Python", "Ubuntu"
-        };
-        for (const auto& w : pureEnglish) {
-            EXPECT_FALSE(mokz::EnglishJapaneseSplitter::splitMixedTokenRuleOnly(w, res, false));
-            EXPECT_FALSE(mokz::EnglishJapaneseSplitter::splitMixedTokenRuleOnly(w, res, true));
-        }
-    }
-
-    // 2. MokzSession ライブ入力＋Viterbi 変換統合テスト
+    // MokzSession ライブ入力＋Viterbi 変換統合テスト
     const auto synthDir = std::filesystem::temp_directory_path() / "mokz_test_issue9_en_jp";
     std::error_code ec;
     std::filesystem::remove_all(synthDir, ec);

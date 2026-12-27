@@ -134,23 +134,6 @@ std::string EngineRuntime::formatConfigSummary() const {
     return out;
 }
 
-std::string EngineRuntime::formatDetailedConfigSummary() const {
-    const MokzConfig cfg = config();
-    std::string out;
-    out.reserve(128);
-    out += "profile=";
-    out += toString(cfg.profile);
-    out += " user_dict=";
-    out += toBoolString(cfg.userDict);
-    out += " user_dict_rescore=";
-    out += toBoolString(cfg.userDictRescore);
-    out += " learning=";
-    out += toBoolString(cfg.learning);
-    out += " learning_rescore=";
-    out += toBoolString(cfg.learningRescore);
-    return out;
-}
-
 std::vector<std::string> EngineRuntime::loadAndApplyConfigFile(
     const std::filesystem::path& configPath) {
     std::lock_guard<std::mutex> lock(configMutex_);

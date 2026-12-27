@@ -4,7 +4,6 @@
 #include "mokz/platform/storage_paths.hpp"
 
 #include <algorithm>
-#include <cerrno>
 #include <limits>
 #include <unordered_set>
 #include <utility>
@@ -18,10 +17,8 @@
 #endif
 #include <windows.h>
 #else
-#include <fcntl.h>
+#include <cerrno>
 #include <iconv.h>
-#include <sys/stat.h>
-#include <unistd.h>
 #endif
 
 namespace mokz {
@@ -230,121 +227,45 @@ bool readRegularFileBounded(const std::filesystem::path& path,
                             std::string& outBytes,
                             bool& outExists,
                             std::string& outError) {
-    outBytes.clear();
-    outExists = false;
     outError.clear();
-
-#if defined(_WIN32)
-    HANDLE h = ::CreateFileW(
-        path.c_str(),
-        GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-        nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-        const DWORD err = ::GetLastError();
-        if (allowMissing && (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)) {
-            return true;
+    std::uint32_t osErr = 0u;
+    const platform::BoundedReadStatus st = platform::readRegularFileBounded(
+        path, maxBytes, allowMissing, outBytes, outExists, &osErr);
+    if (st == platform::BoundedReadStatus::Ok) {
+        return true;
+    }
+    switch (st) {
+    case platform::BoundedReadStatus::NotRegularFile:
+#if !defined(_WIN32)
+        if (osErr == static_cast<std::uint32_t>(ELOOP)) {
+            outError = "シンボリックリンクは読み込めません。";
+            break;
         }
-        outExists = true;
-        outError = "ファイルを開けませんでした（Win32 error " + std::to_string(err) + "）。";
-        return false;
-    }
-
-    outExists = true;
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (::GetFileType(h) != FILE_TYPE_DISK ||
-        !::GetFileInformationByHandle(h, &info) ||
-        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
-        ::CloseHandle(h);
-        outError = "通常ファイルではないため読み込めません。";
-        return false;
-    }
-
-    LARGE_INTEGER fileSize{};
-    if (::GetFileSizeEx(h, &fileSize) && fileSize.QuadPart > static_cast<LONGLONG>(maxBytes)) {
-        ::CloseHandle(h);
-        outError = "ファイルサイズが上限（" + std::to_string(maxBytes / (1024u * 1024u)) +
-                   " MiB）を超えています。";
-        return false;
-    }
-
-    char buf[4096];
-    while (true) {
-        DWORD readBytes = 0;
-        if (!::ReadFile(h, buf, static_cast<DWORD>(sizeof(buf)), &readBytes, nullptr)) {
-            const DWORD err = ::GetLastError();
-            ::CloseHandle(h);
-            outBytes.clear();
-            outError = "ファイルの読み込みに失敗しました（Win32 error " + std::to_string(err) + "）。";
-            return false;
-        }
-        if (readBytes == 0u) break;
-        if (outBytes.size() + static_cast<size_t>(readBytes) > maxBytes) {
-            ::CloseHandle(h);
-            outBytes.clear();
-            outError = "ファイルサイズが上限（" + std::to_string(maxBytes / (1024u * 1024u)) +
-                       " MiB）を超えています。";
-            return false;
-        }
-        outBytes.append(buf, static_cast<size_t>(readBytes));
-    }
-    ::CloseHandle(h);
-    return true;
-#else
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) {
-        const int err = errno;
-        if (allowMissing && err == ENOENT) {
-            return true;
-        }
-        outExists = true;
-        outError = (err == ELOOP)
-                       ? "シンボリックリンクは読み込めません。"
-                       : ("ファイルを開けませんでした（errno " + std::to_string(err) + "）。");
-        return false;
-    }
-
-    outExists = true;
-    struct stat st {};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        ::close(fd);
-        outError = "通常ファイルではないため読み込めません。";
-        return false;
-    }
-    if (st.st_size > 0 && static_cast<uint64_t>(st.st_size) > static_cast<uint64_t>(maxBytes)) {
-        ::close(fd);
-        outError = "ファイルサイズが上限（" + std::to_string(maxBytes / (1024u * 1024u)) +
-                   " MiB）を超えています。";
-        return false;
-    }
-
-    char buf[4096];
-    while (true) {
-        const ssize_t n = ::read(fd, buf, sizeof(buf));
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            const int err = errno;
-            ::close(fd);
-            outBytes.clear();
-            outError = "ファイルの読み込みに失敗しました（errno " + std::to_string(err) + "）。";
-            return false;
-        }
-        if (n == 0) break;
-        if (outBytes.size() + static_cast<size_t>(n) > maxBytes) {
-            ::close(fd);
-            outBytes.clear();
-            outError = "ファイルサイズが上限（" + std::to_string(maxBytes / (1024u * 1024u)) +
-                       " MiB）を超えています。";
-            return false;
-        }
-        outBytes.append(buf, static_cast<size_t>(n));
-    }
-    ::close(fd);
-    return true;
 #endif
+        outError = "通常ファイルではないため読み込めません。";
+        break;
+    case platform::BoundedReadStatus::TooLarge:
+        outError = "ファイルサイズが上限（" + std::to_string(maxBytes / (1024u * 1024u)) +
+                   " MiB）を超えています。";
+        break;
+    case platform::BoundedReadStatus::ReadFailed:
+#if defined(_WIN32)
+        outError = "ファイルの読み込みに失敗しました（Win32 error " + std::to_string(osErr) + "）。";
+#else
+        outError = "ファイルの読み込みに失敗しました（errno " + std::to_string(osErr) + "）。";
+#endif
+        break;
+    case platform::BoundedReadStatus::Missing:
+    case platform::BoundedReadStatus::OpenFailed:
+    case platform::BoundedReadStatus::Ok:
+#if defined(_WIN32)
+        outError = "ファイルを開けませんでした（Win32 error " + std::to_string(osErr) + "）。";
+#else
+        outError = "ファイルを開けませんでした（errno " + std::to_string(osErr) + "）。";
+#endif
+        break;
+    }
+    return false;
 }
 
 struct PairHash {

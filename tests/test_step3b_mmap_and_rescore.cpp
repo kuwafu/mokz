@@ -5,7 +5,7 @@
 #include "mokz/storage/history_bin.hpp"
 #include "mokz/storage/history_manager.hpp"
 #include "mokz/storage/user_dict.hpp"
-#include "mokz/storage/user_dict_bin.hpp"
+#include <stage1_engine.hpp>
 
 #include <chrono>
 #include <cmath>
@@ -65,23 +65,26 @@ struct TempDirGuard {
     }
 };
 
-void testUserDictBinCompileLookupAndGeneration() {
-    TempDirGuard tmp("udbin");
-    const fs::path binPath = tmp.dir / "user_dict.bin";
+void testUserDictSnapshotLookupAndToggle() {
+    TempDirGuard tmp("ud_snap");
+    const fs::path tsvPath = tmp.dir / "user_dict.tsv";
+    {
+        std::ofstream ofs(tsvPath);
+        ofs << "もくず\tMokz\t名詞\n";
+        ofs << "もくず\t藻屑\t名詞\n";
+        ofs << "てすと\tテスト語\t名詞\n";
+        ofs << "てすとじしょ\tテスト辞書\t名詞\n";
+    }
 
-    std::vector<mokz::UserDictEntry> entries1 = {
-        {"もくず", "Mokz", 1851u, 1851u, 1500},
-        {"もくず", "藻屑", 1851u, 1851u, 1600},
-        {"てすと", "テスト語", 1851u, 1851u, 1500},
-        {"てすとじしょ", "テスト辞書", 1851u, 1851u, 1500},
-    };
-    EXPECT_TRUE(mokz::MappedUserDict::compileToFileAtomically(binPath, entries1, 1u));
-
-    auto snap1 = mokz::MappedUserDict::open(binPath);
-    EXPECT_TRUE(snap1 != nullptr && snap1->isValid());
-    EXPECT_EQ(snap1->generation(), uint64_t{1u});
-    EXPECT_EQ(snap1->entryCount(), uint32_t{4u});
-    EXPECT_EQ(snap1->readingCount(), uint32_t{3u});
+    mokz::UserDict ud;
+    auto warns = ud.loadFromFile(tsvPath);
+    EXPECT_TRUE(warns.empty());
+    auto snap1 = ud.snapshot();
+    EXPECT_TRUE(snap1 != nullptr && !snap1->empty());
+    EXPECT_EQ(snap1->size(), size_t{4u});
+    EXPECT_TRUE(snap1->contains("もくず", "Mokz"));
+    EXPECT_TRUE(snap1->contains("もくず", "藻屑"));
+    EXPECT_FALSE(snap1->contains("もくず", "存在しない"));
 
     const auto ex = snap1->getExact("もくず");
     EXPECT_EQ(ex.size(), size_t{2u});
@@ -93,83 +96,40 @@ void testUserDictBinCompileLookupAndGeneration() {
     EXPECT_EQ(pref[0], std::string("テスト語"));
     EXPECT_EQ(pref[1], std::string("テスト辞書"));
 
+    const auto view = snap1->makeStage1View();
+    EXPECT_TRUE(view.ctx != nullptr);
     uint32_t outIdx[8]{};
     size_t outBytes[8]{};
-    const size_t mc = snap1->matchPrefixes("てすとじしょです", outIdx, outBytes, 8u);
+    const size_t mc = view.match_prefixes(view.ctx, "てすとじしょです", outIdx, outBytes, 8u);
     EXPECT_EQ(mc, size_t{2u});
     EXPECT_EQ(outBytes[0], std::string("てすと").size());
     EXPECT_EQ(outBytes[1], std::string("てすとじしょ").size());
 
-    int16_t boostQ8 = 99;
-    EXPECT_TRUE(snap1->findScoreBoostQ8("もくず", "Mokz", boostQ8));
-    EXPECT_EQ(boostQ8, int16_t{0});
-    EXPECT_FALSE(snap1->findScoreBoostQ8("もくず", "存在しない", boostQ8));
-
-    // generation=2 へ差し替えた後でも、旧 shared_ptr(snap1) は破壊されず読めること（Windows 互換の世代ファイル）
-    const fs::path binPath2 = tmp.dir / "user_dict.g2.bin";
-    std::vector<mokz::UserDictEntry> entries2 = {
-        {"しんご", "新語", 1851u, 1851u, 1500},
-    };
-    EXPECT_TRUE(mokz::MappedUserDict::compileToFileAtomically(binPath2, entries2, 2u));
-
-    uint64_t probed = 0u;
-    EXPECT_TRUE(mokz::MappedUserDict::probeGeneration(binPath2, probed));
-    EXPECT_EQ(probed, uint64_t{2u});
-
-    auto snap2 = mokz::MappedUserDict::open(binPath2);
-    EXPECT_TRUE(snap2 != nullptr && snap2->isValid());
-    EXPECT_EQ(snap2->generation(), uint64_t{2u});
-    EXPECT_EQ(snap2->getExact("しんご").size(), size_t{1u});
-    EXPECT_EQ(snap1->generation(), uint64_t{1u});
-    EXPECT_EQ(snap1->getExact("もくず").size(), size_t{2u});
-
-    // 破損ファイル (CRC 不一致) は open() が安全に nullptr を返すこと
-    const fs::path badPath = tmp.dir / "corrupt_user_dict.bin";
-    {
-        fs::copy_file(binPath, badPath);
-        std::fstream fsBad(badPath, std::ios::in | std::ios::out | std::ios::binary);
-        fsBad.seekp(static_cast<std::streamoff>(sizeof(mokz::UserDictBinHeader)));
-        const char flip = 0x7F;
-        fsBad.write(&flip, 1);
+    // .bin キャッシュファイルが生成されないこと（AUD-17）
+    bool foundBin = false;
+    for (const auto& ent : fs::directory_iterator(tmp.dir)) {
+        if (ent.path().extension() == ".bin") {
+            foundBin = true;
+        }
     }
-    EXPECT_TRUE(mokz::MappedUserDict::open(badPath) == nullptr);
-}
+    EXPECT_FALSE(foundBin);
 
-void testUserDictCompilesMappedBinary() {
-    TempDirGuard tmp("ud_wrap");
-    const fs::path tsvPath = tmp.dir / "user_dict.tsv";
+    // 再読込後も旧 shared_ptr (snap1) は不変で安全に参照できること
     {
         std::ofstream ofs(tsvPath);
-        ofs << "もくず\tMokz\t名詞\n";
-    }
-
-    mokz::UserDict ud;
-    auto warns = ud.loadFromFile(tsvPath);
-    EXPECT_TRUE(warns.empty());
-    const fs::path binPath1 = ud.mappedBinPath();
-    EXPECT_TRUE(!binPath1.empty() && fs::exists(binPath1));
-    EXPECT_EQ(ud.mappedGeneration(), uint64_t{1u});
-    auto m1 = ud.mappedSnapshot();
-    EXPECT_TRUE(m1 != nullptr && m1->getExact("もくず").size() == 1u);
-
-    {
-        std::ofstream ofs(tsvPath);
-        ofs << "もくず\tMokz\t名詞\n";
-        ofs << "へんかん\t変換\t名詞\n";
+        ofs << "しんご\t新語\t名詞\n";
     }
     warns = ud.loadFromFile(tsvPath);
     EXPECT_TRUE(warns.empty());
-    const fs::path binPath2 = ud.mappedBinPath();
-    EXPECT_TRUE(!binPath2.empty() && fs::exists(binPath2));
-    EXPECT_TRUE(ud.mappedGeneration() > m1->generation());
-    EXPECT_EQ(ud.mappedSnapshot()->getExact("へんかん").size(), size_t{1u});
-    EXPECT_EQ(m1->getExact("もくず").size(), size_t{1u});
+    auto snap2 = ud.snapshot();
+    EXPECT_TRUE(snap2 != nullptr);
+    EXPECT_EQ(snap2->getExact("しんご").size(), size_t{1u});
+    EXPECT_EQ(snap1->getExact("もくず").size(), size_t{2u});
 
-    // user_dict = false で非破壊・mappedDict 解放
+    // user_dict = false で非破壊・スナップショット解放
     ud.setEnabled(false);
-    EXPECT_TRUE(ud.mappedSnapshot() == nullptr);
+    EXPECT_TRUE(ud.snapshot() == nullptr);
     EXPECT_TRUE(fs::exists(tsvPath));
-    EXPECT_TRUE(fs::exists(binPath2));
 }
 
 void testHistoryBinCoreUndoSeqlockAndRecovery() {
@@ -472,10 +432,10 @@ void testParentChildToggleTruthTableAndHotReload() {
                 EXPECT_EQ(rt.effectiveLearningRescore(), parent && child);
 
                 if (!parent) {
-                    EXPECT_TRUE(rt.userDict().mappedSnapshot() == nullptr);
+                    EXPECT_TRUE(rt.userDict().snapshot() == nullptr);
                     EXPECT_FALSE(rt.history().lookupHistoryBin("かんじ", "漢字").found);
                 } else {
-                    EXPECT_TRUE(rt.userDict().mappedSnapshot() != nullptr);
+                    EXPECT_TRUE(rt.userDict().snapshot() != nullptr);
                     EXPECT_TRUE(rt.history().lookupHistoryBin("かんじ", "漢字").found);
                 }
             }
@@ -494,10 +454,6 @@ void testParentChildToggleTruthTableAndHotReload() {
         // 既存互換: formatConfigSummary() は 3 項目固定を維持
         EXPECT_EQ(rt.formatConfigSummary(),
                   std::string("profile=mozc user_dict=true learning=true"));
-        EXPECT_TRUE(rt.formatDetailedConfigSummary().find("user_dict_rescore=false") !=
-                    std::string::npos);
-        EXPECT_TRUE(rt.formatDetailedConfigSummary().find("learning_rescore=false") !=
-                    std::string::npos);
     }
 
     // 2. ホットリロード伝播（mtime / size 変化検知）
@@ -538,7 +494,7 @@ void testParentChildToggleTruthTableAndHotReload() {
         EXPECT_FALSE(rt.effectiveLearningRescore());
         EXPECT_EQ(rt.formatConfigSummary(),
                   std::string("profile=mozc user_dict=true learning=true"));
-        EXPECT_TRUE(rt.userDict().mappedSnapshot() != nullptr);
+        EXPECT_TRUE(rt.userDict().snapshot() != nullptr);
         EXPECT_TRUE(rt.history().lookupHistoryBin("かんじ", "漢字").found);
 
         // 親 false / 子 true へホットリロード -> 実効値は false かつ参照遮断
@@ -558,7 +514,7 @@ void testParentChildToggleTruthTableAndHotReload() {
         EXPECT_FALSE(rt.learningEnabled());
         EXPECT_TRUE(rt.learningRescoreEnabled());
         EXPECT_FALSE(rt.effectiveLearningRescore());
-        EXPECT_TRUE(rt.userDict().mappedSnapshot() == nullptr);
+        EXPECT_TRUE(rt.userDict().snapshot() == nullptr);
         EXPECT_FALSE(rt.history().lookupHistoryBin("かんじ", "漢字").found);
     }
 }
@@ -785,7 +741,7 @@ void testPackAHistoryUndoGcReseedAndAtomicTmp() {
         EXPECT_TRUE(reloaded.getDecayExact("ごがくしゅう").empty());
     }
 
-    // 4. UserDict の非 ASCII パス・再起動後世代単調増加・旧 .g*.bin 掃除
+    // 4. UserDict の非 ASCII パスロード（.bin キャッシュ非生成）
     {
         const fs::path udDir = tmp.dir / "ud_gen";
         fs::create_directories(udDir);
@@ -794,34 +750,13 @@ void testPackAHistoryUndoGcReseedAndAtomicTmp() {
             std::ofstream ofs(tsvPath);
             ofs << "もくず\tMokz\t名詞\n";
         }
-        // レガシー旧世代ファイル (.g1.bin) を置いておくと、新規ロードは g2 以上になる
-        const fs::path legacyBin = udDir / mokz::platform::pathFromUtf8("ユーザー辞書.g1.bin");
-        {
-            std::ofstream ofs(legacyBin, std::ios::binary);
-            ofs << "legacy";
-        }
-
-        fs::path binGen2;
-        {
-            mokz::UserDict ud1;
-            const auto warns = ud1.loadFromFile(tsvPath);
-            EXPECT_TRUE(warns.empty());
-            EXPECT_EQ(ud1.mappedGeneration(), uint64_t{2u});
-            binGen2 = ud1.mappedBinPath();
-            EXPECT_TRUE(!binGen2.empty() && fs::exists(binGen2));
-            // 旧レガシー .g1.bin は掃除されていること
-            EXPECT_FALSE(fs::exists(legacyBin));
-        }
-
-        // 別インスタンス（再起動模擬）で再ロード -> 既存最大世代+1 (=3) になり、旧世代 binGen2 が掃除されること
-        {
-            mokz::UserDict ud2;
-            const auto warns = ud2.loadFromFile(tsvPath);
-            EXPECT_TRUE(warns.empty());
-            EXPECT_EQ(ud2.mappedGeneration(), uint64_t{3u});
-            const fs::path binGen3 = ud2.mappedBinPath();
-            EXPECT_TRUE(!binGen3.empty() && fs::exists(binGen3));
-            EXPECT_FALSE(fs::exists(binGen2));
+        mokz::UserDict ud1;
+        const auto warns = ud1.loadFromFile(tsvPath);
+        EXPECT_TRUE(warns.empty());
+        const auto snap = ud1.snapshot();
+        EXPECT_TRUE(snap != nullptr && snap->contains("もくず", "Mokz"));
+        for (const auto& ent : fs::directory_iterator(udDir)) {
+            EXPECT_TRUE(ent.path().extension() != ".bin");
         }
     }
 
@@ -866,53 +801,7 @@ void testPackAHistoryUndoGcReseedAndAtomicTmp() {
 void testSession4Regressions() {
     TempDirGuard tmp("session4");
 
-    // 1. MappedUserDict::probeGeneration() が破損 CRC / 範囲外オフセット / 過大サイズを拒否すること (1-1)
-    {
-        const fs::path goodPath = tmp.dir / "ud_valid.g7.bin";
-        const std::vector<mokz::UserDictEntry> entries = {
-            {"もくず", "Mokz", 1851u, 1851u, 2000},
-        };
-        std::string err;
-        EXPECT_TRUE(mokz::MappedUserDict::compileToFileAtomically(goodPath, entries, 7u, &err));
-
-        uint64_t gen = 0u;
-        EXPECT_TRUE(mokz::MappedUserDict::probeGeneration(goodPath, gen));
-        EXPECT_EQ(gen, uint64_t{7u});
-
-        std::ifstream ifs(goodPath, std::ios::binary);
-        std::string bytes((std::istreambuf_iterator<char>(ifs)),
-                          std::istreambuf_iterator<char>());
-        EXPECT_TRUE(bytes.size() > sizeof(mokz::UserDictBinHeader));
-
-        // 1-a. ペイロード 1 バイト反転（CRC 不一致）
-        {
-            const fs::path badCrcPath = tmp.dir / "ud_bad_crc.g7.bin";
-            std::string bad = bytes;
-            bad.back() = static_cast<char>(bad.back() ^ 0xFF);
-            std::ofstream ofs(badCrcPath, std::ios::binary);
-            ofs.write(bad.data(), static_cast<std::streamsize>(bad.size()));
-            ofs.close();
-            uint64_t badGen = 99u;
-            EXPECT_FALSE(mokz::MappedUserDict::probeGeneration(badCrcPath, badGen));
-        }
-
-        // 1-b. string_pool_off をファイル末尾超の範囲外へ改竄
-        {
-            const fs::path badOffPath = tmp.dir / "ud_bad_off.g7.bin";
-            std::string bad = bytes;
-            mokz::UserDictBinHeader hdr{};
-            std::memcpy(&hdr, bad.data(), sizeof(hdr));
-            hdr.string_pool_off = static_cast<uint64_t>(bad.size()) + 64ULL;
-            std::memcpy(bad.data(), &hdr, sizeof(hdr));
-            std::ofstream ofs(badOffPath, std::ios::binary);
-            ofs.write(bad.data(), static_cast<std::streamsize>(bad.size()));
-            ofs.close();
-            uint64_t badGen = 99u;
-            EXPECT_FALSE(mokz::MappedUserDict::probeGeneration(badOffPath, badGen));
-        }
-    }
-
-    // 2. 9〜15 文字（25〜47B）の読みが HistoryManager -> history.bin に学習され、
+    // 1. 9〜15 文字（25〜47B）の読みが HistoryManager -> history.bin に学習され、
     //    DecayHistory の 24B 上限は維持されること
     {
         const fs::path userDir = tmp.dir / "long_yomi_hist";
@@ -1002,7 +891,7 @@ void testSession4Regressions() {
         }
         EXPECT_TRUE(hasDecayWarn);
 
-        // 3-c. 破損した user_dict.g1.bin があっても user_dict.tsv から再ビルドして引き継げること
+        // 3-c. 孤立した旧 user_dict.g1.bin があっても user_dict.tsv から正常ロードできること
         const fs::path udDir = tmp.dir / "ud_rebuild";
         fs::create_directories(udDir);
         const fs::path tsvPath = udDir / "user_dict.tsv";
@@ -1017,8 +906,8 @@ void testSession4Regressions() {
         mokz::UserDict ud;
         const auto udWarns = ud.loadFromFile(tsvPath);
         EXPECT_TRUE(udWarns.empty());
-        const auto snap = ud.mappedSnapshot();
-        EXPECT_TRUE(snap != nullptr && snap->isValid());
+        const auto snap = ud.snapshot();
+        EXPECT_TRUE(snap != nullptr && !snap->empty());
         const auto ex = snap->getExact("もくず");
         EXPECT_EQ(ex.size(), size_t{1u});
         EXPECT_EQ(ex[0], std::string("藻屑"));
@@ -1028,8 +917,7 @@ void testSession4Regressions() {
 } // namespace
 
 int main() {
-    testUserDictBinCompileLookupAndGeneration();
-    testUserDictCompilesMappedBinary();
+    testUserDictSnapshotLookupAndToggle();
     testHistoryBinCoreUndoSeqlockAndRecovery();
     testHistoryBinGcAndLegacySeed();
     testConfigChildTogglesParseAndUpdate();

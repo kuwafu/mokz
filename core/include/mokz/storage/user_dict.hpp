@@ -1,6 +1,5 @@
 #pragma once
 
-#include "mokz/storage/user_dict_bin.hpp"
 #include "mokz/storage/user_dict_import.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -36,6 +35,7 @@ struct UserDictSnapshot {
     bool empty() const noexcept { return entries.empty(); }
     size_t size() const noexcept { return entries.size(); }
 
+    bool contains(std::string_view yomi, std::string_view surface) const noexcept;
     std::vector<std::string> getExact(std::string_view yomi) const;
     std::vector<std::string> getPrefix(std::string_view prefix, size_t maxResults = 50) const;
 
@@ -74,19 +74,11 @@ public:
     void clear();
 
     std::shared_ptr<const UserDictSnapshot> snapshot() const noexcept;
-    std::shared_ptr<const MappedUserDict> mappedSnapshot() const noexcept;
-    uint64_t mappedGeneration() const noexcept;
-    std::filesystem::path mappedBinPath() const;
     std::vector<std::string> getExact(std::string_view yomi) const;
     std::vector<std::string> getPrefix(std::string_view prefix, size_t maxResults = 50) const;
     size_t size() const noexcept;
 
 private:
-    struct RetiredBin {
-        std::filesystem::path             path;
-        std::weak_ptr<const MappedUserDict> ref;
-    };
-
     std::vector<std::string> loadFromFileLocked(const std::filesystem::path& path);
 
     mutable std::mutex                      mutex_;
@@ -94,10 +86,6 @@ private:
     bool                                    lastLoadSucceeded_ = true;
     std::filesystem::path                   configuredPath_;
     std::shared_ptr<const UserDictSnapshot> activeSnapshot_;
-    std::shared_ptr<const MappedUserDict>   mappedDict_;
-    std::filesystem::path                   currentBinPath_;
-    std::vector<RetiredBin>                 retiredBins_;
-    uint64_t                                nextGeneration_ = 1u;
 };
 
 } // namespace mokz

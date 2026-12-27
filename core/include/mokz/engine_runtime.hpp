@@ -79,7 +79,6 @@ public:
         return static_cast<KeymapProfile>(profileAtomic_.load(std::memory_order_acquire));
     }
     std::string formatConfigSummary() const;
-    std::string formatDetailedConfigSummary() const;
 
     // config.ini（空指定時は resolveDefaultConfigPath()）を読み込んで適用し、監視対象パスと
     // ファイル署名（mtime / size）を記録して診断警告を返す。欠損時は自動作成しない。

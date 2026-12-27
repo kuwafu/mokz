@@ -239,6 +239,71 @@ bool appendPrivateFile(const std::filesystem::path& targetPath,
     }
 }
 
+BoundedReadStatus readRegularFileBounded(const std::filesystem::path& path,
+                                         size_t maxBytes,
+                                         bool allowMissing,
+                                         std::string& outBytes,
+                                         bool& outExists,
+                                         std::uint32_t* outOsError) noexcept {
+    outBytes.clear();
+    outExists = false;
+    if (outOsError != nullptr) *outOsError = 0u;
+    if (path.empty()) {
+        return allowMissing ? BoundedReadStatus::Ok : BoundedReadStatus::Missing;
+    }
+
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+        const int err = errno;
+        if (outOsError != nullptr) *outOsError = static_cast<std::uint32_t>(err);
+        if (err == ENOENT) {
+            return allowMissing ? BoundedReadStatus::Ok : BoundedReadStatus::Missing;
+        }
+        outExists = true;
+        return (err == ELOOP) ? BoundedReadStatus::NotRegularFile : BoundedReadStatus::OpenFailed;
+    }
+
+    struct FdGuard {
+        int fd;
+        ~FdGuard() noexcept {
+            if (fd >= 0) ::close(fd);
+        }
+    } guard{fd};
+
+    outExists = true;
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        return BoundedReadStatus::NotRegularFile;
+    }
+    if (st.st_size > 0 && static_cast<uint64_t>(st.st_size) > static_cast<uint64_t>(maxBytes)) {
+        return BoundedReadStatus::TooLarge;
+    }
+
+    try {
+        char buf[4096];
+        while (true) {
+            const ssize_t n = ::read(fd, buf, sizeof(buf));
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                const int err = errno;
+                if (outOsError != nullptr) *outOsError = static_cast<std::uint32_t>(err);
+                outBytes.clear();
+                return BoundedReadStatus::ReadFailed;
+            }
+            if (n == 0) break;
+            if (static_cast<size_t>(n) > maxBytes - outBytes.size()) {
+                outBytes.clear();
+                return BoundedReadStatus::TooLarge;
+            }
+            outBytes.append(buf, static_cast<size_t>(n));
+        }
+        return BoundedReadStatus::Ok;
+    } catch (...) {
+        outBytes.clear();
+        return BoundedReadStatus::ReadFailed;
+    }
+}
+
 ScopedFileLock::ScopedFileLock(const std::filesystem::path& lockPath)
     : fd_(-1), acquired_(false), counted_(false) {
     if (lockPath.empty()) return;

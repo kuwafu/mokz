@@ -98,18 +98,16 @@ public:
     }
 
     static inline float computeUserDictDeltaLogOdds(
-        const MappedUserDict* mappedUd,
+        const UserDictSnapshot* udSnap,
         std::string_view yomi,
         std::string_view cand,
         const std::vector<hp_ime::WordSegment>* segs) noexcept
     {
-        if (mappedUd == nullptr || !mappedUd->isValid()) {
+        if (udSnap == nullptr || udSnap->empty()) {
             return 0.0f;
         }
-        int16_t boostQ8 = 0;
-        if (!yomi.empty() && !cand.empty() && mappedUd->findScoreBoostQ8(yomi, cand, boostQ8)) {
-            const float extra = static_cast<float>(boostQ8) / 256.0f;
-            return std::clamp(kUserDictBaseBoostLogOdds + extra,
+        if (!yomi.empty() && !cand.empty() && udSnap->contains(yomi, cand)) {
+            return std::clamp(kUserDictBaseBoostLogOdds,
                               -kUserDictMaxBoostLogOdds, kUserDictMaxBoostLogOdds);
         }
         if (segs != nullptr) {
@@ -121,9 +119,8 @@ public:
                 const std::string_view segSurf =
                     seg.surface.empty() ? segYomi : std::string_view(seg.surface);
                 if (!segYomi.empty() && !segSurf.empty() &&
-                    mappedUd->findScoreBoostQ8(segYomi, segSurf, boostQ8)) {
-                    const float extra = static_cast<float>(boostQ8) / 256.0f;
-                    totalDelta += kUserDictBaseBoostLogOdds + extra;
+                    udSnap->contains(segYomi, segSurf)) {
+                    totalDelta += kUserDictBaseBoostLogOdds;
                     matched = true;
                 }
             }
@@ -167,8 +164,8 @@ public:
 
         const bool doUser = runtime.effectiveUserDictRescore();
         const bool doHist = runtime.effectiveLearningRescore();
-        const auto mappedUd = doUser ? runtime.userDict().mappedSnapshot() : nullptr;
-        const MappedUserDict* udPtr = (mappedUd && mappedUd->isValid()) ? mappedUd.get() : nullptr;
+        const auto udSnap = doUser ? runtime.userDict().snapshot() : nullptr;
+        const UserDictSnapshot* udPtr = (udSnap && !udSnap->empty()) ? udSnap.get() : nullptr;
 
         for (size_t i = 0; i < n; ++i) {
             const float base = sanitizeRankScore(scores[i]);

@@ -1,28 +1,11 @@
 #include "mokz/storage/user_dict.hpp"
 #include "mokz/storage/user_dict_import.hpp"
 #include "mokz/input/kana_utils.hpp"
+#include "mokz/platform/storage_paths.hpp"
 #include <stage1_engine.hpp>
 
 #include <algorithm>
-#include <fstream>
-#include <limits>
 #include <unordered_set>
-
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#else
-#include <cerrno>
-#include <fcntl.h>
-#include <signal.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#endif
 
 namespace mokz {
 
@@ -45,120 +28,6 @@ void finalizeDictWarnings(std::vector<std::string>& warnings, size_t suppressedC
     }
 }
 
-using NativeStr = std::filesystem::path::string_type;
-
-NativeStr toNativeAscii(std::string_view ascii) {
-    return NativeStr(ascii.begin(), ascii.end());
-}
-
-uint64_t currentProcessId() noexcept {
-#if defined(_WIN32)
-    return static_cast<uint64_t>(::GetCurrentProcessId());
-#else
-    return static_cast<uint64_t>(::getpid());
-#endif
-}
-
-bool isPidDefinitelyDead(uint64_t pid) noexcept {
-    if (pid == 0u) return false;
-#if defined(_WIN32)
-    if (pid > static_cast<uint64_t>((std::numeric_limits<DWORD>::max)())) {
-        return false;
-    }
-    HANDLE h = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
-    if (h == nullptr) {
-        return ::GetLastError() == ERROR_INVALID_PARAMETER;
-    }
-    DWORD exitCode = 0u;
-    const BOOL ok = ::GetExitCodeProcess(h, &exitCode);
-    ::CloseHandle(h);
-    return ok != 0 && exitCode != STILL_ACTIVE;
-#else
-    if (pid > static_cast<uint64_t>((std::numeric_limits<pid_t>::max)())) {
-        return false;
-    }
-    if (::kill(static_cast<pid_t>(pid), 0) == 0) {
-        return false;
-    }
-    return errno == ESRCH;
-#endif
-}
-
-// <stem>.g<gen>.bin または <stem>.g<gen>.p<pid>.bin をネイティブ文字列で厳密解析する
-// （Windows の非 ASCII ユーザー名で .string() 変換・例外を起こさない）
-bool parseGenBinFilename(const NativeStr& filename,
-                         const NativeStr& stemNative,
-                         uint64_t& outGen,
-                         uint64_t& outPid) noexcept {
-    outGen = 0u;
-    outPid = 0u;
-    if (stemNative.empty()) return false;
-    const NativeStr prefix = stemNative + toNativeAscii(".g");
-    const NativeStr suffix = toNativeAscii(".bin");
-    if (filename.size() <= prefix.size() + suffix.size()) return false;
-    if (filename.compare(0u, prefix.size(), prefix) != 0) return false;
-    if (filename.compare(filename.size() - suffix.size(), suffix.size(), suffix) != 0) return false;
-
-    const size_t bodyStart = prefix.size();
-    const size_t bodyEnd   = filename.size() - suffix.size();
-    size_t pos = bodyStart;
-    uint64_t gen = 0u;
-    while (pos < bodyEnd &&
-           filename[pos] >= static_cast<NativeStr::value_type>('0') &&
-           filename[pos] <= static_cast<NativeStr::value_type>('9')) {
-        const uint64_t d = static_cast<uint64_t>(filename[pos] - static_cast<NativeStr::value_type>('0'));
-        if (pos == bodyStart && d == 0u) return false;
-        if (gen > (std::numeric_limits<uint64_t>::max)() / 10u) return false;
-        gen = gen * 10u + d;
-        ++pos;
-    }
-    if (pos == bodyStart || gen == 0u) return false;
-
-    uint64_t pid = 0u;
-    if (pos < bodyEnd) {
-        if (filename[pos] != static_cast<NativeStr::value_type>('.') ||
-            pos + 2u >= bodyEnd ||
-            filename[pos + 1u] != static_cast<NativeStr::value_type>('p')) {
-            return false;
-        }
-        pos += 2u;
-        const size_t pidStart = pos;
-        while (pos < bodyEnd &&
-               filename[pos] >= static_cast<NativeStr::value_type>('0') &&
-               filename[pos] <= static_cast<NativeStr::value_type>('9')) {
-            const uint64_t d = static_cast<uint64_t>(filename[pos] - static_cast<NativeStr::value_type>('0'));
-            if (pid > (std::numeric_limits<uint64_t>::max)() / 10u) return false;
-            pid = pid * 10u + d;
-            ++pos;
-        }
-        if (pos == pidStart || pos != bodyEnd) return false;
-    }
-
-    outGen = gen;
-    outPid = pid;
-    return true;
-}
-
-uint64_t findMaxExistingGeneration(const std::filesystem::path& parentDir,
-                                   const NativeStr& stemNative) noexcept {
-    uint64_t maxGen = 0u;
-    try {
-        std::error_code ec;
-        const std::filesystem::path scanDir = parentDir.empty() ? std::filesystem::path(".") : parentDir;
-        for (const auto& ent : std::filesystem::directory_iterator(scanDir, ec)) {
-            if (ec) break;
-            std::error_code stEc;
-            if (!ent.is_regular_file(stEc) || stEc) continue;
-            uint64_t gen = 0u;
-            uint64_t pid = 0u;
-            if (parseGenBinFilename(ent.path().filename().native(), stemNative, gen, pid)) {
-                if (gen > maxGen) maxGen = gen;
-            }
-        }
-    } catch (...) {}
-    return maxGen;
-}
-
 bool hasAsciiControlChar(std::string_view sv) noexcept {
     for (char c : sv) {
         const unsigned char uc = static_cast<unsigned char>(c);
@@ -174,95 +43,41 @@ bool readUserDictBounded(const std::filesystem::path& path,
                          std::string& outContent,
                          bool& outExists,
                          std::string& outWarning) {
-    outContent.clear();
-    outExists = false;
+    uint32_t osErr = 0u;
+    const platform::BoundedReadStatus st = platform::readRegularFileBounded(
+        path, maxBytes, true, outContent, outExists, &osErr);
+    if (st == platform::BoundedReadStatus::Ok) {
+        return true;
+    }
+    switch (st) {
+    case platform::BoundedReadStatus::OpenFailed:
 #if defined(_WIN32)
-    HANDLE h = ::CreateFileW(
-        path.c_str(),
-        GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-        nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-        const DWORD err = ::GetLastError();
-        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
-            return true;
-        }
-        outExists = true;
-        outWarning = "user_dict.tsv: failed to open file (win32 error " + std::to_string(err) + ")";
-        return false;
-    }
-
-    outExists = true;
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (!::GetFileInformationByHandle(h, &info) ||
-        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
-        ::CloseHandle(h);
-        outWarning = "user_dict.tsv: skipped non-regular file or reparse point";
-        return false;
-    }
-
-    char buf[4096];
-    while (true) {
-        DWORD readBytes = 0;
-        if (!::ReadFile(h, buf, static_cast<DWORD>(sizeof(buf)), &readBytes, nullptr)) {
-            const DWORD err = ::GetLastError();
-            ::CloseHandle(h);
-            outWarning = "user_dict.tsv: failed to read file contents (win32 error " + std::to_string(err) + ")";
-            return false;
-        }
-        if (readBytes == 0) break;
-        if (outContent.size() + static_cast<size_t>(readBytes) > maxBytes) {
-            ::CloseHandle(h);
-            outWarning = "user_dict.tsv: file exceeds max size limit (2 MiB), skipped";
-            return false;
-        }
-        outContent.append(buf, static_cast<size_t>(readBytes));
-    }
-    ::CloseHandle(h);
-    return true;
+        outWarning = "user_dict.tsv: failed to open file (win32 error " + std::to_string(osErr) + ")";
 #else
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) {
-        if (errno == ENOENT) {
-            return true;
-        }
-        outExists = true;
-        outWarning = "user_dict.tsv: failed to open file (errno " + std::to_string(errno) + ")";
-        return false;
-    }
-
-    outExists = true;
-    struct stat st {};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        ::close(fd);
-        outWarning = "user_dict.tsv: skipped non-regular file or symlink";
-        return false;
-    }
-
-    char buf[4096];
-    while (true) {
-        const ssize_t n = ::read(fd, buf, sizeof(buf));
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            const int err = errno;
-            ::close(fd);
-            outWarning = "user_dict.tsv: failed to read file contents (errno " + std::to_string(err) + ")";
-            return false;
-        }
-        if (n == 0) break;
-        if (outContent.size() + static_cast<size_t>(n) > maxBytes) {
-            ::close(fd);
-            outWarning = "user_dict.tsv: file exceeds max size limit (2 MiB), skipped";
-            return false;
-        }
-        outContent.append(buf, static_cast<size_t>(n));
-    }
-    ::close(fd);
-    return true;
+        outWarning = "user_dict.tsv: failed to open file (errno " + std::to_string(osErr) + ")";
 #endif
+        break;
+    case platform::BoundedReadStatus::NotRegularFile:
+#if defined(_WIN32)
+        outWarning = "user_dict.tsv: skipped non-regular file or reparse point";
+#else
+        outWarning = "user_dict.tsv: skipped non-regular file or symlink";
+#endif
+        break;
+    case platform::BoundedReadStatus::TooLarge:
+        outWarning = "user_dict.tsv: file exceeds max size limit (2 MiB), skipped";
+        break;
+    case platform::BoundedReadStatus::ReadFailed:
+    case platform::BoundedReadStatus::Missing:
+    case platform::BoundedReadStatus::Ok:
+#if defined(_WIN32)
+        outWarning = "user_dict.tsv: failed to read file contents (win32 error " + std::to_string(osErr) + ")";
+#else
+        outWarning = "user_dict.tsv: failed to read file contents (errno " + std::to_string(osErr) + ")";
+#endif
+        break;
+    }
+    return false;
 }
 
 std::string_view trimAscii(std::string_view sv) noexcept {
@@ -334,6 +149,18 @@ hp_ime::UserDictNode userDictGetNode(const void* ctx, uint32_t idx) noexcept {
 
 } // namespace
 
+bool UserDictSnapshot::contains(std::string_view yomi, std::string_view surface) const noexcept {
+    if (yomi.empty() || surface.empty() || entries.empty()) return false;
+    const auto it = exactRange.find(yomi);
+    if (it == exactRange.end()) return false;
+    for (size_t i = it->second.first; i < it->second.second; ++i) {
+        if (entries[i].surface == surface) {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::vector<std::string> UserDictSnapshot::getExact(std::string_view yomi) const {
     std::vector<std::string> out;
     const auto it = exactRange.find(yomi);
@@ -380,7 +207,6 @@ void UserDict::setEnabled(bool enabled) {
     enabled_ = enabled;
     if (!enabled_) {
         activeSnapshot_.reset();
-        mappedDict_.reset();
     } else if (!prev && !configuredPath_.empty()) {
         (void)loadFromFileLocked(configuredPath_);
     }
@@ -391,7 +217,6 @@ void UserDict::setEnabledNoLoad(bool enabled) {
     enabled_ = enabled;
     if (!enabled_) {
         activeSnapshot_.reset();
-        mappedDict_.reset();
     }
 }
 
@@ -404,7 +229,6 @@ void UserDict::setPath(const std::filesystem::path& path) {
     std::lock_guard<std::mutex> lock(mutex_);
     configuredPath_ = path;
     activeSnapshot_.reset();
-    mappedDict_.reset();
     if (enabled_ && !configuredPath_.empty()) {
         (void)loadFromFileLocked(configuredPath_);
     }
@@ -414,7 +238,6 @@ void UserDict::setPathNoLoad(const std::filesystem::path& path) {
     std::lock_guard<std::mutex> lock(mutex_);
     configuredPath_ = path;
     activeSnapshot_.reset();
-    mappedDict_.reset();
 }
 
 const std::filesystem::path& UserDict::configuredPath() const noexcept {
@@ -427,7 +250,6 @@ std::vector<std::string> UserDict::loadFromFile(const std::filesystem::path& pat
     configuredPath_ = path;
     if (!enabled_) {
         activeSnapshot_.reset();
-        mappedDict_.reset();
         lastLoadSucceeded_ = true;
         return {};
     }
@@ -442,27 +264,11 @@ bool UserDict::lastLoadSucceeded() const noexcept {
 void UserDict::clear() {
     std::lock_guard<std::mutex> lock(mutex_);
     activeSnapshot_.reset();
-    mappedDict_.reset();
 }
 
 std::shared_ptr<const UserDictSnapshot> UserDict::snapshot() const noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     return activeSnapshot_;
-}
-
-std::shared_ptr<const MappedUserDict> UserDict::mappedSnapshot() const noexcept {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return mappedDict_;
-}
-
-uint64_t UserDict::mappedGeneration() const noexcept {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return mappedDict_ ? mappedDict_->generation() : 0u;
-}
-
-std::filesystem::path UserDict::mappedBinPath() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return currentBinPath_;
 }
 
 std::vector<std::string> UserDict::getExact(std::string_view yomi) const {
@@ -487,7 +293,6 @@ std::vector<std::string> UserDict::loadFromFileLocked(const std::filesystem::pat
     size_t suppressedWarnings = 0u;
     if (path.empty()) {
         activeSnapshot_.reset();
-        mappedDict_.reset();
         lastLoadSucceeded_ = true;
         return warnings;
     }
@@ -505,7 +310,6 @@ std::vector<std::string> UserDict::loadFromFileLocked(const std::filesystem::pat
     }
     if (!exists) {
         activeSnapshot_.reset();
-        mappedDict_.reset();
         lastLoadSucceeded_ = true;
         return warnings;
     }
@@ -646,124 +450,6 @@ std::vector<std::string> UserDict::loadFromFileLocked(const std::filesystem::pat
         }
         snap->exactRange.emplace(snap->entries[i].yomi, std::make_pair(i, j));
         i = j;
-    }
-
-    auto isRetiredInUse = [&](const std::filesystem::path& p) {
-        for (const auto& r : retiredBins_) {
-            if (r.path == p && !r.ref.expired()) {
-                return true;
-            }
-        }
-        return false;
-    };
-
-    auto pruneRetiredAndSweep = [&](const std::filesystem::path& parentDir,
-                                    const NativeStr& stemNative,
-                                    const std::filesystem::path& activePath,
-                                    uint64_t activeGen,
-                                    uint64_t myPid) {
-        retiredBins_.erase(
-            std::remove_if(retiredBins_.begin(), retiredBins_.end(),
-                [&](const RetiredBin& r) {
-                    if (!r.ref.expired()) return false;
-                    if (!r.path.empty() && r.path != activePath) {
-                        std::error_code rmEc;
-                        std::filesystem::remove(r.path, rmEc);
-                    }
-                    return true;
-                }),
-            retiredBins_.end());
-
-        try {
-            std::error_code ec;
-            const std::filesystem::path scanDir = parentDir.empty() ? std::filesystem::path(".") : parentDir;
-            for (const auto& ent : std::filesystem::directory_iterator(scanDir, ec)) {
-                if (ec) break;
-                std::error_code stEc;
-                if (!ent.is_regular_file(stEc) || stEc) continue;
-                const std::filesystem::path candPath = ent.path();
-                if (!activePath.empty() && candPath == activePath) continue;
-                if (isRetiredInUse(candPath)) continue;
-
-                uint64_t candGen = 0u;
-                uint64_t candPid = 0u;
-                if (!parseGenBinFilename(candPath.filename().native(), stemNative, candGen, candPid)) {
-                    continue;
-                }
-                if (activeGen > 0u && candGen >= activeGen && candPid == myPid) {
-                    continue;
-                }
-                const bool safeToRemove =
-                    (candPid == myPid) ||
-                    (candPid == 0u && (activeGen == 0u || candGen < activeGen)) ||
-                    isPidDefinitelyDead(candPid);
-                if (safeToRemove) {
-                    std::error_code rmEc;
-                    std::filesystem::remove(candPath, rmEc);
-                }
-            }
-        } catch (...) {}
-    };
-
-    // 世代付き RO mmap ファイル (<stem>.g<gen>.p<pid>.bin) をコンパイルして差し替える。
-    // Windows NTFS では MapViewOfFile 中の同一ファイル名への上書き置換が拒否されるため、
-    // OS 差異ゼロ・レースゼロで旧 shared_ptr を壊さずに切り替えられる世代ファイル方式を採用。
-    const std::filesystem::path parentDir = path.parent_path();
-    const std::filesystem::path stemPath  = path.stem();
-    const NativeStr stemNative            = stemPath.native();
-    const uint64_t myPid                  = currentProcessId();
-
-    if (!snap->entries.empty()) {
-        const uint64_t maxExisting = findMaxExistingGeneration(parentDir, stemNative);
-        if (maxExisting >= nextGeneration_) {
-            nextGeneration_ = maxExisting + 1u;
-        }
-        const uint64_t gen = nextGeneration_++;
-        std::filesystem::path genPath = parentDir;
-        genPath /= stemPath;
-        genPath += toNativeAscii(".g" + std::to_string(gen) + ".p" + std::to_string(myPid) + ".bin");
-
-        std::string compileErr;
-        if (MappedUserDict::compileToFileAtomically(genPath, snap->entries, gen, &compileErr)) {
-            if (auto mapped = MappedUserDict::open(genPath)) {
-                if (mappedDict_ && !currentBinPath_.empty()) {
-                    retiredBins_.push_back(RetiredBin{currentBinPath_, mappedDict_});
-                }
-                mappedDict_ = std::move(mapped);
-                currentBinPath_ = genPath;
-                pruneRetiredAndSweep(parentDir, stemNative, genPath, gen, myPid);
-            } else {
-                std::error_code rmEc;
-                std::filesystem::remove(genPath, rmEc);
-                if (mappedDict_ && !currentBinPath_.empty()) {
-                    retiredBins_.push_back(RetiredBin{currentBinPath_, mappedDict_});
-                }
-                mappedDict_.reset();
-                currentBinPath_.clear();
-                addDictWarning(warnings, suppressedWarnings,
-                               "user_dict.tsv: failed to open compiled binary cache (generation " +
-                               std::to_string(gen) + "), using in-memory snapshot");
-            }
-        } else {
-            if (mappedDict_ && !currentBinPath_.empty()) {
-                retiredBins_.push_back(RetiredBin{currentBinPath_, mappedDict_});
-            }
-            mappedDict_.reset();
-            currentBinPath_.clear();
-            if (compileErr.empty()) {
-                compileErr = "unknown compile error";
-            }
-            addDictWarning(warnings, suppressedWarnings,
-                           "user_dict.tsv: failed to compile binary cache (" + compileErr +
-                           "), using in-memory snapshot");
-        }
-    } else {
-        if (mappedDict_ && !currentBinPath_.empty()) {
-            retiredBins_.push_back(RetiredBin{currentBinPath_, mappedDict_});
-        }
-        mappedDict_.reset();
-        currentBinPath_.clear();
-        pruneRetiredAndSweep(parentDir, stemNative, {}, 0u, myPid);
     }
 
     finalizeDictWarnings(warnings, suppressedWarnings);

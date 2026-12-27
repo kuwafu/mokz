@@ -10,7 +10,6 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
-#include <fstream>
 #include <iterator>
 #include <list>
 #include <mutex>
@@ -21,21 +20,6 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
-
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#else
-#include <cerrno>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#endif
 
 namespace mokz {
 
@@ -189,8 +173,6 @@ public:
         commitHistory_.push_front(std::make_pair(yomi, word));
         while (commitHistory_.size() > MAX_UNI_HISTORY) commitHistory_.pop_back();
 
-        lastCommittedWord_ = word;
-
         if (!historyPath_.empty()) {
             const size_t uniBytes = 1u + 2u + yomi.size() + 2u + word.size();
             if (historyFileBytes_ + uniBytes >= MAX_HISTORY_FILE_BYTES) {
@@ -288,12 +270,6 @@ public:
         return {commitHistory_.begin(), commitHistory_.end()};
     }
 
-    std::string lastCommittedWord() const {
-        std::shared_lock lock(mutex_);
-        if (!learningEnabled_) return {};
-        return lastCommittedWord_;
-    }
-
     size_t historyFileBytes() const noexcept {
         std::shared_lock lock(mutex_);
         return historyFileBytes_;
@@ -343,69 +319,11 @@ private:
     static bool readHistoryFileBounded(const std::filesystem::path& path,
                                        size_t maxBytes,
                                        std::string& outRaw) {
-        outRaw.clear();
-#if defined(_WIN32)
-        HANDLE h = ::CreateFileW(
-            path.c_str(),
-            GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            nullptr,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-            nullptr);
-        if (h == INVALID_HANDLE_VALUE) return false;
-        BY_HANDLE_FILE_INFORMATION info{};
-        if (!::GetFileInformationByHandle(h, &info) ||
-            (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
-            ::CloseHandle(h);
-            return false;
-        }
-        char buf[4096];
-        while (true) {
-            DWORD readBytes = 0;
-            if (!::ReadFile(h, buf, static_cast<DWORD>(sizeof(buf)), &readBytes, nullptr)) {
-                ::CloseHandle(h);
-                outRaw.clear();
-                return false;
-            }
-            if (readBytes == 0) break;
-            if (outRaw.size() + static_cast<size_t>(readBytes) > maxBytes) {
-                ::CloseHandle(h);
-                outRaw.clear();
-                return false;
-            }
-            outRaw.append(buf, static_cast<size_t>(readBytes));
-        }
-        ::CloseHandle(h);
-        return true;
-#else
-        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-        if (fd < 0) return false;
-        struct stat st {};
-        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-            ::close(fd);
-            return false;
-        }
-        char buf[4096];
-        while (true) {
-            const ssize_t n = ::read(fd, buf, sizeof(buf));
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                ::close(fd);
-                outRaw.clear();
-                return false;
-            }
-            if (n == 0) break;
-            if (outRaw.size() + static_cast<size_t>(n) > maxBytes) {
-                ::close(fd);
-                outRaw.clear();
-                return false;
-            }
-            outRaw.append(buf, static_cast<size_t>(n));
-        }
-        ::close(fd);
-        return true;
-#endif
+        bool exists = false;
+        return platform::readRegularFileBounded(
+                   path, maxBytes, false, outRaw, exists, nullptr) ==
+                   platform::BoundedReadStatus::Ok &&
+               exists;
     }
 
     void saveDecayLocked() const {
@@ -520,7 +438,6 @@ private:
 
     void clearInMemoryLocked() {
         commitHistory_.clear();
-        lastCommittedWord_.clear();
         decayHistory_ = DecayHistory{};
         historyBin_.close();
         historyFileBytes_ = 0u;
@@ -611,7 +528,6 @@ private:
     std::atomic<bool> learningEnabledAtomic_{true};
     std::filesystem::path configuredUserDir_;
     std::deque<std::pair<std::string, std::string>> commitHistory_;
-    std::string lastCommittedWord_;
     std::filesystem::path historyPath_;
     std::filesystem::path decayHistoryPath_;
     std::filesystem::path historyBinPath_;

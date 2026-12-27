@@ -232,7 +232,6 @@ bool MokzSession::expandSingleKanjiCandidates() {
     state_               = SessionState::GAMMA;
     if (focusedSegmentIndex_ >= 0 &&
         focusedSegmentIndex_ < static_cast<int>(currentSegments_.size())) {
-        preSingleKanjiWord_ = currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].word;
         currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].word = currentCandidates_[0].text;
         currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].candidateIndex = 0;
     }
@@ -420,7 +419,6 @@ bool MokzSession::reconvertFocusedSegmentAsJapanese() {
     currentSegments_     = std::move(updated);
     focusedSegmentIndex_ = std::clamp(segIdx, 0, static_cast<int>(currentSegments_.size()) - 1);
     singleKanjiExpanded_ = false;
-    preSingleKanjiWord_.clear();
 
     const bool inGamma = (state_ == SessionState::GAMMA);
     selectedIndex_ = 0;
@@ -966,7 +964,6 @@ void MokzSession::clearGammaTransientState() noexcept {
     selectedIndex_       = 0;
     singleKanjiExpanded_ = false;
     gammaGridExpanded_   = false;
-    preSingleKanjiWord_.clear();
 }
 
 void MokzSession::saveGammaBackup() {
@@ -1316,7 +1313,6 @@ void MokzSession::enterSegmentEditingFromStage2(SegmentEditEntryMode mode) {
     segEdit_.rollbackDual                    = dualBuffer_;
     segEdit_.rollbackSegments                = currentSegments_;
     segEdit_.rollbackCandidates              = currentCandidates_;
-    segEdit_.rollbackPreSingleKanjiWord      = preSingleKanjiWord_;
     segEdit_.rollbackHasGammaBackup          = hasGammaBackup_;
     segEdit_.rollbackGammaBackupFocusedIndex = gammaBackupFocusedIndex_;
     segEdit_.rollbackGammaBackupSegments     = gammaBackupSegments_;
@@ -1385,7 +1381,6 @@ void MokzSession::rollbackSegmentEditing() {
         selectedIndex_           = std::clamp(segEdit_.rollbackSelected, 0,
                                               static_cast<int>(currentCandidates_.size()) - 1);
         singleKanjiExpanded_     = segEdit_.rollbackSingleKanji;
-        preSingleKanjiWord_      = std::move(segEdit_.rollbackPreSingleKanjiWord);
         hasGammaBackup_          = segEdit_.rollbackHasGammaBackup;
         gammaBackupFocusedIndex_ = segEdit_.rollbackGammaBackupFocusedIndex;
         gammaBackupSegments_     = std::move(segEdit_.rollbackGammaBackupSegments);
@@ -1818,7 +1813,6 @@ void MokzSession::reconvertSegmentEditingToBeta() {
     selectedIndex_       = 0;
     stage1FromPending_   = false;
     singleKanjiExpanded_ = false;
-    preSingleKanjiWord_.clear();
     clearGammaTransientState();
     segEdit_.clear();
 
@@ -1955,38 +1949,6 @@ std::string MokzSession::commitOnlyFirstSegment() {
     clearGammaTransientState();
     state_               = SessionState::BETA;
     return commitStr;
-}
-
-void MokzSession::reconvertInStage2() {
-    if (currentPreedit_.empty()) {
-        resetInternal();
-        return;
-    }
-
-    const int totalChars = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
-    charPos_ = totalChars;
-
-    currentSegments_ = segmentCurrentPreedit();
-    if (currentSegments_.empty()) {
-        clearGammaTransientState();
-        focusedSegmentIndex_ = 0;
-        state_ = SessionState::ALPHA;
-        updateInputtingSuggestions();
-        return;
-    }
-
-    const bool keepGamma = (state_ == SessionState::GAMMA);
-    for (auto& seg : currentSegments_) {
-        seg.candidateIndex = 0;
-    }
-    focusedSegmentIndex_ = std::clamp(
-        focusedSegmentIndex_, 0, static_cast<int>(currentSegments_.size()) - 1);
-    if (keepGamma) {
-        enterGammaPopup();
-    } else {
-        clearGammaTransientState();
-        state_ = SessionState::BETA;
-    }
 }
 
 void MokzSession::resegmentFromFocused(int chosenCharLen, const std::string& chosenWord) {
@@ -3429,7 +3391,7 @@ void MokzSession::resizeFocusedSegmentInStage2(bool expand) {
     const int totalChars = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
     const int newEnd     = seg.endChar + (expand ? 1 : -1);
 
-    // S-4: 伸縮不成立の端操作では singleKanjiExpanded_ / preSingleKanjiWord_ / 候補一覧を破壊しない
+    // S-4: 伸縮不成立の端操作では singleKanjiExpanded_ / 候補一覧を破壊しない
     if (newEnd <= seg.startChar || newEnd > totalChars) {
         return;
     }
@@ -3437,7 +3399,6 @@ void MokzSession::resizeFocusedSegmentInStage2(bool expand) {
     const bool keepGamma = (state_ == SessionState::GAMMA);
     singleKanjiExpanded_ = false;
     gammaGridExpanded_   = false;
-    preSingleKanjiWord_.clear();
 
     seg.endChar       = newEnd;
     seg.yomi          = KanaUtils::substrByUtf8Char(currentPreedit_, seg.startChar, newEnd - seg.startChar);
