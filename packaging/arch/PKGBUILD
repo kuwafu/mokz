@@ -1,6 +1,6 @@
 # Maintainer: Kuwafu <https://github.com/kuwafu>
 pkgname=fcitx5-mokz-bin
-pkgver=2.4.1
+pkgver=2.5.0
 pkgrel=1
 pkgdesc="Japanese IME addon for Fcitx5 with fast Viterbi search, MARISA-trie dictionary, and neural reranker (prebuilt x86_64 binary)"
 arch=('x86_64')
@@ -35,6 +35,17 @@ package() {
         "${pkgdir}/usr/libexec/ibus-engine-mokz"
     install -Dm644 "${_srcdir}/ibus/mokz.xml" \
         "${pkgdir}/usr/share/ibus/component/mokz.xml"
+
+    install -Dm644 "${_srcdir}/icons/mokz-kelp.svg" \
+        "${pkgdir}/usr/share/icons/hicolor/scalable/apps/mokz.svg"
+    local _sz
+    for _sz in 16 24 32 48 64 128 256; do
+        install -Dm644 "${_srcdir}/icons/png/mokz-kelp-${_sz}.png" \
+            "${pkgdir}/usr/share/icons/hicolor/${_sz}x${_sz}/apps/mokz.png"
+    done
+    install -dm755 "${pkgdir}/usr/share/fcitx5/mokz/icons"
+    cp -rf "${_srcdir}/icons/"* "${pkgdir}/usr/share/fcitx5/mokz/icons/"
+    chmod -R a+rX "${pkgdir}/usr/share/fcitx5/mokz/icons"
 
     install -Dm644 "${_srcdir}/LICENSE" \
         "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"

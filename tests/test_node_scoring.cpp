@@ -771,6 +771,12 @@ MOKZ_TEST(Issue26And27_SyntheticNoUnrequestedMiddleDotAndSurnameBalance) {
         {"うえた",     "植田",        1924, 1924, 7698},
         {"うえ",       "植え",         701,  701, 4800},
         {"た",         "た",           142,  142, 1583},
+
+        // Pack 2: 単独フルスパン重複名字（is_alias_surname: POS 1924 / 1920）の二重減算免除整合
+        {"あかさ",     "赤佐",        1923, 1923, 5600},
+        {"あかさ",     "赤佐",        1924, 1924, 5200},
+        {"いとう",     "伊東",        1923, 1923, 8600},
+        {"いとう",     "伊東",        1920, 1920, 8000},
     };
     // Session 4: topN > 16 回帰テスト用（同一読みに 20 候補）
     for (int i = 0; i < 20; ++i) {
@@ -1013,6 +1019,23 @@ MOKZ_TEST(Issue26And27_SyntheticNoUnrequestedMiddleDotAndSurnameBalance) {
         EXPECT_EQ(convertYomi(backend, "たなか"), std::string("田中"));
         EXPECT_EQ(convertYomi(backend, "さとうさん"), std::string("佐藤さん"));
         EXPECT_EQ(convertYomi(backend, "たなかたろう"), std::string("田中太郎"));
+
+        // Pack 2: 単独フルスパン重複名字（POS 1924 / 1920）でも POS 1923 と同じく base 減算を免除し、
+        //         高コスト閾値超過分（surname_high_cost_extra_penalty）のみ維持すること
+        if (backend == mokz::RerankerBackend::CnnGbdtV2) {
+            std::vector<std::string> aliasCands;
+            rt.stage1().decodeTopN(ws.stage1(), "あかさ", 4, aliasCands);
+            EXPECT_FALSE(aliasCands.empty());
+            EXPECT_EQ(aliasCands[0], std::string("赤佐"));
+            EXPECT_EQ(ws.stage1().cand_node_penalties[0], 0);
+
+            aliasCands.clear();
+            rt.stage1().decodeTopN(ws.stage1(), "いとう", 4, aliasCands);
+            EXPECT_FALSE(aliasCands.empty());
+            EXPECT_EQ(aliasCands[0], std::string("伊東"));
+            EXPECT_EQ(ws.stage1().cand_node_penalties[0],
+                      hp_ime::kDefaultNodeScoringConfig.surname_high_cost_extra_penalty);
+        }
     }
 
     // 4. exactLookupTokens / predictiveSearch でも未入力「・」トークンが一切混入しないこと

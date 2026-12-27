@@ -234,6 +234,16 @@ jobs:
           echo "$DEB_LIST" | grep -F "./usr/share/fcitx5/mokz/en_dict.bin" >/dev/null
           echo "$DEB_LIST" | grep -F "./usr/share/fcitx5/mokz/bio_tagger.bin" >/dev/null
           echo "$DEB_LIST" | grep -F "./usr/share/fcitx5/mokz/reranker_v2.bin" >/dev/null
+          echo "$DEB_LIST" | grep -F "./usr/share/icons/hicolor/scalable/apps/mokz.svg" >/dev/null
+          for sz in 16 24 32 48 64 128 256; do
+            echo "$DEB_LIST" | grep -F "./usr/share/icons/hicolor/${sz}x${sz}/apps/mokz.png" >/dev/null
+          done
+          for variant in kelp dark light mono; do
+            echo "$DEB_LIST" | grep -F "./usr/share/fcitx5/mokz/icons/mokz-${variant}.svg" >/dev/null
+            for sz in 16 24 32 48 64 128 256; do
+              echo "$DEB_LIST" | grep -F "./usr/share/fcitx5/mokz/icons/png/mokz-${variant}-${sz}.png" >/dev/null
+            done
+          done
 
   verify-windows-msvc:
     name: Verify Windows MSVC (x64 Core/Server/Settings/IPC/CLI/TSF + x86 IPC/CLI/TSF)

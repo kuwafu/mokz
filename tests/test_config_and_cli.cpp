@@ -378,7 +378,6 @@ MOKZ_TEST(LearningAndUserDictHooksBlockReadWriteNonDestructively) {
         EXPECT_TRUE(rt.history().getCommitExact("てすと").empty());
         EXPECT_TRUE(rt.history().getCommitPrefix("て").empty());
         EXPECT_TRUE(rt.history().getCommitHistorySnapshot().empty());
-        EXPECT_EQ(rt.history().bigramKeyCount(), std::size_t{0});
         EXPECT_TRUE(rt.history().lastCommittedWord().empty());
 
         // MokzSession 経由の確定・直接 recordCommit・purgeWord・save すべてが遮断される

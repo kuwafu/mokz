@@ -1,4 +1,5 @@
 #include "mokz_session_test_helpers.hpp"
+#include <map>
 
 using namespace mokz_session_test;
 

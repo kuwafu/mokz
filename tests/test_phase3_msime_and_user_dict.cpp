@@ -983,6 +983,32 @@ MOKZ_TEST(Phase3UserDictTsvLoaderAndViterbiIntegration) {
         EXPECT_EQ(joinPreedit(hc), std::string("Mokz"));
     }
 
+    // 7. 同一開始位置に 16 件超の前方一致エントリがある user_dict でも長い読みが切り詰められないこと（ud_idx[64]）
+    {
+        const auto manyDir = tmpDir / "user_many_prefix";
+        std::filesystem::create_directories(manyDir, ec);
+        {
+            std::ofstream ofs(manyDir / "user_dict.tsv", std::ios::binary | std::ios::trunc);
+            for (int i = 0; i < 20; ++i) {
+                ofs << "て\t手候補" << i << "\t名詞\n";
+            }
+            ofs << "てすとご\tテスト語長\t名詞\n";
+        }
+        auto manyRt = std::make_unique<mokz::EngineRuntime>();
+        EXPECT_TRUE(manyRt->init(tmpDir, manyDir));
+        EXPECT_EQ(manyRt->userDict().size(), size_t{21});
+        auto udSnap = manyRt->userDict().snapshot();
+        EXPECT_TRUE(udSnap != nullptr && !udSnap->empty());
+        const auto udView = udSnap->makeStage1View();
+        mokz::EngineWorkspace ws;
+        std::vector<std::string> cands;
+        manyRt->stage1().decodeTopN(
+            ws.stage1(), "てすとご", 16, cands, nullptr, nullptr, nullptr, nullptr, false, &udView);
+        const bool foundLong =
+            std::find(cands.begin(), cands.end(), std::string("テスト語長")) != cands.end();
+        EXPECT_TRUE(foundLong);
+    }
+
     std::filesystem::remove_all(tmpDir, ec);
 }
 

@@ -224,26 +224,28 @@ MOKZ_TEST(P6HistoryBoundsPerfAndPerPathFileLock) {
         EXPECT_EQ(exact[0], std::string("日本"));
     }
 
-    // 2. 大量レコード O(N) ロード + MAX_LOAD_HISTORY_SIZE / MAX_BIGRAM_KEYS 上限強制
+    // 2. 大量レコード O(N) ロード + MAX_LOAD_HISTORY_SIZE 上限強制 + 廃止済み type == 2 の安全な読み飛ばし
     {
         const auto histFile = tmpDir / "user_history.dat";
         {
             std::ofstream ofs(histFile, std::ios::binary | std::ios::trunc);
+            writeRec(ofs, 2, "legacy_prev", "legacy_next");
             for (size_t i = 0; i < 3000; ++i) {
                 writeRec(ofs, 1, "y" + std::to_string(i), "W" + std::to_string(i));
             }
-            for (size_t i = 0; i < mokz::HistoryManager::MAX_BIGRAM_KEYS + 250u; ++i) {
+            for (size_t i = 0; i < 100; ++i) {
                 writeRec(ofs, 2, "p" + std::to_string(i), "n" + std::to_string(i));
             }
+            writeRec(ofs, 1, "あと", "後続");
         }
         mokz::HistoryManager hm;
         hm.initFromDirectory(tmpDir);
         const auto snap = hm.getCommitHistorySnapshot();
         EXPECT_EQ(snap.size(), mokz::HistoryManager::MAX_LOAD_HISTORY_SIZE);
-        EXPECT_EQ(snap[0].first, std::string("y2999"));
-        EXPECT_EQ(snap[0].second, std::string("W2999"));
-        EXPECT_TRUE(hm.bigramKeyCount() <= mokz::HistoryManager::MAX_BIGRAM_KEYS);
-        EXPECT_EQ(hm.bigramKeyCount(), mokz::HistoryManager::MAX_BIGRAM_KEYS);
+        EXPECT_EQ(snap[0].first, std::string("あと"));
+        EXPECT_EQ(snap[0].second, std::string("後続"));
+        EXPECT_EQ(snap[1].first, std::string("y2999"));
+        EXPECT_EQ(snap[1].second, std::string("W2999"));
     }
 
     // 3. ScopedFileLock のパス別再入管理 & POSIX 0700/0600 パーミッション検証

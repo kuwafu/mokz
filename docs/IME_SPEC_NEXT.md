@@ -21,7 +21,7 @@
 - **Windows**: `%LOCALAPPDATA%\Mokz\config.ini`
 - **Linux**: `${XDG_CONFIG_HOME:-$HOME/.config}/mokz/config.ini`
 - 辞書ファイル・学習履歴は既存のデータディレクトリ（Windows: `%LOCALAPPDATA%\Mokz\`、Linux: `$HOME/.local/share/fcitx5/mokz`）に配置し、`config.ini` とは関心を分離する。
-- **学習履歴ファイル名**: データディレクトリ直下の `history.bin`（`MKZHIST1`、128 B 固定長ハッシュ RW `mmap`・`seqlock` 読取・破損時退避復旧）および互換・移行用の `user_history.dat` / `user_history.dat.decay`（`core/include/mokz/storage/history_manager.hpp`・`core/include/mokz/storage/history_bin.hpp`）。
+- **学習履歴ファイル名**: データディレクトリ直下の `history.bin`（`MKZHIST1`、128 B 固定長ハッシュ RW `mmap`・`seqlock` 読取・破損時退避復旧）および互換・移行用の `user_history.dat` / `user_history.dat.decay`（`core/include/mokz/storage/history_manager.hpp`・`core/include/mokz/storage/history_bin.hpp`。旧 `bigramHistory_` / `type == 2` 書出は廃止し、既存 `user_history.dat` 内の `type == 2` レコードは読込時にスキップして互換維持）。
 - **ユーザー辞書バイナリ**: `user_dict.tsv` から世代ファイル方式でコンパイルされる `user_dict.g*.bin`（`MKZUDIC1`、RO `mmap`・CRC32C 検証付き）。
 - **詳細リスコア制御**: `config.ini` の `user_dict_rescore` / `learning_rescore`（既定 `true`）で統一対数オッズ再計算（Stage 2 後段 `S = S_base + Δ_user + Δ_hist`）を個別に切替可能。親トグル `user_dict` / `learning` が `false` の場合は全遮断。
 - **環境変数オーバーライド**:

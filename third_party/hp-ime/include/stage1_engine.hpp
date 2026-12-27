@@ -289,8 +289,9 @@ public:
     static_assert(kPrePruneWidth <= Stage1Workspace::kPrePruneWidth,
                   "Stage1Workspace::step_lm_states must cover kPrePruneWidth");
     static constexpr size_t   kBeamWidth          = 20;   // Stage 1b: 4-gram確定ビーム幅
-    static constexpr size_t   kMaxTokensPerSlice  = 24;   // 同一読みスライスあたり最大展開語数
-    static constexpr size_t   kMaxParentsPerToken = 4u;   // Issue #38: トークンあたりゼロヒープ最大親保持数
+    static constexpr size_t   kMaxTokensPerSlice       = 24;   // 同一読みスライスあたり最大展開語数
+    static constexpr size_t   kMaxUserDictMatchesPerPos = 64u; // 同一開始位置あたり user_dict 最大接頭辞展開数
+    static constexpr size_t   kMaxParentsPerToken      = 4u;   // Issue #38: トークンあたりゼロヒープ最大親保持数
     static constexpr int32_t  kMarginCutoff       = 5500; // 相対マージン足切り閾値
     static constexpr int32_t  kInfCost           = 1000000000;
     static constexpr uint32_t kDictFormatVersion = 1u;
@@ -1931,11 +1932,11 @@ public:
 
             // --- [C2. 手動 TSV ユーザー辞書 (user_dict.tsv) ノード注入] ---
             if (user_dict != nullptr && user_dict->isValid()) {
-                uint32_t ud_idx[16];
-                size_t   ud_bytes[16];
+                uint32_t ud_idx[kMaxUserDictMatchesPerPos];
+                size_t   ud_bytes[kMaxUserDictMatchesPerPos];
                 const size_t ud_cnt = user_dict->match_prefixes(
                     user_dict->ctx, std::string_view(prefix_ptr, prefix_len),
-                    ud_idx, ud_bytes, 16u);
+                    ud_idx, ud_bytes, kMaxUserDictMatchesPerPos);
                 for (size_t ui = 0u; ui < ud_cnt; ++ui) {
                     const size_t match_bytes = ud_bytes[ui];
                     int end_char = pos + 1;
@@ -2102,10 +2103,11 @@ public:
                     int   en_t2_cnt     = 0;
                     int   bio_cnt       = 0;
                     int   en_char_cnt       = 0;
-                    int32_t cand_node_pen            = 0;
-                    int32_t prev_kana_arabic_pen     = 0;
-                    bool    covers_broken            = false;
-                    uint16_t prev_rid                = 0;
+                    int32_t cand_node_pen               = 0;
+                    int32_t prev_kana_arabic_pen        = 0;
+                    bool    covers_broken               = false;
+                    bool    single_tok_is_alias_surname = false;
+                    uint16_t prev_rid                   = 0;
 
                     for (int k = p_len - 1; k >= 0; --k) {
                         const BeamNode& bn   = ws.arena[node_chain[k]];
@@ -2180,6 +2182,9 @@ public:
                                 char_offsets[bn.end_char] - char_offsets[bn.start_char]);
                             const bool is_alias_surname = isSecondarySurnameAliasForYomi(
                                 ws.part_agent, node_yomi, bn.token_idx, surf, tok.left_pos_id);
+                            if (p_len == 1) {
+                                single_tok_is_alias_surname = is_alias_surname;
+                            }
                             int32_t node_pen = computeJapaneseNodePenalty(
                                 surf, node_yomi, char_len, tok.left_pos_id, tok.cost, cfg);
                             if (is_alias_surname) {
@@ -2313,13 +2318,15 @@ public:
                     feat.v[S1F_HIRA_RATIO]              = static_cast<float>(hira_c) / surf_f;
                     feat.v[S1F_KATA_RATIO]              = static_cast<float>(kata_c) / surf_f;
                     feat.v[S1F_ASCII_RATIO]             = static_cast<float>(ascii_c) / surf_f;
-                    // v2.4.0: 単独フルスパン名字（POS 1923、例: たなか->田中）への後段二重減算を免除
-                    //         （Stage 1 特徴量 S1F_STAGE1_TOTAL_COST には surname_base_penalty が既に反映済み）
+                    // v2.4.0 / v2.5.0: 単独フルスパン名字（POS 1923 および重複別 POS 1924/1920 の
+                    // is_alias_surname、例: たなか->田中）への後段二重減算を免除
+                    // （Stage 1 特徴量 S1F_STAGE1_TOTAL_COST には surname_base_penalty が既に反映済み）
                     if (p_len == 1) {
                         const BeamNode& bn0 = ws.arena[node_chain[0]];
                         if ((bn0.flags & (kBeamFlagEnglish | kBeamFlagUserDict)) == 0u &&
                             bn0.token_idx != UINT32_MAX &&
-                            isMozcPersonSurnamePos(tokens_[bn0.token_idx].left_pos_id, cfg) &&
+                            (isMozcPersonSurnamePos(tokens_[bn0.token_idx].left_pos_id, cfg) ||
+                             single_tok_is_alias_surname) &&
                             cand_node_pen >= cfg.surname_base_penalty) {
                             cand_node_pen -= cfg.surname_base_penalty;
                         }

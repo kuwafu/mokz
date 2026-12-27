@@ -13,7 +13,6 @@
 #include <fstream>
 #include <iterator>
 #include <list>
-#include <map>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
@@ -43,9 +42,6 @@ namespace mokz {
 class HistoryManager {
 public:
     static constexpr size_t MAX_UNI_HISTORY            = 1000;
-    static constexpr size_t MAX_BI_PER_WORD            = 5;
-    static constexpr size_t MAX_BIGRAM_KEYS            = 1000; // P-6: bigramHistory_ 総キー数上限
-    static constexpr size_t MAX_BIGRAM_WORD_BYTES      = 24;
     static constexpr size_t MAX_LOAD_HISTORY_SIZE      = 200;
     static constexpr size_t MAX_BINARY_STRING_BYTES    = 1024; // P-6: readBinaryString 1 文字列あたりの最大長
     static constexpr size_t MAX_HISTORY_FILE_BYTES     = 512u * 1024u;       // H6: コンパクション閾値 (512 KiB)
@@ -193,26 +189,16 @@ public:
         commitHistory_.push_front(std::make_pair(yomi, word));
         while (commitHistory_.size() > MAX_UNI_HISTORY) commitHistory_.pop_back();
 
-        bool addedBigram = false;
-        const std::string prevWord = lastCommittedWord_;
-        if (!prevWord.empty() && prevWord.size() <= MAX_BIGRAM_WORD_BYTES &&
-            word.size() <= MAX_BIGRAM_WORD_BYTES) {
-            addedBigram = insertBigramLocked(prevWord, word);
-        }
         lastCommittedWord_ = word;
 
         if (!historyPath_.empty()) {
             const size_t uniBytes = 1u + 2u + yomi.size() + 2u + word.size();
-            const size_t biBytes = addedBigram ? (1u + 2u + prevWord.size() + 2u + word.size()) : 0u;
-            if (historyFileBytes_ + uniBytes + biBytes >= MAX_HISTORY_FILE_BYTES) {
+            if (historyFileBytes_ + uniBytes >= MAX_HISTORY_FILE_BYTES) {
                 rewriteHistoryFileLocked();
             } else {
                 platform::ScopedFileLock fileLock(lockPath_);
                 if (fileLock.isLocked()) {
                     appendHistoryRecordLocked(1, yomi, word);
-                    if (addedBigram) {
-                        appendHistoryRecordLocked(2, prevWord, word);
-                    }
                 }
             }
         }
@@ -255,26 +241,6 @@ public:
             std::remove_if(commitHistory_.begin(), commitHistory_.end(),
                 [&](const auto& item) { return item.second == targetWord; }),
             commitHistory_.end());
-
-        auto eraseKeyFromOrder = [&](const std::string& key) {
-            bigramKeyOrder_.erase(
-                std::remove(bigramKeyOrder_.begin(), bigramKeyOrder_.end(), key),
-                bigramKeyOrder_.end());
-        };
-
-        if (bigramHistory_.erase(targetWord) > 0u) {
-            eraseKeyFromOrder(targetWord);
-        }
-        for (auto it = bigramHistory_.begin(); it != bigramHistory_.end();) {
-            auto& nextList = it->second;
-            nextList.erase(std::remove(nextList.begin(), nextList.end(), targetWord), nextList.end());
-            if (nextList.empty()) {
-                eraseKeyFromOrder(it->first);
-                it = bigramHistory_.erase(it);
-            } else {
-                ++it;
-            }
-        }
 
         rewriteHistoryFileLocked();
     }
@@ -320,12 +286,6 @@ public:
         std::shared_lock lock(mutex_);
         if (!learningEnabled_) return {};
         return {commitHistory_.begin(), commitHistory_.end()};
-    }
-
-    size_t bigramKeyCount() const {
-        std::shared_lock lock(mutex_);
-        if (!learningEnabled_) return 0;
-        return bigramHistory_.size();
     }
 
     std::string lastCommittedWord() const {
@@ -448,32 +408,6 @@ private:
 #endif
     }
 
-    // P-6: bigramHistory_ の総キー数を MAX_BIGRAM_KEYS 以内に保ちつつ挿入（新規追加されたら true）
-    bool insertBigramLocked(const std::string& prev, const std::string& next) {
-        auto bit = bigramHistory_.find(prev);
-        if (bit == bigramHistory_.end()) {
-            while (bigramHistory_.size() >= MAX_BIGRAM_KEYS && !bigramKeyOrder_.empty()) {
-                const std::string oldest = std::move(bigramKeyOrder_.front());
-                bigramKeyOrder_.pop_front();
-                bigramHistory_.erase(oldest);
-            }
-            if (bigramHistory_.size() >= MAX_BIGRAM_KEYS) {
-                bigramHistory_.erase(bigramHistory_.begin());
-            }
-            auto [insertedIt, ok] = bigramHistory_.emplace(prev, std::vector<std::string>{});
-            (void)ok;
-            bigramKeyOrder_.push_back(prev);
-            bit = insertedIt;
-        }
-        auto& nextWords = bit->second;
-        if (std::find(nextWords.begin(), nextWords.end(), next) != nextWords.end()) {
-            return false;
-        }
-        nextWords.push_back(next);
-        while (nextWords.size() > MAX_BI_PER_WORD) nextWords.pop_back();
-        return true;
-    }
-
     void saveDecayLocked() const {
         if (decayHistoryPath_.empty()) return;
         try {
@@ -506,18 +440,11 @@ private:
             platform::ScopedFileLock fileLock(lockPath_);
             if (!fileLock.isLocked()) return;
             std::vector<char> buf;
-            buf.reserve(commitHistory_.size() * 48 + bigramHistory_.size() * 64);
+            buf.reserve(commitHistory_.size() * 48);
             for (const auto& entry : commitHistory_) {
                 buf.push_back(static_cast<char>(1));
                 appendBinaryStringToBuf(buf, entry.first);
                 appendBinaryStringToBuf(buf, entry.second);
-            }
-            for (const auto& entry : bigramHistory_) {
-                for (const auto& next : entry.second) {
-                    buf.push_back(static_cast<char>(2));
-                    appendBinaryStringToBuf(buf, entry.first);
-                    appendBinaryStringToBuf(buf, next);
-                }
             }
             if (platform::writePrivateFileAtomically(historyPath_, buf.data(), buf.size())) {
                 historyFileBytes_ = buf.size();
@@ -572,18 +499,13 @@ private:
                     }
                 }
             } else if (type == 2) {
+                // 廃止済み bigram レコードは既存 user_history.dat 互換のため読み飛ばし、
+                // 後続の type == 1 レコード読込を継続する。
                 std::string prev, next;
                 if (!readBinaryStringFromBuf(raw, pos, prev, MAX_BINARY_STRING_BYTES) ||
                     !readBinaryStringFromBuf(raw, pos, next, MAX_BINARY_STRING_BYTES)) {
                     break;
                 }
-                if (prev.empty() || next.empty()) continue;
-                if (prev.size() > MAX_BIGRAM_WORD_BYTES || next.size() > MAX_BIGRAM_WORD_BYTES ||
-                    !DecayHistory::isLearnableWord(prev, next)) {
-                    purgedLong = true;
-                    continue;
-                }
-                (void)insertBigramLocked(prev, next);
             } else {
                 break;
             }
@@ -598,8 +520,6 @@ private:
 
     void clearInMemoryLocked() {
         commitHistory_.clear();
-        bigramHistory_.clear();
-        bigramKeyOrder_.clear();
         lastCommittedWord_.clear();
         decayHistory_ = DecayHistory{};
         historyBin_.close();
@@ -691,8 +611,6 @@ private:
     std::atomic<bool> learningEnabledAtomic_{true};
     std::filesystem::path configuredUserDir_;
     std::deque<std::pair<std::string, std::string>> commitHistory_;
-    std::map<std::string, std::vector<std::string>> bigramHistory_;
-    std::deque<std::string> bigramKeyOrder_;
     std::string lastCommittedWord_;
     std::filesystem::path historyPath_;
     std::filesystem::path decayHistoryPath_;
