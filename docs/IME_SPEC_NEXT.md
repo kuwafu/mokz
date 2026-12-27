@@ -21,9 +21,9 @@
 - **Windows**: `%LOCALAPPDATA%\Mokz\config.ini`
 - **Linux**: `${XDG_CONFIG_HOME:-$HOME/.config}/mokz/config.ini`
 - 辞書ファイル・学習履歴は既存のデータディレクトリ（Windows: `%LOCALAPPDATA%\Mokz\`、Linux: `$HOME/.local/share/fcitx5/mokz`）に配置し、`config.ini` とは関心を分離する。
-- **学習履歴ファイル名**: データディレクトリ直下の `history.bin`（`MKZHIST1`、128 B 固定長ハッシュ RW `mmap`・`seqlock` 読取・破損時退避復旧）および互換・移行用の `user_history.dat` / `user_history.dat.decay`（`core/include/mokz/storage/history_manager.hpp`・`core/include/mokz/storage/history_bin.hpp`。旧 `bigramHistory_` / `type == 2` 書出は廃止し、既存 `user_history.dat` 内の `type == 2` レコードは読込時にスキップして互換維持）。
+- **学習履歴ファイル名**: データディレクトリ直下の `history.bin`（`MKZHIST1`、128 B 固定長ハッシュ・既定 `16,384` スロット / 約 `2 MiB` RW `mmap`・`seqlock` 読取・破損時退避復旧）および互換・移行用の `user_history.dat` / `user_history.dat.decay`（`core/include/mokz/storage/history_manager.hpp`・`core/include/mokz/storage/history_bin.hpp`。旧 `bigramHistory_` / `type == 2` 書出は廃止し、既存 `user_history.dat` 内の `type == 2` レコードは読込時にスキップして互換維持）。
 - **ユーザー辞書バイナリ**: `user_dict.tsv` から世代ファイル方式でコンパイルされる `user_dict.g*.bin`（`MKZUDIC1`、RO `mmap`・CRC32C 検証付き）。
-- **詳細リスコア制御**: `config.ini` の `user_dict_rescore` / `learning_rescore`（既定 `true`）で統一対数オッズ再計算（Stage 2 後段 `S = S_base + Δ_user + Δ_hist`）を個別に切替可能。親トグル `user_dict` / `learning` が `false` の場合は全遮断。
+- **詳細リスコア制御**: `config.ini` の `user_dict_rescore` / `learning_rescore`（既定 `true`）で統一対数オッズ再計算（Stage 2 後段 `S = S_base + Δ_user + Δ_hist`）を個別に切替可能。親トグル `user_dict` / `learning` が `false` の場合は全遮断。なお `S1F_HISTORY_*` 二値特徴量は二重計上防止のため `0.0f` 固定。
 - **環境変数オーバーライド**:
   - `MOKZ_CONFIG_PATH`: `config.ini` のパスを最優先で上書きする（`core/src/config/mokz_config.cpp`・`frontends/windows/server/src/win_main.cpp`）。
   - `MOKZ_DATA_DIR`: 辞書・言語モデルディレクトリの探索先を上書きする（Fcitx5・IBus・Windows `mokz_server.exe`）。Windows `mokz_server.exe` では `--data-dir` の次点。
@@ -36,6 +36,7 @@
 - **上限（`core/src/storage/user_dict.cpp` / `core/include/mokz/storage/user_dict.hpp`）**:
   - ファイルサイズ上限: **2 MiB**（`kMaxFileBytes = 2u * 1024u * 1024u`）。超過時はファイル全体を読み込まずスキップし警告を出す。
   - エントリ件数上限: **20,000 件**（`kMaxEntries = 20000u`）。上限到達時点で読み込みを打ち切り警告を出す。
+  - Stage 1 接頭辞マッチ上限: 同一開始位置あたり **`64` 件**（`Stage1Engine::kMaxUserDictMatchesPerPos = 64u`）。
 - **`user_dict_rescore = false` 時の挙動**: Stage 2 後段の対数オッズ再計算加算（`Δ_user`）のみ無効化する。`user_dict = true` のままのため、Stage 1 の候補注入（Recall 確保）は継続する（完全遮断する場合は `user_dict = false`）。
 - スキップ・警告対象（1 行警告を出して継続）:
   - 非通常ファイル / シンボリックリンク、サイズ検査・オープン・読込失敗
@@ -98,8 +99,12 @@
 - 指定されなかった既存キー（`commit_on_segment_move` を含む）は必ず保持して書き戻す。
 - 書き込みは一時ファイル出力 → アトミックリネームで破損を防ぐ。
 - 終了コード: `0` = 成功 / `1` = I/O・内部エラー / `2` = 引数不正・非 TTY。
+- その他の CLI サブコマンド・オプション:
+  - `mokz --version` / `-V`: ビルド時の `MOKZ_VERSION`（例: `mokz 2.5.0`）を出力。
+  - `mokz dict export <path>`: 現在の `user_dict.tsv` を UTF-8 TSV 形式で `<path>` へ書き出す（端末移行用）。
 
 ### 2.2 OS 別導入・設定導線
+- **アイコン仕様（共通）**: 4 カラー「藻」アイコン（`kelp` / `dark` / `light` / `mono`）の SVG・ICO・PNG を `assets/icons/` に同梱（既定 `kelp`）。Windows（`mokz_settings.exe` / `mokz_server.exe` トレイ）は `SystemUsesLightTheme` に連動して切替し、Linux は `hicolor`（`mokz.svg` / 各サイズ `mokz.png`）および `/usr/share/fcitx5/mokz/icons/` に配置する。
 - **Linux（`.deb` / Arch 等）**:
   - パッケージのインストールスクリプト（`postinst` 等）は完全非対話で既定値を配置する。
   - 導入後メッセージと README で `mokz config` を案内する。
@@ -171,7 +176,7 @@
 - 確定後に別入力・カーソル移動・フォーカス喪失・リセット・部分確定が来た場合は即座に `lastCommit` を破棄する。
 - `IDLE` かつ `lastCommit` 有効時の `Ctrl+BackSpace` で、周囲削除要求（`UndoCommitRequest`: `utf8Chars` / `utf16Units` / `expectedText`）と復元状態（`α` / `β`）を返す。`lastCommit` 無効時は `consumed = false` でアプリへ貫通する。
 - **誤爆防止**: Windows TSF は `TS_SD_READONLY`・非空選択・`ShiftStart(-utf16Units)` 後の完全一致を確認。Fcitx5 / IBus は SurroundingText 対応・選択なし・直前文字列完全一致を確認。不一致・非対応時は絶対に削除せずセッションをリセットして終了する。
-- 学習履歴ロールバックは `HistoryManager::recordUndo()` 経由で `historyBin_.recordUndo()` ＋ `decayHistory_.recordUndo()`（および `score <= 0` / `Removed` 時の `commitHistory_` 除去）を実装済み。
+- 学習履歴ロールバックは確定取消 `undoLastCommit()` から `HistoryManager::recordUndo()` 経由で `historyBin_.recordUndo()` ＋ `decayHistory_.recordUndo()`（および `score <= 0` / `Removed` 時の `commitHistory_` 除去）を実装済み。
 - `history.bin` への記録は `HistoryBin::isStorableKey()`（読み・表記とも最大 47 B）で判定し、`DecayHistory` / `user_history.dat` 側は既存フォーマット互換の `MAX_WORD_YOMI_BYTES = 24`（読み 8 文字）上限を維持する。
 
 ## 4. コマンド一覧

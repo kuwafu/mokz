@@ -380,7 +380,7 @@ C:\Windows\SysWOW64\regsvr32.exe /u .\build\win-x86\frontends\windows\tsf\Releas
 ### Phase 3: 配布・UI 仕上げ・AppContainer 実機検証（現行状態）
 
 - **実装済みの項目**:
-  1. **配布・導入基盤**: ZIP（`mokz-v<VERSION>-windows-x64.zip`、`packaging/windows/package.ps1`）＋ `install.bat` / `install.ps1` / `uninstall.bat` / `uninstall.ps1` による導入・更新（サーバー停止・原子差し替え・ロールバック・`regsvr32` x64/x86 登録・`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run` 登録・スタートメニュー「Mokz 設定」作成・`AppContainer` 向け `icacls` RX 権限付与）。
+  1. **配布・導入基盤**: ZIP（`mokz-v<VERSION>-windows-x64.zip`、`packaging/windows/package.ps1`）＋ `install.bat` / `install.ps1` / `uninstall.bat` / `uninstall.ps1` による導入・更新（サーバー停止・原子差し替え・ロールバック・`regsvr32` x64/x86 登録・タスクスケジューラ `\MokzServer` 登録〔登録失敗時のみ `HKLM\...\Run` へフォールバック〕・スタートメニュー「Mokz 設定」作成・`AppContainer` 向け `icacls` RX 権限付与）。
   2. **設定 UI・トレイアイコン**: 軽量 Win32 GUI `mokz_settings.exe`（TSF DLL 非同梱）と `mokz_server.exe` 通知領域アイコン（`tray_icon.cpp`）、および互換・初回ウィザード用 `configure.bat` / `configure.ps1`・`mokz.exe config`。
   3. **候補ウィンドウ テーマ・DPI 対応（GDI）**: `candidate_window.cpp` で `AppsUseLightTheme` によるライト／ダーク／ハイコントラスト配色切替および DPI スケーリングを実装済み（Direct2D / DirectWrite 移行は未着手）。
 - **今後の継続検証・検討項目**:
