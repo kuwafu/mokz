@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <commdlg.h>
+#include <ole2.h>
 #include <shellapi.h>
 
 #include "mokz/config/mokz_config.hpp"
@@ -14,18 +15,30 @@
 #include "mokz/storage/user_dict_import.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <iterator>
 #include <limits>
+#include <new>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace {
 
-constexpr wchar_t kWindowClass[]   = L"MokzSettingsWindowV1";
-constexpr wchar_t kInstanceMutex[] = L"Local\\MokzSettingsWindowMutexV1";
-constexpr wchar_t kAppTitle[]      = L"Mokz 設定";
+#ifndef MOKZ_VERSION
+#define MOKZ_VERSION "0.0.0"
+#endif
+#define MOKZ_WIDE_LITERAL_IMPL(s) L##s
+#define MOKZ_WIDE_LITERAL(s)      MOKZ_WIDE_LITERAL_IMPL(s)
+
+constexpr wchar_t kWindowClass[]    = L"MokzSettingsWindowV1";
+constexpr wchar_t kImportDlgClass[] = L"MokzDictImportDialogV1";
+constexpr wchar_t kInstanceMutex[]  = L"Local\\MokzSettingsWindowMutexV1";
+constexpr wchar_t kAppTitle[]       = L"Mokz 設定";
+constexpr wchar_t kAppVersionText[] = L"v" MOKZ_WIDE_LITERAL(MOKZ_VERSION);
+constexpr wchar_t kImportDlgTitle[] = L"ユーザー辞書を取り込む";
 
 constexpr char kUserDictTemplate[] =
     "# Mokz ユーザー辞書 (UTF-8 TSV: 読み\\t表記\\t品詞)\n"
@@ -47,11 +60,19 @@ constexpr int kIdBtnDefaults        = 1011;
 constexpr int kIdChkUserDictRescore = 1012;
 constexpr int kIdChkLearningRescore = 1013;
 constexpr int kIdBtnImportDict      = 1014;
+constexpr int kIdLblVersion         = 1015;
 constexpr int kIdBtnSave            = IDOK;
 constexpr int kIdBtnCancel          = IDCANCEL;
 
-constexpr int kBaseClientW = 468;
-constexpr int kBaseClientH = 354;
+constexpr int  kIdImportBtnBrowse     = 2001;
+constexpr int  kIdImportLblResult     = 2002;
+constexpr int  kIdImportBtnClose      = IDCANCEL;
+constexpr UINT kMsgImportDeferredDrop = WM_APP + 1;
+
+constexpr int kBaseClientW   = 468;
+constexpr int kBaseClientH   = 354;
+constexpr int kImportClientW = 396;
+constexpr int kImportClientH = 264;
 
 using PfnGetDpiForWindow = UINT(WINAPI*)(HWND);
 using PfnGetDpiForSystem = UINT(WINAPI*)();
@@ -164,6 +185,7 @@ struct SettingsState {
     HWND btnOpenDict   = nullptr;
     HWND btnImportDict = nullptr;
     HWND lblHint       = nullptr;
+    HWND lblVersion    = nullptr;
     HWND lblWarning  = nullptr;
     HWND btnDefaults = nullptr;
     HWND btnSave     = nullptr;
@@ -209,11 +231,12 @@ void layoutControls(SettingsState& st) noexcept {
     moveChild(st.chkLearning,        34, 166, 400,  24, d);
     moveChild(st.chkLearningRescore, 54, 190, 380,  22, d);
 
-    moveChild(st.btnOpenDir,    16, 234, 168,  30, d);
-    moveChild(st.btnOpenDict,  192, 234, 144,  30, d);
-    moveChild(st.btnImportDict, 344, 234, 108,  30, d);
+    moveChild(st.btnOpenDir,    16, 234, 156,  30, d);
+    moveChild(st.btnOpenDict,  178, 234, 130,  30, d);
+    moveChild(st.btnImportDict, 314, 234, 138,  30, d);
 
-    moveChild(st.lblHint,     16, 272, 436,  20, d);
+    moveChild(st.lblHint,     16, 272, 344,  20, d);
+    moveChild(st.lblVersion, 364, 272,  88,  20, d);
     moveChild(st.lblWarning,  16, 290, 436,  18, d);
 
     moveChild(st.btnDefaults, 16, 312, 108,  28, d);
@@ -541,9 +564,13 @@ void openUserDictFile(HWND hwnd, const SettingsState& st) {
 
 void importUserDictFiles(HWND hwnd,
                          const SettingsState& st,
-                         const std::vector<std::filesystem::path>& paths) {
+                         const std::vector<std::filesystem::path>& paths,
+                         std::wstring* outSummary = nullptr) {
     if (paths.empty()) return;
     if (!ensureDirectoryExists(hwnd, st.dataDir)) {
+        if (outSummary != nullptr) {
+            *outSummary = L"保存先フォルダを作成できませんでした。";
+        }
         return;
     }
 
@@ -589,14 +616,25 @@ void importUserDictFiles(HWND hwnd,
             msg += failedLines[i];
         }
         msg += L"\n既存の user_dict.tsv は変更されていません。";
+        if (outSummary != nullptr) {
+            *outSummary = failedLines.empty() ? L"取り込みに失敗しました。" : failedLines[0];
+        }
         ::MessageBoxW(hwnd, msg.c_str(), kAppTitle, MB_OK | MB_ICONWARNING);
         return;
     }
 
-    std::wstring msg =
+    std::wstring summary =
         L"追加 " + std::to_wstring(totalAdded) +
         L" 件 / 重複スキップ " + std::to_wstring(totalDup) +
         L" 件 / 読み込み不可 " + std::to_wstring(totalInvalid) + L" 件";
+    if (outSummary != nullptr) {
+        *outSummary = summary;
+        if (!failedLines.empty()) {
+            *outSummary += L"（失敗 " + std::to_wstring(failedLines.size()) + L" ファイル）";
+        }
+    }
+
+    std::wstring msg = summary;
     if (totalInvalid > 0u && !sampleLines.empty()) {
         msg += L"\n\n読み込み不可（先頭 " + std::to_wstring(sampleLines.size()) + L" 件）:";
         for (const auto& sLine : sampleLines) {
@@ -614,7 +652,9 @@ void importUserDictFiles(HWND hwnd,
     ::MessageBoxW(hwnd, msg.c_str(), kAppTitle, MB_OK | icon);
 }
 
-void promptAndImportUserDict(HWND hwnd, const SettingsState& st) {
+void promptAndImportUserDict(HWND hwnd,
+                             const SettingsState& st,
+                             std::wstring* outSummary = nullptr) {
     std::vector<wchar_t> fileBuf(4096u, L'\0');
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
@@ -623,14 +663,528 @@ void promptAndImportUserDict(HWND hwnd, const SettingsState& st) {
         L"辞書ファイル (*.tsv;*.txt)\0*.tsv;*.txt\0すべてのファイル (*.*)\0*.*\0\0";
     ofn.lpstrFile   = fileBuf.data();
     ofn.nMaxFile    = static_cast<DWORD>(fileBuf.size());
-    ofn.lpstrTitle  = L"ユーザー辞書に取り込むファイルを選択";
+    ofn.lpstrTitle  = kImportDlgTitle;
     ofn.Flags       = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
 
     if (::GetOpenFileNameW(&ofn) == FALSE) {
         return;
     }
     const std::vector<std::filesystem::path> paths{std::filesystem::path(fileBuf.data())};
-    importUserDictFiles(hwnd, st, paths);
+    importUserDictFiles(hwnd, st, paths, outSummary);
+}
+
+std::vector<std::filesystem::path> extractPathsFromHdrop(HDROP hDrop) {
+    std::vector<std::filesystem::path> paths;
+    if (hDrop == nullptr) return paths;
+    const UINT fileCount = ::DragQueryFileW(hDrop, 0xFFFFFFFFu, nullptr, 0);
+    paths.reserve(fileCount);
+    for (UINT i = 0; i < fileCount; ++i) {
+        const UINT len = ::DragQueryFileW(hDrop, i, nullptr, 0);
+        if (len == 0u) continue;
+        std::wstring buf(static_cast<size_t>(len) + 1u, L'\0');
+        const UINT copied = ::DragQueryFileW(hDrop, i, buf.data(), len + 1u);
+        if (copied > 0u) {
+            buf.resize(copied);
+            paths.emplace_back(std::move(buf));
+        }
+    }
+    return paths;
+}
+
+class DictImportDropTarget;
+
+struct DictImportDialogState {
+    const SettingsState*               settings   = nullptr;
+    int                                dpi        = 96;
+    HFONT                              uiFont     = nullptr;
+    HWND                               lblResult  = nullptr;
+    HWND                               btnBrowse  = nullptr;
+    HWND                               btnClose   = nullptr;
+    bool                               dragActive = false;
+    bool                               dropRegOk  = false;
+    bool                               closed     = false;
+    std::wstring                       resultText;
+    std::vector<std::filesystem::path> pendingDropPaths;
+    DictImportDropTarget*              dropTarget = nullptr;
+
+    void releaseFont() noexcept {
+        if (uiFont != nullptr) {
+            ::DeleteObject(uiFont);
+            uiFont = nullptr;
+        }
+    }
+};
+
+RECT calcImportDropZoneRect(int dpi) noexcept {
+    return RECT{
+        scalePx(16, dpi),
+        scalePx(16, dpi),
+        scalePx(380, dpi),
+        scalePx(168, dpi),
+    };
+}
+
+class DictImportDropTarget final : public IDropTarget {
+public:
+    DictImportDropTarget(HWND hwnd, DictImportDialogState* state) noexcept
+        : hwnd_(hwnd), state_(state) {}
+
+    void detach() noexcept {
+        hwnd_  = nullptr;
+        state_ = nullptr;
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override {
+        if (ppvObject == nullptr) return E_POINTER;
+        if (::IsEqualIID(riid, IID_IUnknown) || ::IsEqualIID(riid, IID_IDropTarget)) {
+            *ppvObject = static_cast<IDropTarget*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppvObject = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return refCount_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG next = refCount_.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
+        if (next == 0u) {
+            delete this;
+        }
+        return next;
+    }
+
+    HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* pDataObj,
+                                        DWORD,
+                                        POINTL,
+                                        DWORD* pdwEffect) override {
+        acceptDrop_ = hasFileDrop(pDataObj);
+        setHighlight(acceptDrop_);
+        if (pdwEffect != nullptr) {
+            *pdwEffect = acceptDrop_ ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE DragOver(DWORD, POINTL, DWORD* pdwEffect) override {
+        if (pdwEffect != nullptr) {
+            *pdwEffect = acceptDrop_ ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE DragLeave() override {
+        acceptDrop_ = false;
+        setHighlight(false);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE Drop(IDataObject* pDataObj,
+                                   DWORD,
+                                   POINTL,
+                                   DWORD* pdwEffect) override {
+        acceptDrop_ = false;
+        setHighlight(false);
+        if (pdwEffect != nullptr) {
+            *pdwEffect = DROPEFFECT_NONE;
+        }
+        if (hwnd_ == nullptr || state_ == nullptr || pDataObj == nullptr) {
+            return S_OK;
+        }
+
+        FORMATETC fmt{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+        STGMEDIUM stg{};
+        if (FAILED(pDataObj->GetData(&fmt, &stg))) {
+            return S_OK;
+        }
+
+        std::vector<std::filesystem::path> paths;
+        if (stg.tymed == TYMED_HGLOBAL && stg.hGlobal != nullptr) {
+            const HDROP hDrop = static_cast<HDROP>(::GlobalLock(stg.hGlobal));
+            if (hDrop != nullptr) {
+                paths = extractPathsFromHdrop(hDrop);
+                ::GlobalUnlock(stg.hGlobal);
+            }
+        }
+        ::ReleaseStgMedium(&stg);
+
+        if (!paths.empty()) {
+            // Drop コールバック内で MessageBoxW を開くとドラッグ元がブロックされるため遅延実行する
+            state_->pendingDropPaths.insert(
+                state_->pendingDropPaths.end(),
+                std::make_move_iterator(paths.begin()),
+                std::make_move_iterator(paths.end()));
+            ::PostMessageW(hwnd_, kMsgImportDeferredDrop, 0, 0);
+            if (pdwEffect != nullptr) {
+                *pdwEffect = DROPEFFECT_COPY;
+            }
+        }
+        return S_OK;
+    }
+
+private:
+    static bool hasFileDrop(IDataObject* pDataObj) noexcept {
+        if (pDataObj == nullptr) return false;
+        FORMATETC fmt{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+        return pDataObj->QueryGetData(&fmt) == S_OK;
+    }
+
+    void setHighlight(bool active) noexcept {
+        if (state_ == nullptr || hwnd_ == nullptr) return;
+        if (state_->dragActive != active) {
+            state_->dragActive = active;
+            const RECT zone = calcImportDropZoneRect(state_->dpi);
+            ::InvalidateRect(hwnd_, &zone, FALSE);
+        }
+    }
+
+    std::atomic<ULONG>     refCount_{1u};
+    HWND                   hwnd_       = nullptr;
+    DictImportDialogState* state_      = nullptr;
+    bool                   acceptDrop_ = false;
+};
+
+void layoutImportDialogControls(DictImportDialogState& ds) noexcept {
+    const int d = ds.dpi;
+    moveChild(ds.lblResult,  16, 176, 364, 34, d);
+    moveChild(ds.btnBrowse,  16, 220, 132, 28, d);
+    moveChild(ds.btnClose,  288, 220,  92, 28, d);
+}
+
+void calcImportDialogOuterSize(HWND hwnd, int dpi, int& outW, int& outH) noexcept {
+    RECT rc{0, 0, scalePx(kImportClientW, dpi), scalePx(kImportClientH, dpi)};
+    const DWORD style   = static_cast<DWORD>(::GetWindowLongPtrW(hwnd, GWL_STYLE));
+    const DWORD exStyle = static_cast<DWORD>(::GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+    ::AdjustWindowRectEx(&rc, style, FALSE, exStyle);
+    outW = rc.right - rc.left;
+    outH = rc.bottom - rc.top;
+}
+
+void centerChildWindowOnOwner(HWND child, HWND owner, int winW, int winH) noexcept {
+    RECT ownerRc{};
+    if (owner != nullptr && ::GetWindowRect(owner, &ownerRc) != FALSE) {
+        const int x = ownerRc.left + ((ownerRc.right - ownerRc.left) - winW) / 2;
+        const int y = ownerRc.top + ((ownerRc.bottom - ownerRc.top) - winH) / 2;
+        ::SetWindowPos(child, nullptr, x, y, winW, winH, SWP_NOZORDER | SWP_NOACTIVATE);
+        return;
+    }
+    centerWindowOnWorkArea(child, winW, winH);
+}
+
+void updateImportResultLabel(DictImportDialogState& ds, const std::wstring& summary) {
+    ds.resultText = summary;
+    if (ds.lblResult != nullptr) {
+        ::SetWindowTextW(ds.lblResult, ds.resultText.c_str());
+    }
+}
+
+void paintImportDropZone(HDC hdc, const DictImportDialogState& ds) noexcept {
+    const RECT zone = calcImportDropZoneRect(ds.dpi);
+    const COLORREF bgColor = ds.dragActive ? RGB(229, 241, 251) : ::GetSysColor(COLOR_WINDOW);
+    const COLORREF borderColor = ds.dragActive ? RGB(0, 103, 192) : RGB(130, 138, 148);
+    const COLORREF textColor = ds.dragActive ? RGB(0, 84, 166) : ::GetSysColor(COLOR_WINDOWTEXT);
+    const COLORREF subTextColor = ds.dragActive ? RGB(0, 103, 192) : ::GetSysColor(COLOR_GRAYTEXT);
+    const int penWidth = ds.dragActive ? scalePx(2, ds.dpi) : 1;
+
+    HBRUSH bgBrush = ::CreateSolidBrush(bgColor);
+    if (bgBrush != nullptr) {
+        ::FillRect(hdc, &zone, bgBrush);
+        ::DeleteObject(bgBrush);
+    }
+
+    LOGBRUSH penBrush{};
+    penBrush.lbStyle = BS_SOLID;
+    penBrush.lbColor = borderColor;
+    penBrush.lbHatch = 0;
+    const DWORD penStyle = PS_GEOMETRIC | (ds.dragActive ? PS_DASH : PS_DOT) | PS_ENDCAP_FLAT | PS_JOIN_MITER;
+    HPEN dashPen = ::ExtCreatePen(
+        penStyle,
+        static_cast<DWORD>(penWidth > 0 ? penWidth : 1),
+        &penBrush,
+        0,
+        nullptr);
+    if (dashPen == nullptr) {
+        dashPen = ::CreatePen(ds.dragActive ? PS_DASH : PS_DOT, 1, borderColor);
+    }
+    if (dashPen != nullptr) {
+        const int inset = (penWidth > 1) ? (penWidth / 2) : 0;
+        HGDIOBJ oldPen   = ::SelectObject(hdc, dashPen);
+        HGDIOBJ oldBrush = ::SelectObject(hdc, ::GetStockObject(NULL_BRUSH));
+        ::Rectangle(hdc, zone.left + inset, zone.top + inset,
+                    zone.right - inset, zone.bottom - inset);
+        ::SelectObject(hdc, oldBrush);
+        ::SelectObject(hdc, oldPen);
+        ::DeleteObject(dashPen);
+    }
+
+    const int prevBkMode = ::SetBkMode(hdc, TRANSPARENT);
+    HGDIOBJ oldFont = (ds.uiFont != nullptr) ? ::SelectObject(hdc, ds.uiFont) : nullptr;
+
+    const int midY = (zone.top + zone.bottom) / 2;
+    RECT mainTextRc{
+        zone.left + scalePx(12, ds.dpi),
+        midY - scalePx(18, ds.dpi),
+        zone.right - scalePx(12, ds.dpi),
+        midY + scalePx(6, ds.dpi),
+    };
+    const wchar_t* mainText = ds.dragActive
+                                  ? L"ここでドロップして取り込む"
+                                  : L"ここに .txt / .tsv をドロップ";
+    ::SetTextColor(hdc, textColor);
+    ::DrawTextW(hdc, mainText, -1, &mainTextRc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    RECT subTextRc{
+        zone.left + scalePx(12, ds.dpi),
+        midY + scalePx(6, ds.dpi),
+        zone.right - scalePx(12, ds.dpi),
+        midY + scalePx(26, ds.dpi),
+    };
+    ::SetTextColor(hdc, subTextColor);
+    ::DrawTextW(hdc, L"UTF-8 / Shift_JIS（複数ファイル可）", -1, &subTextRc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    if (oldFont != nullptr) {
+        ::SelectObject(hdc, oldFont);
+    }
+    ::SetBkMode(hdc, prevBkMode);
+}
+
+LRESULT CALLBACK dictImportWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* ds = reinterpret_cast<DictImportDialogState*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+
+    switch (msg) {
+    case WM_NCCREATE: {
+        const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+        ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        return ::DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    case WM_CREATE: {
+        if (ds == nullptr) return -1;
+        const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+        ds->dpi    = queryWindowDpi(hwnd);
+        ds->uiFont = createUiFont(ds->dpi);
+
+        ds->lblResult = createCtrl(
+            hwnd, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, kIdImportLblResult, cs->hInstance);
+        ds->btnBrowse = createCtrl(
+            hwnd, L"BUTTON", L"ファイルを選択…",
+            BS_PUSHBUTTON | WS_TABSTOP, kIdImportBtnBrowse, cs->hInstance);
+        ds->btnClose = createCtrl(
+            hwnd, L"BUTTON", L"閉じる",
+            BS_DEFPUSHBUTTON | WS_TABSTOP, kIdImportBtnClose, cs->hInstance);
+        if (ds->lblResult == nullptr || ds->btnBrowse == nullptr || ds->btnClose == nullptr) {
+            return -1;
+        }
+
+        applyFontToChildren(hwnd, ds->uiFont);
+        layoutImportDialogControls(*ds);
+
+        // ドラッグ中ハイライト対応のため IDropTarget を優先登録し、失敗時は WM_DROPFILES へフォールバックする
+        auto* target = new (std::nothrow) DictImportDropTarget(hwnd, ds);
+        if (target != nullptr) {
+            if (SUCCEEDED(::RegisterDragDrop(hwnd, target))) {
+                ds->dropTarget = target;
+                ds->dropRegOk  = true;
+            } else {
+                target->detach();
+                target->Release();
+            }
+        }
+        if (!ds->dropRegOk) {
+            ::DragAcceptFiles(hwnd, TRUE);
+        }
+
+        int winW = 0;
+        int winH = 0;
+        calcImportDialogOuterSize(hwnd, ds->dpi, winW, winH);
+        centerChildWindowOnOwner(hwnd, ::GetWindow(hwnd, GW_OWNER), winW, winH);
+        return 0;
+    }
+
+    case WM_DPICHANGED: {
+        if (ds == nullptr) return 0;
+        const int newDpi = static_cast<int>(HIWORD(wParam));
+        if (newDpi > 0) {
+            ds->dpi = newDpi;
+            ds->releaseFont();
+            ds->uiFont = createUiFont(ds->dpi);
+            applyFontToChildren(hwnd, ds->uiFont);
+            layoutImportDialogControls(*ds);
+            const auto* suggested = reinterpret_cast<const RECT*>(lParam);
+            if (suggested != nullptr) {
+                ::SetWindowPos(
+                    hwnd, nullptr,
+                    suggested->left, suggested->top,
+                    suggested->right - suggested->left,
+                    suggested->bottom - suggested->top,
+                    SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            ::InvalidateRect(hwnd, nullptr, TRUE);
+        }
+        return 0;
+    }
+
+    case WM_CTLCOLORSTATIC: {
+        HDC hdc = reinterpret_cast<HDC>(wParam);
+        ::SetBkMode(hdc, TRANSPARENT);
+        ::SetTextColor(hdc, ::GetSysColor(COLOR_WINDOWTEXT));
+        return reinterpret_cast<LRESULT>(::GetSysColorBrush(COLOR_3DFACE));
+    }
+
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC hdc = ::BeginPaint(hwnd, &ps);
+        if (ds != nullptr) {
+            paintImportDropZone(hdc, *ds);
+        }
+        ::EndPaint(hwnd, &ps);
+        return 0;
+    }
+
+    case WM_COMMAND: {
+        if (ds == nullptr) return 0;
+        const int id   = LOWORD(wParam);
+        const int code = HIWORD(wParam);
+        if (code != BN_CLICKED && id != kIdImportBtnClose) {
+            return 0;
+        }
+        if (id == kIdImportBtnBrowse && ds->settings != nullptr) {
+            std::wstring summary;
+            promptAndImportUserDict(hwnd, *ds->settings, &summary);
+            if (!summary.empty()) {
+                updateImportResultLabel(*ds, summary);
+            }
+            return 0;
+        }
+        if (id == kIdImportBtnClose) {
+            ::SendMessageW(hwnd, WM_CLOSE, 0, 0);
+            return 0;
+        }
+        return 0;
+    }
+
+    case kMsgImportDeferredDrop: {
+        if (ds != nullptr && ds->settings != nullptr && !ds->pendingDropPaths.empty()) {
+            std::vector<std::filesystem::path> paths;
+            paths.swap(ds->pendingDropPaths);
+            std::wstring summary;
+            importUserDictFiles(hwnd, *ds->settings, paths, &summary);
+            if (!summary.empty()) {
+                updateImportResultLabel(*ds, summary);
+            }
+        }
+        return 0;
+    }
+
+    case WM_DROPFILES: {
+        const HDROP hDrop = reinterpret_cast<HDROP>(wParam);
+        const std::vector<std::filesystem::path> paths = extractPathsFromHdrop(hDrop);
+        ::DragFinish(hDrop);
+        if (ds != nullptr && ds->settings != nullptr && !paths.empty()) {
+            std::wstring summary;
+            importUserDictFiles(hwnd, *ds->settings, paths, &summary);
+            if (!summary.empty()) {
+                updateImportResultLabel(*ds, summary);
+            }
+        }
+        return 0;
+    }
+
+    case WM_CLOSE: {
+        if (ds != nullptr) {
+            ds->closed = true;
+        }
+        const HWND owner = ::GetWindow(hwnd, GW_OWNER);
+        if (owner != nullptr) {
+            ::EnableWindow(owner, TRUE);
+        }
+        ::DestroyWindow(hwnd);
+        if (owner != nullptr) {
+            ::SetActiveWindow(owner);
+        }
+        return 0;
+    }
+
+    case WM_DESTROY:
+        if (ds != nullptr) {
+            if (ds->dropRegOk) {
+                (void)::RevokeDragDrop(hwnd);
+                ds->dropRegOk = false;
+            } else {
+                ::DragAcceptFiles(hwnd, FALSE);
+            }
+            if (ds->dropTarget != nullptr) {
+                ds->dropTarget->detach();
+                ds->dropTarget->Release();
+                ds->dropTarget = nullptr;
+            }
+            ds->pendingDropPaths.clear();
+            ds->releaseFont();
+            ds->closed = true;
+        }
+        return 0;
+
+    default:
+        return ::DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+}
+
+void showDictImportDialog(HWND owner, const SettingsState& st) {
+    HINSTANCE hInst = reinterpret_cast<HINSTANCE>(::GetWindowLongPtrW(owner, GWLP_HINSTANCE));
+    DictImportDialogState ds;
+    ds.settings = &st;
+
+    constexpr DWORD kStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+    HWND dlg = ::CreateWindowExW(
+        WS_EX_DLGMODALFRAME,
+        kImportDlgClass,
+        kImportDlgTitle,
+        kStyle,
+        CW_USEDEFAULT, CW_USEDEFAULT,
+        scalePx(kImportClientW, 96),
+        scalePx(kImportClientH, 96),
+        owner,
+        nullptr,
+        hInst,
+        &ds);
+    if (dlg == nullptr) {
+        promptAndImportUserDict(owner, st);
+        return;
+    }
+
+    if (owner != nullptr) {
+        ::EnableWindow(owner, FALSE);
+    }
+    ::ShowWindow(dlg, SW_SHOW);
+    ::UpdateWindow(dlg);
+    ::SetForegroundWindow(dlg);
+
+    MSG msg{};
+    while (!ds.closed && ::GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (!::IsDialogMessageW(dlg, &msg)) {
+            ::TranslateMessage(&msg);
+            ::DispatchMessageW(&msg);
+        }
+    }
+    if (msg.message == WM_QUIT) {
+        if (owner != nullptr) {
+            ::EnableWindow(owner, TRUE);
+        }
+        if (::IsWindow(dlg)) {
+            ::DestroyWindow(dlg);
+        }
+        ::PostQuitMessage(static_cast<int>(msg.wParam));
+        return;
+    }
+    if (owner != nullptr) {
+        ::EnableWindow(owner, TRUE);
+        ::SetActiveWindow(owner);
+    }
 }
 
 bool saveSettings(HWND hwnd, const SettingsState& st) {
@@ -701,12 +1255,15 @@ bool createAllControls(HWND hwnd, SettingsState& st, HINSTANCE hInst) noexcept {
         hwnd, L"BUTTON", L"user_dict.tsv を開く",
         BS_PUSHBUTTON | WS_TABSTOP, kIdBtnOpenDict, hInst);
     st.btnImportDict = createCtrl(
-        hwnd, L"BUTTON", L"辞書を取り込む",
+        hwnd, L"BUTTON", L"ユーザー辞書を取り込む",
         BS_PUSHBUTTON | WS_TABSTOP, kIdBtnImportDict, hInst);
 
     st.lblHint = createCtrl(
         hwnd, L"STATIC", L"設定は再インストール不要で自動反映されます。",
         SS_LEFT | SS_NOPREFIX, kIdLblHint, hInst);
+    st.lblVersion = createCtrl(
+        hwnd, L"STATIC", kAppVersionText,
+        SS_RIGHT | SS_NOPREFIX, kIdLblVersion, hInst);
     st.lblWarning = createCtrl(
         hwnd, L"STATIC", st.hasLoadWarnings ? st.warningSummary.c_str() : L"",
         SS_LEFT | SS_NOPREFIX, kIdLblWarning, hInst);
@@ -727,7 +1284,7 @@ bool createAllControls(HWND hwnd, SettingsState& st, HINSTANCE hInst) noexcept {
            st.chkLearningRescore != nullptr &&
            st.btnOpenDir != nullptr && st.btnOpenDict != nullptr &&
            st.btnImportDict != nullptr &&
-           st.lblHint != nullptr && st.lblWarning != nullptr &&
+           st.lblHint != nullptr && st.lblVersion != nullptr && st.lblWarning != nullptr &&
            st.btnDefaults != nullptr && st.btnSave != nullptr && st.btnCancel != nullptr;
 }
 
@@ -785,8 +1342,10 @@ LRESULT CALLBACK settingsWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 
     case WM_CTLCOLORSTATIC: {
         HDC hdc = reinterpret_cast<HDC>(wParam);
+        const HWND ctrl = reinterpret_cast<HWND>(lParam);
         ::SetBkMode(hdc, TRANSPARENT);
-        ::SetTextColor(hdc, ::GetSysColor(COLOR_WINDOWTEXT));
+        const bool isVersion = (st != nullptr && ctrl == st->lblVersion);
+        ::SetTextColor(hdc, ::GetSysColor(isVersion ? COLOR_GRAYTEXT : COLOR_WINDOWTEXT));
         return reinterpret_cast<LRESULT>(::GetSysColorBrush(COLOR_3DFACE));
     }
 
@@ -815,7 +1374,7 @@ LRESULT CALLBACK settingsWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             openUserDictFile(hwnd, *st);
             return 0;
         case kIdBtnImportDict:
-            promptAndImportUserDict(hwnd, *st);
+            showDictImportDialog(hwnd, *st);
             return 0;
         case kIdBtnDefaults:
             applyConfigToControls(*st, mokz::MokzConfig{});
@@ -835,21 +1394,7 @@ LRESULT CALLBACK settingsWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 
     case WM_DROPFILES: {
         const HDROP hDrop = reinterpret_cast<HDROP>(wParam);
-        std::vector<std::filesystem::path> paths;
-        if (st != nullptr) {
-            const UINT fileCount = ::DragQueryFileW(hDrop, 0xFFFFFFFFu, nullptr, 0);
-            paths.reserve(fileCount);
-            for (UINT i = 0; i < fileCount; ++i) {
-                const UINT len = ::DragQueryFileW(hDrop, i, nullptr, 0);
-                if (len == 0u) continue;
-                std::wstring buf(static_cast<size_t>(len) + 1u, L'\0');
-                const UINT copied = ::DragQueryFileW(hDrop, i, buf.data(), len + 1u);
-                if (copied > 0u) {
-                    buf.resize(copied);
-                    paths.emplace_back(std::move(buf));
-                }
-            }
-        }
+        const std::vector<std::filesystem::path> paths = extractPathsFromHdrop(hDrop);
         ::DragFinish(hDrop);
         if (st != nullptr && !paths.empty()) {
             importUserDictFiles(hwnd, *st, paths);
@@ -980,6 +1525,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         }
     }
 
+    const HRESULT oleHr = ::OleInitialize(nullptr);
+
     INITCOMMONCONTROLSEX icc{};
     icc.dwSize = sizeof(icc);
     icc.dwICC  = ICC_STANDARD_CLASSES;
@@ -990,6 +1537,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     if (state.configPath.empty()) {
         ::MessageBoxW(nullptr, L"config.ini のパスを解決できませんでした。", kAppTitle,
                       MB_OK | MB_ICONERROR);
+        if (SUCCEEDED(oleHr)) ::OleUninitialize();
         return 1;
     }
     std::error_code absEc;
@@ -999,12 +1547,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     } else if (state.configPath.parent_path().empty()) {
         ::MessageBoxW(nullptr, L"config.ini のフォルダパスを解決できませんでした。", kAppTitle,
                       MB_OK | MB_ICONERROR);
+        if (SUCCEEDED(oleHr)) ::OleUninitialize();
         return 1;
     }
     state.dataDir = state.configPath.parent_path();
     if (state.dataDir.empty()) {
         ::MessageBoxW(nullptr, L"config.ini のフォルダパスを解決できませんでした。", kAppTitle,
                       MB_OK | MB_ICONERROR);
+        if (SUCCEEDED(oleHr)) ::OleUninitialize();
         return 1;
     }
     state.userDictPath = state.dataDir / L"user_dict.tsv";
@@ -1029,6 +1579,24 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     if (::RegisterClassExW(&wc) == 0) {
         ::MessageBoxW(nullptr, L"設定ウィンドウの初期化に失敗しました。", kAppTitle,
                       MB_OK | MB_ICONERROR);
+        if (SUCCEEDED(oleHr)) ::OleUninitialize();
+        return 1;
+    }
+
+    WNDCLASSEXW importWc{};
+    importWc.cbSize        = sizeof(importWc);
+    importWc.lpfnWndProc   = &dictImportWindowProc;
+    importWc.hInstance     = hInstance;
+    importWc.hCursor       = ::LoadCursorW(nullptr, IDC_ARROW);
+    importWc.hIcon         = wc.hIcon;
+    importWc.hIconSm       = wc.hIconSm;
+    importWc.hbrBackground = ::GetSysColorBrush(COLOR_3DFACE);
+    importWc.lpszClassName = kImportDlgClass;
+    if (::RegisterClassExW(&importWc) == 0) {
+        ::MessageBoxW(nullptr, L"辞書取り込みダイアログの初期化に失敗しました。", kAppTitle,
+                      MB_OK | MB_ICONERROR);
+        ::UnregisterClassW(kWindowClass, hInstance);
+        if (SUCCEEDED(oleHr)) ::OleUninitialize();
         return 1;
     }
 
@@ -1046,9 +1614,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         hInstance,
         &state);
     if (hwnd == nullptr) {
+        ::UnregisterClassW(kImportDlgClass, hInstance);
         ::UnregisterClassW(kWindowClass, hInstance);
         ::MessageBoxW(nullptr, L"設定ウィンドウを作成できませんでした。", kAppTitle,
                       MB_OK | MB_ICONERROR);
+        if (SUCCEEDED(oleHr)) ::OleUninitialize();
         return 1;
     }
 
@@ -1064,6 +1634,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         }
     }
 
+    ::UnregisterClassW(kImportDlgClass, hInstance);
     ::UnregisterClassW(kWindowClass, hInstance);
+    if (SUCCEEDED(oleHr)) {
+        ::OleUninitialize();
+    }
     return 0;
 }

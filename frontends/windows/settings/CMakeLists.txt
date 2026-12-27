@@ -14,6 +14,7 @@ if(MOKZ_BUILD_WIN_SETTINGS)
     target_compile_definitions(mokz_settings PRIVATE
         UNICODE
         _UNICODE
+        MOKZ_VERSION="${PROJECT_VERSION}"
     )
 
     target_link_libraries(mokz_settings PRIVATE
