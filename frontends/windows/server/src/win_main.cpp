@@ -288,6 +288,36 @@ LRESULT CALLBACK serverWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         return 0;
     }
 
+    case WM_POWERBROADCAST:
+        if (ctx != nullptr && ctx->logger != nullptr) {
+            const char* kind = nullptr;
+            switch (wParam) {
+            case PBT_APMSUSPEND:
+                kind = "apm_suspend";
+                break;
+            case PBT_APMRESUMEAUTOMATIC:
+                kind = "apm_resume_automatic";
+                break;
+            case PBT_APMRESUMESUSPEND:
+                kind = "apm_resume_suspend";
+                break;
+            default:
+                break;
+            }
+            if (kind != nullptr) {
+                const std::uint32_t activeSessions =
+                    ctx->sessions ? ctx->sessions->activeSessionCount() : 0u;
+                const std::uint32_t activeConnections =
+                    ctx->pipeServer ? ctx->pipeServer->activeConnections() : 0u;
+                ctx->logger->log(mokz::server::LogLevel::Info, "power_event", {
+                    {"kind", kind},
+                    {"active_sessions", std::to_string(activeSessions)},
+                    {"active_connections", std::to_string(activeConnections)},
+                });
+            }
+        }
+        return TRUE;
+
     case WM_QUERYENDSESSION:
         return TRUE;
 

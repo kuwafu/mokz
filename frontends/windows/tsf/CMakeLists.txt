@@ -62,7 +62,12 @@ if(MOKZ_BUILD_WIN_TSF)
         src/edit_session.cpp
         src/lang_bar_item.cpp
         src/text_service.cpp
+        mokz_tsf.rc
         mokz_tsf.def
+    )
+
+    target_include_directories(${_MOKZ_TSF_TARGET} PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/../common"
     )
 
     set_target_properties(${_MOKZ_TSF_TARGET} PROPERTIES

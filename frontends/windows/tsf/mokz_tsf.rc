@@ -1,0 +1,6 @@
+#include "../common/mokz_icon_ids.h"
+
+IDI_MOKZ_KELP  ICON "../../../assets/icons/mokz-kelp.ico"
+IDI_MOKZ_DARK  ICON "../../../assets/icons/mokz-dark.ico"
+IDI_MOKZ_LIGHT ICON "../../../assets/icons/mokz-light.ico"
+IDI_MOKZ_MONO  ICON "../../../assets/icons/mokz-mono.ico"

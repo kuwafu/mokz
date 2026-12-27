@@ -196,6 +196,29 @@ bool computeEffectiveImeOpen(bool hasOpen,
                              std::uint32_t convVal,
                              bool fallbackOpen) noexcept;
 
+// !hasComposition の初回キー RPC 失敗種別（OS 非依存ロジック分離用）
+enum class InitialKeyRpcFailureKind : std::uint8_t {
+    RecoverableDisconnect = 0, // Disconnected / NotConnected / PipeNotFound
+    UnknownSession,
+    Timeout,
+    Other,
+};
+
+// !hasComposition の初回キーにおける再接続・リトライ可否を判定する純粋ヘルパー。
+// - RecoverableDisconnect / UnknownSession は !hasComposition && !circuitOpen で回復対象。
+// - Timeout は !hasComposition && !circuitOpen && timeoutRetryAvailable のとき 1 回のみ回復対象。
+//   CircuitOpen 到達後はリトライせず即座に抜けて UI 凍結を防ぐ。
+bool shouldRetryInitialKeyRpc(InitialKeyRpcFailureKind kind,
+                              bool hasComposition,
+                              bool circuitOpen,
+                              bool timeoutRetryAvailable) noexcept;
+
+// TSF 側が手動 ON (mirror.imeOpen == true) かつ未変換中にもかかわらず、
+// サーバー応答が「未消費・非一時英数・imeOpen == false」を返した状態ズレ (desync) か判定する。
+// ユーザーが意図的に A モード (mirror.imeOpen == false) のときは絶対に true を返さない。
+bool shouldResyncServerImeOpen(const LocalMirrorState& mirror,
+                               const ipc::SessionSnapshot& snap) noexcept;
+
 // コンパートメントへ書き込む安全な (OPENCLOSE, INPUTMODE_CONVERSION) 値のペア。
 // コンポジション進行中（hasComposition == true）は Windows 10/11 (TextInputFramework /
 // RichEdit / Chromium / CUAS) によるコンポジション強制終了とキー遮断を完全に防ぐため、

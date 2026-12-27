@@ -1490,4 +1490,72 @@ MOKZ_TEST(PackBEditSessionBatchAbortDiscardsRemainingSnapshotsForSameContext) {
     EXPECT_FALSE(queue.inFlight());
 }
 
+MOKZ_TEST(ResumeInitialKeyTimeoutRetryAndImeOpenResyncHelpers) {
+    // 1. shouldRetryInitialKeyRpc:
+    //    !hasComposition && !circuitOpen なら Disconnect / UnknownSession は常に回復対象、
+    //    Timeout は初回リトライ予算 (timeoutRetryAvailable=true) がある場合のみ 1 回回復対象。
+    EXPECT_TRUE(shouldRetryInitialKeyRpc(
+        InitialKeyRpcFailureKind::RecoverableDisconnect, /*hasComposition=*/false, /*circuitOpen=*/false, false));
+    EXPECT_TRUE(shouldRetryInitialKeyRpc(
+        InitialKeyRpcFailureKind::UnknownSession, /*hasComposition=*/false, /*circuitOpen=*/false, false));
+    EXPECT_TRUE(shouldRetryInitialKeyRpc(
+        InitialKeyRpcFailureKind::Timeout, /*hasComposition=*/false, /*circuitOpen=*/false, /*timeoutRetryAvailable=*/true));
+    EXPECT_FALSE(shouldRetryInitialKeyRpc(
+        InitialKeyRpcFailureKind::Timeout, /*hasComposition=*/false, /*circuitOpen=*/false, /*timeoutRetryAvailable=*/false));
+    EXPECT_FALSE(shouldRetryInitialKeyRpc(
+        InitialKeyRpcFailureKind::Other, /*hasComposition=*/false, /*circuitOpen=*/false, true));
+
+    // CircuitOpen 中または未確定入力中 (hasComposition=true) は一切リトライしない
+    EXPECT_FALSE(shouldRetryInitialKeyRpc(
+        InitialKeyRpcFailureKind::Timeout, /*hasComposition=*/false, /*circuitOpen=*/true, true));
+    EXPECT_FALSE(shouldRetryInitialKeyRpc(
+        InitialKeyRpcFailureKind::RecoverableDisconnect, /*hasComposition=*/false, /*circuitOpen=*/true, true));
+    EXPECT_FALSE(shouldRetryInitialKeyRpc(
+        InitialKeyRpcFailureKind::Timeout, /*hasComposition=*/true, /*circuitOpen=*/false, true));
+    EXPECT_FALSE(shouldRetryInitialKeyRpc(
+        InitialKeyRpcFailureKind::RecoverableDisconnect, /*hasComposition=*/true, /*circuitOpen=*/false, true));
+    EXPECT_FALSE(shouldRetryInitialKeyRpc(
+        InitialKeyRpcFailureKind::UnknownSession, /*hasComposition=*/true, /*circuitOpen=*/false, true));
+
+    // 2. shouldResyncServerImeOpen:
+    //    TSF 側が手動 ON (imeOpen=true) かつ未変換中なのに、サーバーが
+    //    consumed=false / hasComposition=false / tempAsciiMode=false / imeOpen=false を返した desync のみ true。
+    LocalMirrorState openIdle;
+    openIdle.imeOpen        = true;
+    openIdle.hasComposition = false;
+
+    SessionSnapshot desyncSnap;
+    desyncSnap.consumed       = false;
+    desyncSnap.hasComposition = false;
+    desyncSnap.tempAsciiMode  = false;
+    desyncSnap.imeOpen        = false;
+    EXPECT_TRUE(shouldResyncServerImeOpen(openIdle, desyncSnap));
+
+    // ユーザーが意図的に A モード (mirror.imeOpen == false) の場合は絶対に true にならない
+    LocalMirrorState manualOff;
+    manualOff.imeOpen        = false;
+    manualOff.hasComposition = false;
+    EXPECT_FALSE(shouldResyncServerImeOpen(manualOff, desyncSnap));
+
+    // 未確定入力中 (hasComposition == true) の手動 OFF や一時英数モードでは再同期しない
+    LocalMirrorState openComposing = openIdle;
+    openComposing.hasComposition   = true;
+    EXPECT_FALSE(shouldResyncServerImeOpen(openComposing, desyncSnap));
+
+    SessionSnapshot tempAsciiSnap;
+    tempAsciiSnap.consumed       = true;
+    tempAsciiSnap.hasComposition = true;
+    tempAsciiSnap.tempAsciiMode  = true;
+    tempAsciiSnap.imeOpen        = false;
+    EXPECT_FALSE(shouldResyncServerImeOpen(openIdle, tempAsciiSnap));
+
+    // サーバーも imeOpen=true で単に非消費キーだった場合は再同期不要
+    SessionSnapshot normalUnconsumed;
+    normalUnconsumed.consumed       = false;
+    normalUnconsumed.hasComposition = false;
+    normalUnconsumed.tempAsciiMode  = false;
+    normalUnconsumed.imeOpen        = true;
+    EXPECT_FALSE(shouldResyncServerImeOpen(openIdle, normalUnconsumed));
+}
+
 MOKZ_TEST_MAIN()

@@ -114,7 +114,10 @@ private:
     };
     static VOID CALLBACK warmupThreadpoolCallback(PTP_CALLBACK_INSTANCE instance, PVOID context) noexcept;
     void scheduleWarmup() noexcept;
-    bool ensureRemoteSession() noexcept;
+    bool ensureRemoteSession(bool allowTimeoutRetry = false,
+                             bool* outUsedTimeoutRetry = nullptr) noexcept;
+    bool flushPendingServerImeOpenSync(bool allowTimeoutRetry = false,
+                                       bool* outUsedTimeoutRetry = nullptr) noexcept;
     ipc::RpcResult<ipc::SessionStateResponse> sendTestKeyWithRecovery(const ipc::KeyEvent& ipcKey);
     ipc::RpcResult<ipc::SessionStateResponse> sendKeyWithRecovery(const ipc::KeyEvent& ipcKey);
     void setImeOpen(bool nextOpen, ITfContext* pic);
@@ -192,6 +195,7 @@ private:
     std::array<std::uint32_t, kImeTogglePreservedKeyCount> preservedKeysModifiers_{};
     bool                   syncingCompartments_      = false;
     bool                   pendingCompartmentSync_   = false;
+    bool                   pendingServerImeOpenSync_ = false;
     bool                   endingComposition_        = false;
     bool                   mutatingComposition_      = false;
     bool                   terminatedDuringMutation_ = false;

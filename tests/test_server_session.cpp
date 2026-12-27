@@ -1229,4 +1229,105 @@ MOKZ_TEST(Batch8ServerIpcSegmentEditingProjectionAndCaretRoundTrip) {
     std::filesystem::remove_all(tmpDir, ec);
 }
 
+MOKZ_TEST(ResumeIdleReapReconnectAndServerImeOpenDesyncRecovery) {
+    const auto tmpDir = std::filesystem::temp_directory_path() / "mokz_test_server_resume_desync";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+
+    {
+        mokz::EngineRuntime runtime;
+        runtime.initHistoryOnly(tmpDir / "user");
+
+        SessionManagerConfig smCfg;
+        smCfg.idleTtl = std::chrono::seconds(60);
+        SessionManager   sessions(runtime, smCfg);
+        ServerDispatcher disp(runtime, sessions, nullptr, false, 65432);
+
+        disp.onConnectionOpened(3);
+        std::uint64_t reqId = 1;
+
+        SessionStateResponse resp;
+        EXPECT_TRUE(dispatchTyped(disp, 3, MsgType::CreateSession, reqId++,
+                                  CreateSessionRequest{18768, ClientArch::X64, "app.exe"}, resp));
+        EXPECT_EQ(resp.status, Status::Ok);
+        const std::uint64_t sid1 = resp.sessionId;
+        EXPECT_TRUE(resp.snapshot.imeOpen);
+
+        // 1. サーバー側だけ SetImeClose された状態で TSF 側が手動 ON ("あ") になった desync を再現:
+        //    最初の KeyEvent('a') は consumed=false, imeOpen=false を返し、shouldResyncServerImeOpen が検知する。
+        EXPECT_TRUE(dispatchTyped(disp, 3, MsgType::CommitAction, reqId++,
+                                  CommitActionRequest{sid1, CommitActionKind::SetImeClose}, resp));
+        EXPECT_EQ(resp.status, Status::Ok);
+        EXPECT_FALSE(resp.snapshot.imeOpen);
+
+        mokz::tsf::LocalMirrorState mirror;
+        mirror.imeOpen        = true;
+        mirror.hasComposition = false;
+
+        const KeyEvent keyA{KeyCode::PrintableAscii, kModNone, 'a'};
+        EXPECT_TRUE(dispatchTyped(disp, 3, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid1, keyA}, resp));
+        EXPECT_EQ(resp.status, Status::Ok);
+        EXPECT_FALSE(resp.snapshot.consumed);
+        EXPECT_FALSE(resp.snapshot.imeOpen);
+        EXPECT_TRUE(mokz::tsf::shouldResyncServerImeOpen(mirror, resp.snapshot));
+
+        // 最大 1 回の SetImeOpen 再同期＋再送で「あ」として消費されること
+        EXPECT_TRUE(dispatchTyped(disp, 3, MsgType::CommitAction, reqId++,
+                                  CommitActionRequest{sid1, CommitActionKind::SetImeOpen}, resp));
+        EXPECT_EQ(resp.status, Status::Ok);
+        EXPECT_TRUE(resp.snapshot.imeOpen);
+
+        EXPECT_TRUE(dispatchTyped(disp, 3, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid1, keyA}, resp));
+        EXPECT_EQ(resp.status, Status::Ok);
+        EXPECT_TRUE(resp.snapshot.consumed);
+        EXPECT_TRUE(resp.snapshot.hasComposition);
+        EXPECT_TRUE(resp.snapshot.imeOpen);
+        EXPECT_EQ(joinPreedit(resp.snapshot), std::string("あ"));
+
+        // Enter で確定して未変換状態に戻す
+        EXPECT_TRUE(dispatchTyped(disp, 3, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid1, KeyEvent{KeyCode::Enter, kModNone, 0}}, resp));
+        EXPECT_EQ(resp.status, Status::Ok);
+        EXPECT_FALSE(resp.snapshot.hasComposition);
+
+        // 2. スリープ相当: idle_sessions_reaped -> pipe_sessionless_idle_timeout (conn=3 close)
+        //    -> conn=4 再接続・CreateSession 後の初回キーが即「あ」として消費されること
+        const std::size_t reaped = sessions.reapIdleSessions(
+            SessionManager::Clock::now() + std::chrono::seconds(120));
+        EXPECT_EQ(reaped, 1u);
+        EXPECT_FALSE(disp.hasActiveSession(3));
+
+        // 回収済み sid1 への送信は UnknownSession -> shouldRetryInitialKeyRpc が true
+        EXPECT_TRUE(dispatchTyped(disp, 3, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid1, keyA}, resp));
+        EXPECT_EQ(resp.status, Status::UnknownSession);
+        EXPECT_TRUE(mokz::tsf::shouldRetryInitialKeyRpc(
+            mokz::tsf::InitialKeyRpcFailureKind::UnknownSession, false, false, false));
+
+        disp.onConnectionClosed(3);
+        disp.onConnectionOpened(4);
+
+        EXPECT_TRUE(dispatchTyped(disp, 4, MsgType::CreateSession, reqId++,
+                                  CreateSessionRequest{18768, ClientArch::X64, "app.exe"}, resp));
+        EXPECT_EQ(resp.status, Status::Ok);
+        EXPECT_TRUE(resp.snapshot.imeOpen);
+        const std::uint64_t sid2 = resp.sessionId;
+        EXPECT_TRUE(sid2 != 0u);
+
+        EXPECT_TRUE(dispatchTyped(disp, 4, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid2, keyA}, resp));
+        EXPECT_EQ(resp.status, Status::Ok);
+        EXPECT_TRUE(resp.snapshot.consumed);
+        EXPECT_TRUE(resp.snapshot.hasComposition);
+        EXPECT_TRUE(resp.snapshot.imeOpen);
+        EXPECT_EQ(joinPreedit(resp.snapshot), std::string("あ"));
+
+        disp.onConnectionClosed(4);
+    }
+
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
 MOKZ_TEST_MAIN()

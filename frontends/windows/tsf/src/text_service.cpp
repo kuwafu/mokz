@@ -114,6 +114,20 @@ bool isRecoverableDisconnect(ipc::RpcError err) noexcept {
            err == ipc::RpcError::PipeNotFound;
 }
 
+InitialKeyRpcFailureKind classifyInitialKeyRpcFailure(
+    const ipc::RpcResult<ipc::SessionStateResponse>& res) noexcept {
+    if (res.ok() && res.value.status == ipc::Status::UnknownSession) {
+        return InitialKeyRpcFailureKind::UnknownSession;
+    }
+    if (res.error == ipc::RpcError::Timeout) {
+        return InitialKeyRpcFailureKind::Timeout;
+    }
+    if (isRecoverableDisconnect(res.error)) {
+        return InitialKeyRpcFailureKind::RecoverableDisconnect;
+    }
+    return InitialKeyRpcFailureKind::Other;
+}
+
 // M-2: applySegmentDisplayAttributes (noexcept) 内で std::wstring を確保せず、
 // ipc::utf8ToWide() と厳密一致する UTF-16 コードユニット長をゼロアロケーション計測する。
 LONG measureUtf8AsUtf16Length(std::string_view utf8) noexcept {
@@ -273,6 +287,7 @@ STDMETHODIMP CTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD 
         mirror_.imeOpen = open;
         mirror_.clearComposition();
         pendingCompartmentSync_   = false;
+        pendingServerImeOpenSync_ = false;
         mutatingComposition_      = false;
         terminatedDuringMutation_ = false;
         pendingCancel_.resetAll();
@@ -347,6 +362,7 @@ STDMETHODIMP CTextService::Deactivate() {
         mirror_.clearComposition();
         editQueue_.clear();
         pendingCompartmentSync_   = false;
+        pendingServerImeOpenSync_ = false;
         mutatingComposition_      = false;
         terminatedDuringMutation_ = false;
         lastTested_.clear();
@@ -614,6 +630,7 @@ ComPtr<ITfContext> CTextService::resolveActiveContext(ITfContext* preferred) con
 
 void CTextService::syncServerImeOpenState(bool open, ITfContext* pic) {
     flushPendingServerCancel();
+    pendingServerImeOpenSync_ = false;
     if (!pipeClient_ || sessionId_ == 0 || !pipeClient_->isConnected()) {
         return;
     }
@@ -750,10 +767,18 @@ void CTextService::syncStateFromCompartments(bool allowCommit) {
         hasOpen, openVal, hasConv, convVal, mirror_.imeOpen);
 
     if (effectiveOpen != mirror_.imeOpen) {
+        const bool becameOpen = effectiveOpen && !mirror_.imeOpen;
         mirror_.imeOpen = effectiveOpen;
         updateLangBar();
         if (allowCommit) {
+            pendingServerImeOpenSync_ = false;
             syncServerImeOpenState(effectiveOpen, nullptr);
+        } else if (becameOpen && sessionId_ != 0) {
+            // OnTestKeyDown / OnKeyDown (allowCommit=false) でコンパートメントが OFF -> ON へ
+            // 戻った場合、既存サーバーセッションが imeOpen=false のまま残らないよう次回 RPC 直前に同期する。
+            pendingServerImeOpenSync_ = true;
+        } else if (!effectiveOpen) {
+            pendingServerImeOpenSync_ = false;
         }
     }
 }
@@ -1104,7 +1129,11 @@ VOID CALLBACK CTextService::warmupThreadpoolCallback(PTP_CALLBACK_INSTANCE /*ins
 
     try {
         if (!ctx->cancelled.load(std::memory_order_acquire) && ctx->client) {
-            (void)ctx->client->connect();
+            // 接続のみで放置するとサーバー側 Step 1 で pipe_initial_auth_timeout (5 秒) と
+            // maxPendingConnections 枠滞留を起こすため、ping(0) で即座に認証を完了させる。
+            // 通常完了後にここで disconnect() すると UI スレッドの createSession() との競合や
+            // OnSetFocus ごとの再接続チャーンを招くため、キャンセル時のみ切断する。
+            (void)ctx->client->ping(0);
             if (ctx->cancelled.load(std::memory_order_acquire)) {
                 ctx->client->disconnect();
             }
@@ -1156,13 +1185,18 @@ void CTextService::scheduleWarmup() noexcept {
     }
 }
 
-bool CTextService::ensureRemoteSession() noexcept {
+bool CTextService::ensureRemoteSession(bool allowTimeoutRetry,
+                                       bool* outUsedTimeoutRetry) noexcept {
+    if (outUsedTimeoutRetry != nullptr) {
+        *outUsedTimeoutRetry = false;
+    }
     if (!pipeClient_) return false;
     if (sessionId_ != 0 && pipeClient_->isConnected()) return true;
 
-    // 切断後やセッション再作成時は旧セッション向けの保留中 Cancel を必ず破棄し、
+    // 切断後やセッション再作成時は旧セッション向けの保留中 Cancel と imeOpen 同期予約を必ず破棄し、
     // 新セッション（サーバー再起動で同一数値 ID が再利用された場合を含む）への誤爆を防ぐ。
     pendingCancel_.clearPending();
+    pendingServerImeOpenSync_ = false;
 
     try {
         ipc::CreateSessionRequest req;
@@ -1172,6 +1206,15 @@ bool CTextService::ensureRemoteSession() noexcept {
 
         auto res = pipeClient_->createSession(req);
         if (res.error == ipc::RpcError::Disconnected) {
+            if (pipeClient_->state() != ipc::ClientState::CircuitOpen) {
+                res = pipeClient_->createSession(req);
+            }
+        } else if (allowTimeoutRetry &&
+                   res.error == ipc::RpcError::Timeout &&
+                   pipeClient_->state() != ipc::ClientState::CircuitOpen) {
+            if (outUsedTimeoutRetry != nullptr) {
+                *outUsedTimeoutRetry = true;
+            }
             res = pipeClient_->createSession(req);
         }
         if (!res.ok() || res.value.status != ipc::Status::Ok || res.value.sessionId == 0) {
@@ -1180,6 +1223,7 @@ bool CTextService::ensureRemoteSession() noexcept {
         }
         sessionId_ = res.value.sessionId;
         pendingCancel_.clearPending();
+        pendingServerImeOpenSync_ = false;
         if (!mirror_.imeOpen) {
             (void)pipeClient_->commitAction(sessionId_, ipc::CommitActionKind::SetImeClose);
         }
@@ -1190,22 +1234,80 @@ bool CTextService::ensureRemoteSession() noexcept {
     }
 }
 
+bool CTextService::flushPendingServerImeOpenSync(bool allowTimeoutRetry,
+                                                 bool* outUsedTimeoutRetry) noexcept {
+    if (outUsedTimeoutRetry != nullptr) {
+        *outUsedTimeoutRetry = false;
+    }
+    if (!pendingServerImeOpenSync_) {
+        return true;
+    }
+    pendingServerImeOpenSync_ = false;
+    if (!mirror_.imeOpen || mirror_.hasComposition ||
+        !pipeClient_ || sessionId_ == 0 || !pipeClient_->isConnected()) {
+        return true;
+    }
+    try {
+        const auto res = pipeClient_->commitAction(sessionId_, ipc::CommitActionKind::SetImeOpen);
+        if (res.ok() && res.value.status == ipc::Status::Ok) {
+            return true;
+        }
+        const bool circuitOpen =
+            !pipeClient_ || pipeClient_->state() == ipc::ClientState::CircuitOpen;
+        const InitialKeyRpcFailureKind failKind = classifyInitialKeyRpcFailure(res);
+        if (shouldRetryInitialKeyRpc(failKind, mirror_.hasComposition, circuitOpen, allowTimeoutRetry)) {
+            if (failKind == InitialKeyRpcFailureKind::Timeout && outUsedTimeoutRetry != nullptr) {
+                *outUsedTimeoutRetry = true;
+            }
+            invalidateSessionId();
+            return ensureRemoteSession(false, nullptr);
+        }
+        return false;
+    } catch (...) {
+        invalidateSessionId();
+        return false;
+    }
+}
+
 ipc::RpcResult<ipc::SessionStateResponse> CTextService::sendTestKeyWithRecovery(
     const ipc::KeyEvent& ipcKey) {
     flushPendingServerCancel();
     ipc::RpcResult<ipc::SessionStateResponse> res;
-    if (!ensureRemoteSession()) {
+    if (!ensureRemoteSession(false, nullptr)) {
+        res.error = ipc::RpcError::NotConnected;
+        return res;
+    }
+    if (!flushPendingServerImeOpenSync(false, nullptr)) {
         res.error = ipc::RpcError::NotConnected;
         return res;
     }
 
     res = pipeClient_->testKeyEvent(sessionId_, ipcKey);
-    if (!mirror_.hasComposition &&
-        ((res.ok() && res.value.status == ipc::Status::UnknownSession) ||
-         isRecoverableDisconnect(res.error))) {
+    const bool circuitOpen =
+        !pipeClient_ || pipeClient_->state() == ipc::ClientState::CircuitOpen;
+    if (shouldRetryInitialKeyRpc(classifyInitialKeyRpcFailure(res),
+                                 mirror_.hasComposition,
+                                 circuitOpen,
+                                 /*timeoutRetryAvailable=*/false)) {
         invalidateSessionId();
-        if (ensureRemoteSession()) {
+        if (ensureRemoteSession(false, nullptr)) {
             res = pipeClient_->testKeyEvent(sessionId_, ipcKey);
+        }
+    }
+
+    if (res.ok() &&
+        res.value.status == ipc::Status::Ok &&
+        shouldResyncServerImeOpen(mirror_, res.value.snapshot) &&
+        pipeClient_ && sessionId_ != 0 && pipeClient_->isConnected()) {
+        const auto syncRes = pipeClient_->commitAction(sessionId_, ipc::CommitActionKind::SetImeOpen);
+        if (syncRes.ok() && syncRes.value.status == ipc::Status::Ok) {
+            res = pipeClient_->testKeyEvent(sessionId_, ipcKey);
+        } else if ((syncRes.ok() && syncRes.value.status == ipc::Status::UnknownSession) ||
+                   isRecoverableDisconnect(syncRes.error)) {
+            invalidateSessionId();
+            if (ensureRemoteSession(false, nullptr)) {
+                res = pipeClient_->testKeyEvent(sessionId_, ipcKey);
+            }
         }
     }
     return res;
@@ -1215,18 +1317,58 @@ ipc::RpcResult<ipc::SessionStateResponse> CTextService::sendKeyWithRecovery(
     const ipc::KeyEvent& ipcKey) {
     flushPendingServerCancel();
     ipc::RpcResult<ipc::SessionStateResponse> res;
-    if (!ensureRemoteSession()) {
+
+    // !hasComposition の初回キーに限り、Timeout 時の再接続・リトライ予算を最大 1 回だけ付与する。
+    // CircuitOpen 到達後はリトライせず即抜けるため、サーバー完全停止時の UI 凍結を悪化させない。
+    bool timeoutRetryAvailable = !mirror_.hasComposition;
+    bool usedTimeoutRetry      = false;
+    if (!ensureRemoteSession(timeoutRetryAvailable, &usedTimeoutRetry)) {
         res.error = ipc::RpcError::NotConnected;
         return res;
     }
+    if (usedTimeoutRetry) {
+        timeoutRetryAvailable = false;
+    }
+
+    usedTimeoutRetry = false;
+    if (!flushPendingServerImeOpenSync(timeoutRetryAvailable, &usedTimeoutRetry)) {
+        res.error = ipc::RpcError::NotConnected;
+        return res;
+    }
+    if (usedTimeoutRetry) {
+        timeoutRetryAvailable = false;
+    }
 
     res = pipeClient_->keyEvent(sessionId_, ipcKey);
-    if (!mirror_.hasComposition &&
-        ((res.ok() && res.value.status == ipc::Status::UnknownSession) ||
-         isRecoverableDisconnect(res.error))) {
+    const bool circuitOpen =
+        !pipeClient_ || pipeClient_->state() == ipc::ClientState::CircuitOpen;
+    const InitialKeyRpcFailureKind failKind = classifyInitialKeyRpcFailure(res);
+    if (shouldRetryInitialKeyRpc(failKind, mirror_.hasComposition, circuitOpen, timeoutRetryAvailable)) {
+        if (failKind == InitialKeyRpcFailureKind::Timeout) {
+            timeoutRetryAvailable = false;
+        }
         invalidateSessionId();
-        if (ensureRemoteSession()) {
+        if (ensureRemoteSession(timeoutRetryAvailable, nullptr)) {
             res = pipeClient_->keyEvent(sessionId_, ipcKey);
+        }
+    }
+
+    // 応答レベルの状態ズレ救済（最大 1 回）:
+    // ホスト・TSF 側が手動 ON (mirror_.imeOpen == true) かつ未変換中なのに、
+    // サーバー側が imeOpen == false のまま consumed == false を返した場合に SetImeOpen を再同期して再送する。
+    if (res.ok() &&
+        res.value.status == ipc::Status::Ok &&
+        shouldResyncServerImeOpen(mirror_, res.value.snapshot) &&
+        pipeClient_ && sessionId_ != 0 && pipeClient_->isConnected()) {
+        const auto syncRes = pipeClient_->commitAction(sessionId_, ipc::CommitActionKind::SetImeOpen);
+        if (syncRes.ok() && syncRes.value.status == ipc::Status::Ok) {
+            res = pipeClient_->keyEvent(sessionId_, ipcKey);
+        } else if ((syncRes.ok() && syncRes.value.status == ipc::Status::UnknownSession) ||
+                   isRecoverableDisconnect(syncRes.error)) {
+            invalidateSessionId();
+            if (ensureRemoteSession(false, nullptr)) {
+                res = pipeClient_->keyEvent(sessionId_, ipcKey);
+            }
         }
     }
     return res;
@@ -1662,6 +1804,7 @@ void CTextService::scheduleFailSafeEndComposition(ITfContext* pic) noexcept {
 void CTextService::invalidateSessionId() noexcept {
     sessionId_ = 0;
     pendingCancel_.clearPending();
+    pendingServerImeOpenSync_ = false;
 }
 
 void CTextService::sendServerCancelIfConnected(std::uint64_t targetSessionId) noexcept {

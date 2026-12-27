@@ -350,6 +350,35 @@ bool computeEffectiveImeOpen(bool hasOpen,
     return fallbackOpen;
 }
 
+bool shouldRetryInitialKeyRpc(InitialKeyRpcFailureKind kind,
+                              bool hasComposition,
+                              bool circuitOpen,
+                              bool timeoutRetryAvailable) noexcept {
+    if (hasComposition || circuitOpen) {
+        return false;
+    }
+    switch (kind) {
+    case InitialKeyRpcFailureKind::RecoverableDisconnect:
+    case InitialKeyRpcFailureKind::UnknownSession:
+        return true;
+    case InitialKeyRpcFailureKind::Timeout:
+        return timeoutRetryAvailable;
+    case InitialKeyRpcFailureKind::Other:
+    default:
+        return false;
+    }
+}
+
+bool shouldResyncServerImeOpen(const LocalMirrorState& mirror,
+                               const ipc::SessionSnapshot& snap) noexcept {
+    return mirror.imeOpen &&
+           !mirror.hasComposition &&
+           !snap.consumed &&
+           !snap.hasComposition &&
+           !snap.tempAsciiMode &&
+           !snap.imeOpen;
+}
+
 CompartmentSyncValues computeCompartmentSyncValues(bool imeOpen, bool hasComposition) noexcept {
     CompartmentSyncValues out;
     // 未確定進行中（hasComposition == true）はホスト（PC版LINE / Qt 等）による
