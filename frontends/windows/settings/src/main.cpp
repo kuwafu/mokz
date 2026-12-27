@@ -13,6 +13,7 @@
 #include "mokz/config/mokz_config.hpp"
 #include "mokz/ipc/pipe_security.hpp"
 #include "mokz/storage/user_dict_import.hpp"
+#include "mokz_icon_ids.h"
 
 #include <algorithm>
 #include <atomic>
@@ -217,6 +218,24 @@ void moveChild(HWND child, int x, int y, int w, int h, int dpi) noexcept {
         scalePx(w, dpi),
         scalePx(h, dpi),
         TRUE);
+}
+
+HWND createCtrl(HWND parent,
+                const wchar_t* cls,
+                const wchar_t* text,
+                DWORD style,
+                int id,
+                HINSTANCE hInst) noexcept {
+    return ::CreateWindowExW(
+        0,
+        cls,
+        text,
+        WS_CHILD | WS_VISIBLE | style,
+        0, 0, 0, 0,
+        parent,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+        hInst,
+        nullptr);
 }
 
 void layoutControls(SettingsState& st) noexcept {
@@ -1207,24 +1226,6 @@ bool saveSettings(HWND hwnd, const SettingsState& st) {
     return true;
 }
 
-HWND createCtrl(HWND parent,
-                const wchar_t* cls,
-                const wchar_t* text,
-                DWORD style,
-                int id,
-                HINSTANCE hInst) noexcept {
-    return ::CreateWindowExW(
-        0,
-        cls,
-        text,
-        WS_CHILD | WS_VISIBLE | style,
-        0, 0, 0, 0,
-        parent,
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
-        hInst,
-        nullptr);
-}
-
 bool createAllControls(HWND hwnd, SettingsState& st, HINSTANCE hInst) noexcept {
     st.grpProfile = createCtrl(
         hwnd, L"BUTTON", L"キー操作スタイル", BS_GROUPBOX, kIdGroupProfile, hInst);
@@ -1445,6 +1446,42 @@ private:
     bool   owned_ = false;
 };
 
+bool querySystemUsesLightTheme(bool& outLight) noexcept {
+    DWORD value     = 0;
+    DWORD valueSize = sizeof(value);
+    const LSTATUS st = ::RegGetValueW(
+        HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        L"SystemUsesLightTheme",
+        RRF_RT_REG_DWORD,
+        nullptr,
+        &value,
+        &valueSize);
+    if (st == ERROR_SUCCESS) {
+        outLight = (value != 0);
+        return true;
+    }
+    return false;
+}
+
+HICON loadAppIcon(HINSTANCE hInstance, int cx, int cy) noexcept {
+    bool isLight = false;
+    UINT iconId = IDI_MOKZ_KELP;
+    if (querySystemUsesLightTheme(isLight)) {
+        iconId = isLight ? IDI_MOKZ_LIGHT : IDI_MOKZ_DARK;
+    }
+    HANDLE h = ::LoadImageW(
+        hInstance, MAKEINTRESOURCEW(iconId), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR | LR_SHARED);
+    if (h == nullptr && iconId != IDI_MOKZ_KELP) {
+        h = ::LoadImageW(
+            hInstance, MAKEINTRESOURCEW(IDI_MOKZ_KELP), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR | LR_SHARED);
+    }
+    if (h != nullptr) {
+        return static_cast<HICON>(h);
+    }
+    return ::LoadIconW(nullptr, IDI_APPLICATION);
+}
+
 bool focusExistingSettingsWindow() noexcept {
     HWND existing = ::FindWindowW(kWindowClass, nullptr);
     if (existing == nullptr) {
@@ -1572,8 +1609,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     wc.lpfnWndProc   = &settingsWindowProc;
     wc.hInstance     = hInstance;
     wc.hCursor       = ::LoadCursorW(nullptr, IDC_ARROW);
-    wc.hIcon         = ::LoadIconW(nullptr, IDI_APPLICATION);
-    wc.hIconSm       = wc.hIcon;
+    wc.hIcon         = loadAppIcon(hInstance, ::GetSystemMetrics(SM_CXICON), ::GetSystemMetrics(SM_CYICON));
+    wc.hIconSm       = loadAppIcon(hInstance, ::GetSystemMetrics(SM_CXSMICON), ::GetSystemMetrics(SM_CYSMICON));
     wc.hbrBackground = ::GetSysColorBrush(COLOR_3DFACE);
     wc.lpszClassName = kWindowClass;
     if (::RegisterClassExW(&wc) == 0) {

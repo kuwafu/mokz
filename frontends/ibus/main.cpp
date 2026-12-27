@@ -35,7 +35,7 @@ void printComponentXml() {
         << "            <language>ja</language>\n"
         << "            <license>MIT</license>\n"
         << "            <author>Mokz Contributors</author>\n"
-        << "            <icon>input-keyboard</icon>\n"
+        << "            <icon>mokz</icon>\n"
         << "            <layout>default</layout>\n"
         << "            <longname>Mokz</longname>\n"
         << "            <description>Mokz Japanese Input Method</description>\n"

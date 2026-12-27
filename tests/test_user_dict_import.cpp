@@ -387,4 +387,35 @@ MOKZ_TEST(UserDictImportConcurrentLockNoLostUpdate) {
     std::filesystem::remove_all(dir, ec);
 }
 
+MOKZ_TEST(UserDictExportAndRoundTrip) {
+    const auto dir = makeTempDir("export");
+    const auto srcDict = dir / "user_dict.tsv";
+    const auto exported = dir / "backup.tsv";
+    const auto imported = dir / "new_device_dict.tsv";
+
+    // 存在しない元ファイル・出力先ディレクトリは拒否
+    EXPECT_FALSE(mokz::exportUserDictFile(srcDict, exported).ok);
+    writeBytes(srcDict, "\xEF\xBB\xBF" "# header\n\nもくず\t藻屑\t名詞\nあい\t愛\t名詞\n");
+    EXPECT_FALSE(mokz::exportUserDictFile(srcDict, dir).ok);
+
+    // BOM を除いた UTF-8 TSV として出力され、コメント保持・件数 2 件・別辞書へインポート可能
+    const auto expRes = mokz::exportUserDictFile(srcDict, exported);
+    EXPECT_TRUE(expRes.ok);
+    EXPECT_EQ(expRes.entryCount, size_t{2});
+    const std::string expBytes = readBytes(exported);
+    EXPECT_EQ(expBytes, std::string("# header\n\nもくず\t藻屑\t名詞\nあい\t愛\t名詞\n"));
+
+    const auto impRes = mokz::importUserDictFile(exported, imported);
+    EXPECT_TRUE(impRes.ok);
+    EXPECT_EQ(impRes.addedCount, size_t{2});
+    EXPECT_EQ(impRes.duplicateCount, size_t{0});
+    EXPECT_EQ(impRes.invalidCount, size_t{0});
+
+    // 同一パス上書きではないことも確認・残骸なし
+    EXPECT_EQ(countTempFiles(dir), size_t{0});
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 MOKZ_TEST_MAIN()

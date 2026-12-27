@@ -200,6 +200,8 @@ try {
     }
 
     Write-Host "[2/7] 実行ファイルおよび TSF DLL をセットで安全差し替えしています..."
+    # 注意: 更新インストール時も %LOCALAPPDATA%\Mokz 配下のユーザーデータ
+    #       (user_dict.tsv / history.bin / user_history.dat* / config.ini) には一切触れず保持する。
     $destDataDir = Join-Path $InstallDir "data"
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     New-Item -ItemType Directory -Path $destDataDir -Force | Out-Null

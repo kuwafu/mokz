@@ -64,9 +64,32 @@ if [ -f "${SCRIPT_DIR}/mokz" ]; then
 fi
 
 # 4. 共通辞書・モデルデータ配置（Fcitx5 / IBus 共通参照先 /usr/share/fcitx5/mokz）
+# 注意: 通常の上書き更新時もユーザーデータ（~/.config/mokz/config.ini・
+#       ~/.local/share/fcitx5/mokz/ 配下の user_dict.tsv / history.bin / user_history.dat*）には一切触れない。
 install -d -m 755 "$DATA_DIR"
 cp -f --remove-destination "${SCRIPT_DIR}/data/"* "${DATA_DIR}/"
 chmod -R a+rX "$DATA_DIR"
+
+# 5. アイコン配置（hicolor 既定: kelp、および 4 カラー SVG/PNG 同梱）
+if [ -d "${SCRIPT_DIR}/icons" ]; then
+  if [ -f "${SCRIPT_DIR}/icons/mokz-kelp.svg" ]; then
+    install -d -m 755 /usr/share/icons/hicolor/scalable/apps
+    install -m 644 "${SCRIPT_DIR}/icons/mokz-kelp.svg" /usr/share/icons/hicolor/scalable/apps/mokz.svg
+  fi
+  for sz in 16 24 32 48 64 128 256; do
+    if [ -f "${SCRIPT_DIR}/icons/png/mokz-kelp-${sz}.png" ]; then
+      install -d -m 755 "/usr/share/icons/hicolor/${sz}x${sz}/apps"
+      install -m 644 "${SCRIPT_DIR}/icons/png/mokz-kelp-${sz}.png" \
+        "/usr/share/icons/hicolor/${sz}x${sz}/apps/mokz.png"
+    fi
+  done
+  install -d -m 755 "${DATA_DIR}/icons"
+  cp -rf "${SCRIPT_DIR}/icons/"* "${DATA_DIR}/icons/"
+  chmod -R a+rX "${DATA_DIR}/icons"
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
+  fi
+fi
 
 echo "インストール完了！"
 if [ "$INSTALLED_FCITX5" = true ]; then

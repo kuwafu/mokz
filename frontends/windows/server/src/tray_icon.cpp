@@ -1,4 +1,5 @@
 #include "tray_icon.hpp"
+#include "mokz_icon_ids.h"
 
 #include <objbase.h>
 #include <shellapi.h>
@@ -27,6 +28,47 @@ std::filesystem::path executableDirectory() {
     }
     buf.resize(len);
     return std::filesystem::path(std::move(buf)).parent_path();
+}
+
+bool querySystemUsesLightTheme(bool& outLight) noexcept {
+    DWORD value     = 0;
+    DWORD valueSize = sizeof(value);
+    const LSTATUS st = ::RegGetValueW(
+        HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        L"SystemUsesLightTheme",
+        RRF_RT_REG_DWORD,
+        nullptr,
+        &value,
+        &valueSize);
+    if (st == ERROR_SUCCESS) {
+        outLight = (value != 0);
+        return true;
+    }
+    return false;
+}
+
+HICON loadTrayIconHandle(bool& outOwned) noexcept {
+    outOwned = false;
+    const HINSTANCE hInst = ::GetModuleHandleW(nullptr);
+    bool isLight = false;
+    UINT iconId = IDI_MOKZ_KELP;
+    if (querySystemUsesLightTheme(isLight)) {
+        iconId = isLight ? IDI_MOKZ_LIGHT : IDI_MOKZ_DARK;
+    }
+    const int cx = ::GetSystemMetrics(SM_CXSMICON);
+    const int cy = ::GetSystemMetrics(SM_CYSMICON);
+    HANDLE h = ::LoadImageW(
+        hInst, MAKEINTRESOURCEW(iconId), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR);
+    if (h == nullptr && iconId != IDI_MOKZ_KELP) {
+        h = ::LoadImageW(
+            hInst, MAKEINTRESOURCEW(IDI_MOKZ_KELP), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR);
+    }
+    if (h != nullptr) {
+        outOwned = true;
+        return static_cast<HICON>(h);
+    }
+    return ::LoadIconW(nullptr, MAKEINTRESOURCEW(32512)); // IDI_APPLICATION
 }
 
 bool launchProcess(const std::filesystem::path& exePath,
@@ -239,17 +281,27 @@ bool TrayIcon::add() noexcept {
     if (hwnd_ == nullptr || added_ || shuttingDown_) {
         return added_;
     }
+    if (hIcon_ != nullptr && ownsIcon_) {
+        ::DestroyIcon(hIcon_);
+    }
+    hIcon_ = loadTrayIconHandle(ownsIcon_);
+
     NOTIFYICONDATAW nid{};
     nid.cbSize           = sizeof(nid);
     nid.hWnd             = hwnd_;
     nid.uID              = kIconId;
     nid.uFlags           = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = kCallbackMessage;
-    nid.hIcon            = ::LoadIconW(nullptr, MAKEINTRESOURCEW(32512)); // IDI_APPLICATION
+    nid.hIcon            = hIcon_;
     ::lstrcpynW(nid.szTip, kTooltipText, static_cast<int>(sizeof(nid.szTip) / sizeof(nid.szTip[0])));
 
     if (::Shell_NotifyIconW(NIM_ADD, &nid) == FALSE) {
         warn("tray_icon_add_failed", "Shell_NotifyIconW(NIM_ADD) returned FALSE");
+        if (hIcon_ != nullptr && ownsIcon_) {
+            ::DestroyIcon(hIcon_);
+        }
+        hIcon_    = nullptr;
+        ownsIcon_ = false;
         return false;
     }
     added_ = true;
@@ -293,6 +345,11 @@ void TrayIcon::remove() noexcept {
         (void)::Shell_NotifyIconW(NIM_DELETE, &nid);
         added_ = false;
     }
+    if (hIcon_ != nullptr && ownsIcon_) {
+        ::DestroyIcon(hIcon_);
+    }
+    hIcon_    = nullptr;
+    ownsIcon_ = false;
     joinOpenFolderThread();
 }
 

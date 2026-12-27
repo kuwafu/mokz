@@ -124,6 +124,11 @@ if [ "${HAS_CLI}" = true ]; then
   strip --strip-unneeded "${BIN_DIR}/mokz"
 fi
 
+if [ -d assets/icons ]; then
+  mkdir -p "${BIN_DIR}/icons"
+  cp -r assets/icons/* "${BIN_DIR}/icons/"
+fi
+
 copy_model_assets "${BIN_DIR}/data"
 tar -czf "dist/${BIN_NAME}.tar.gz" -C dist "${BIN_NAME}"
 
@@ -133,6 +138,9 @@ cp CMakeLists.txt CMakePresets.json "${SRC_DIR}/"
 cp -r cli "${SRC_DIR}/"
 cp -r core "${SRC_DIR}/"
 cp -r frontends "${SRC_DIR}/"
+if [ -d assets ]; then
+  cp -r assets "${SRC_DIR}/"
+fi
 cp -r tests "${SRC_DIR}/"
 cp -r third_party "${SRC_DIR}/"
 cp -r packaging/conf/* "${SRC_DIR}/packaging/conf/"

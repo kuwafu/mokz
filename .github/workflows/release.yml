@@ -432,7 +432,12 @@ jobs:
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${ASSETS[@]}" --clobber
-            gh release edit "$TAG" --title "$TAG" --notes-file release-notes.md "${EXTRA_FLAGS[@]}"
+            EXISTING_BODY="$(gh release view "$TAG" --json body --jq '.body // ""')"
+            if [ -z "$(printf '%s' "$EXISTING_BODY" | tr -d '[:space:]')" ]; then
+              gh release edit "$TAG" --title "$TAG" --notes-file release-notes.md "${EXTRA_FLAGS[@]}"
+            else
+              echo "Existing release notes detected for ${TAG}; keeping manual release body."
+            fi
           else
             gh release create "$TAG" "${ASSETS[@]}" --draft --title "$TAG" --notes-file release-notes.md "${EXTRA_FLAGS[@]}"
             gh release edit "$TAG" --draft=false

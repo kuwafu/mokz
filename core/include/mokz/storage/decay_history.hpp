@@ -216,7 +216,8 @@ public:
         return UndoOutcome::NotFound;
     }
 
-    void load(const std::filesystem::path& path) {
+    void load(const std::filesystem::path& path, bool* outCorrupt = nullptr) {
+        if (outCorrupt) *outCorrupt = false;
         try {
             constexpr size_t kHeaderBytes = sizeof(uint32_t) * 3u;
             constexpr size_t kMaxFileBytes = kHeaderBytes + MAX_CAPACITY * sizeof(HistoryRecord);
@@ -283,7 +284,10 @@ public:
             }
             ::close(fd);
 #endif
-            if (raw.size() < kHeaderBytes) return;
+            if (raw.size() < kHeaderBytes) {
+                if (outCorrupt) *outCorrupt = true;
+                return;
+            }
 
             uint32_t magic = 0;
             uint32_t loadedTick = 0;
@@ -291,7 +295,10 @@ public:
             size_t pos = 0;
             std::memcpy(&magic, raw.data() + pos, sizeof(magic));
             pos += sizeof(magic);
-            if (magic != FILE_MAGIC) return;
+            if (magic != FILE_MAGIC) {
+                if (outCorrupt) *outCorrupt = true;
+                return;
+            }
             std::memcpy(&loadedTick, raw.data() + pos, sizeof(loadedTick));
             pos += sizeof(loadedTick);
             std::memcpy(&count, raw.data() + pos, sizeof(count));
@@ -299,7 +306,10 @@ public:
 
             if (count > MAX_CAPACITY) count = static_cast<uint32_t>(MAX_CAPACITY);
             const size_t expectedRecBytes = static_cast<size_t>(count) * sizeof(HistoryRecord);
-            if (raw.size() - pos < expectedRecBytes) return;
+            if (raw.size() - pos < expectedRecBytes) {
+                if (outCorrupt) *outCorrupt = true;
+                return;
+            }
 
             std::vector<HistoryRecord> temp(count);
             if (expectedRecBytes > 0) {

@@ -65,6 +65,7 @@ std::string toLowerAscii(std::string_view sv) {
 
 void printUsage(std::ostream& os) {
     os << "Usage:\n"
+       << "  mokz --version                           Show version\n"
        << "  mokz config                              Interactive wizard (TTY only)\n"
        << "  mokz config --profile <mozc|msime>       Update keymap profile\n"
        << "  mokz config --user-dict <on|off>         Update manual TSV user dictionary setting\n"
@@ -73,7 +74,8 @@ void printUsage(std::ostream& os) {
        << "  mokz config --learning-rescore <on|off>  Update learning/history rescoring setting\n"
        << "  mokz config --show                       Show effective settings and config.ini path\n"
        << "  mokz config --reset                      Regenerate config.ini with default values\n"
-       << "  mokz dict import <file...>               Import TSV user dictionary file(s)\n";
+       << "  mokz dict import <file...>               Import TSV user dictionary file(s)\n"
+       << "  mokz dict export <path>                  Export user_dict.tsv as UTF-8 TSV\n";
 }
 
 void printWarnings(const mokz::ConfigLoadResult& loaded) {
@@ -438,6 +440,25 @@ int runDictCommand(int argc, char** argv) {
         printUsage(std::cout);
         return kExitOk;
     }
+    if (sub == "export") {
+        if (argc != 4) {
+            printUsage(std::cerr);
+            return kExitBadUsage;
+        }
+        const std::filesystem::path sourceDictPath = resolveDefaultUserDictPath();
+        if (sourceDictPath.empty()) {
+            std::cerr << "Error: could not determine user_dict.tsv path.\n";
+            return kExitIoError;
+        }
+        const std::filesystem::path destPath(argv[3]);
+        const mokz::UserDictExportResult res = mokz::exportUserDictFile(sourceDictPath, destPath);
+        if (!res.ok) {
+            std::cerr << "Error: " << res.errorReason << "\n";
+            return kExitIoError;
+        }
+        std::cout << "エクスポート完了: " << res.entryCount << " 件 -> " << pathToUtf8(destPath) << "\n";
+        return kExitOk;
+    }
     if (sub != "import" || argc < 4) {
         printUsage(std::cerr);
         return kExitBadUsage;
@@ -528,6 +549,13 @@ int main(int argc, char** argv) {
     const std::string_view cmd(argv[1]);
     if (cmd == "--help" || cmd == "-h") {
         printUsage(std::cout);
+        return kExitOk;
+    }
+    if (cmd == "--version" || cmd == "-V") {
+#ifndef MOKZ_VERSION
+#define MOKZ_VERSION "0.0.0"
+#endif
+        std::cout << "mokz " << MOKZ_VERSION << "\n";
         return kExitOk;
     }
     if (cmd == "config") {

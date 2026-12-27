@@ -18,6 +18,14 @@ rm -f /usr/libexec/ibus-engine-mokz
 rm -f /usr/local/libexec/ibus-engine-mokz
 rm -f /usr/share/ibus/component/mokz.xml
 rm -f /usr/local/share/ibus/component/mokz.xml
+rm -f /usr/share/icons/hicolor/scalable/apps/mokz.svg
+for sz in 16 24 32 48 64 128 256; do
+  rm -f "/usr/share/icons/hicolor/${sz}x${sz}/apps/mokz.png"
+done
 rm -rf /usr/share/fcitx5/mokz
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
+fi
 
+# ユーザー設定・学習データ・ユーザー辞書は削除しない
 echo "アンインストール完了（設定は ~/.config/mokz/config.ini、ユーザー学習データ・ユーザー辞書は ~/.local/share/fcitx5/mokz に残っています）。"

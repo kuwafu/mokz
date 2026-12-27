@@ -68,10 +68,32 @@ if [ "$INSTALLED_FCITX5" = false ] && [ "$INSTALLED_IBUS" = false ]; then
   exit 1
 fi
 
+# 注意: 通常の上書き更新時もユーザーデータ（~/.config/mokz/config.ini・
+#       ~/.local/share/fcitx5/mokz/ 配下の user_dict.tsv / history.bin / user_history.dat*）には一切触れない。
 DATA_DIR="/usr/share/fcitx5/mokz"
 install -d -m 755 "$DATA_DIR"
 cp -f --remove-destination "data/"* "${DATA_DIR}/"
 chmod -R a+rX "$DATA_DIR"
+
+if [ -d assets/icons ]; then
+  if [ -f assets/icons/mokz-kelp.svg ]; then
+    install -d -m 755 /usr/share/icons/hicolor/scalable/apps
+    install -m 644 assets/icons/mokz-kelp.svg /usr/share/icons/hicolor/scalable/apps/mokz.svg
+  fi
+  for sz in 16 24 32 48 64 128 256; do
+    if [ -f "assets/icons/png/mokz-kelp-${sz}.png" ]; then
+      install -d -m 755 "/usr/share/icons/hicolor/${sz}x${sz}/apps"
+      install -m 644 "assets/icons/png/mokz-kelp-${sz}.png" \
+        "/usr/share/icons/hicolor/${sz}x${sz}/apps/mokz.png"
+    fi
+  done
+  install -d -m 755 "${DATA_DIR}/icons"
+  cp -rf assets/icons/* "${DATA_DIR}/icons/"
+  chmod -R a+rX "${DATA_DIR}/icons"
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
+  fi
+fi
 
 echo "ビルド＆インストール完了！"
 if [ "$INSTALLED_FCITX5" = true ]; then

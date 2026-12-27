@@ -481,8 +481,10 @@ bool HistoryBin::openOrCreate(const std::filesystem::path& path,
 
     if (needQuarantine) {
         if (!quarantineCorruptFileNoexcept(path)) {
+            setWarning("history.bin: failed to quarantine corrupt or incompatible file");
             return false;
         }
+        setWarning("history.bin: corrupt or incompatible header quarantined and recreated");
         if (outRecoveredFromCorruption) *outRecoveredFromCorruption = true;
         targetCap = initialCapacity;
     }

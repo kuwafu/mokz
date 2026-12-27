@@ -224,4 +224,34 @@ if(UNIX AND NOT APPLE AND (MOKZ_BUILD_FCITX5 OR MOKZ_IBUS_ENABLED))
             )
         endif()
     endforeach()
+
+    # hicolor アイコン配置（既定カラー: kelp）および 4 カラー SVG/PNG 同梱
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/mokz-kelp.svg")
+        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/mokz-kelp.svg"
+            DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps"
+            RENAME "mokz.svg"
+        )
+    endif()
+    foreach(_mokz_icon_sz 16 24 32 48 64 128 256)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/png/mokz-kelp-${_mokz_icon_sz}.png")
+            install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/png/mokz-kelp-${_mokz_icon_sz}.png"
+                DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/${_mokz_icon_sz}x${_mokz_icon_sz}/apps"
+                RENAME "mokz.png"
+            )
+        endif()
+    endforeach()
+    foreach(_mokz_icon_var kelp dark light mono)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/mokz-${_mokz_icon_var}.svg")
+            install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/mokz-${_mokz_icon_var}.svg"
+                DESTINATION "${CMAKE_INSTALL_DATADIR}/fcitx5/mokz/icons"
+            )
+        endif()
+        foreach(_mokz_icon_sz 16 24 32 48 64 128 256)
+            if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/png/mokz-${_mokz_icon_var}-${_mokz_icon_sz}.png")
+                install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/png/mokz-${_mokz_icon_var}-${_mokz_icon_sz}.png"
+                    DESTINATION "${CMAKE_INSTALL_DATADIR}/fcitx5/mokz/icons/png"
+                )
+            endif()
+        endforeach()
+    endforeach()
 endif()

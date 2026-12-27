@@ -49,6 +49,15 @@ if(MOKZ_BUILD_WIN_SERVER)
     add_executable(mokz_server WIN32
         src/win_main.cpp
         src/tray_icon.cpp
+        mokz_server.rc
+    )
+
+    target_include_directories(mokz_server PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/../common"
+    )
+
+    target_compile_definitions(mokz_server PRIVATE
+        MOKZ_VERSION="${PROJECT_VERSION}"
     )
 
     target_link_libraries(mokz_server PRIVATE

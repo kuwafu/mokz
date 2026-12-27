@@ -61,6 +61,8 @@ private:
     static constexpr UINT kMenuIdOpenDict    = 3;
 
     HWND                  hwnd_              = nullptr;
+    HICON                 hIcon_             = nullptr;
+    bool                  ownsIcon_          = false;
     std::filesystem::path dataDir_;
     WarnCallback          onWarn_;
     UINT                  taskbarCreatedMsg_ = 0;

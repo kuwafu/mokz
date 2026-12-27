@@ -619,4 +619,74 @@ UserDictImportResult importUserDictFile(const std::filesystem::path& sourcePath,
     return res;
 }
 
+UserDictExportResult exportUserDictFile(const std::filesystem::path& sourceDictPath,
+                                        const std::filesystem::path& destPath) {
+    UserDictExportResult res;
+
+    if (sourceDictPath.empty()) {
+        res.errorReason = "エクスポート元の user_dict.tsv パスが指定されていません。";
+        return res;
+    }
+    if (destPath.empty()) {
+        res.errorReason = "出力先パスが指定されていません。";
+        return res;
+    }
+
+    std::error_code dstEc;
+    const auto dstStatus = std::filesystem::symlink_status(destPath, dstEc);
+    if (!dstEc && std::filesystem::is_directory(dstStatus)) {
+        res.errorReason = "出力先にディレクトリが指定されています。ファイルパスを指定してください。";
+        return res;
+    }
+
+    const std::filesystem::path lockPath = sourceDictPath.parent_path() / "user_dict.lock";
+    platform::ScopedFileLock fileLock(lockPath);
+    if (!fileLock.isLocked()) {
+        res.errorReason = "user_dict.tsv のロックを取得できませんでした。";
+        return res;
+    }
+
+    std::string raw;
+    bool exists = false;
+    std::string readErr;
+    if (!readRegularFileBounded(sourceDictPath, kUserDictMaxFileBytes, false,
+                                raw, exists, readErr)) {
+        res.errorReason = "user_dict.tsv を読み込めませんでした（" + readErr + "）。";
+        return res;
+    }
+
+    const std::string_view body = stripUtf8Bom(raw);
+    if (!KanaUtils::isValidUtf8(body)) {
+        res.errorReason = "user_dict.tsv に不正な UTF-8 バイト列が含まれているためエクスポートできません。";
+        return res;
+    }
+
+    // 有効エントリ行数（空行・コメント行除く）をカウント
+    const std::string normalized = normalizeLineEndings(body);
+    size_t count = 0u;
+    size_t pos   = 0u;
+    while (pos < normalized.size()) {
+        const size_t nl = normalized.find('\n', pos);
+        const std::string_view line = (nl == std::string_view::npos)
+                                          ? std::string_view(normalized).substr(pos)
+                                          : std::string_view(normalized).substr(pos, nl - pos);
+        pos = (nl == std::string_view::npos) ? normalized.size() : (nl + 1u);
+        if (isWhitespaceOnlyAscii(line)) continue;
+        size_t first = 0u;
+        while (first < line.size() && (line[first] == ' ' || line[first] == '\t')) ++first;
+        if (first < line.size() && line[first] == '#') continue;
+        ++count;
+    }
+
+    std::string writeErr;
+    if (!writeTextFileAtomically(destPath, std::string(body), &writeErr)) {
+        res.errorReason = "出力先への書き込みに失敗しました（" + writeErr + "）。";
+        return res;
+    }
+
+    res.ok         = true;
+    res.entryCount = count;
+    return res;
+}
+
 } // namespace mokz

@@ -15,7 +15,7 @@
             <language>ja</language>
             <license>MIT</license>
             <author>Mokz Contributors</author>
-            <icon>input-keyboard</icon>
+            <icon>mokz</icon>
             <layout>default</layout>
             <longname>Mokz</longname>
             <description>Mokz Japanese Input Method</description>

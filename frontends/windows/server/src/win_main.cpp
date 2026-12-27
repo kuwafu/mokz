@@ -365,6 +365,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     (void)logger.init(
         logDir / L"mokz_server.log",
         opt.debugLog ? mokz::server::LogLevel::Debug : mokz::server::LogLevel::Info);
+#ifndef MOKZ_VERSION
+#define MOKZ_VERSION "0.0.0"
+#endif
+    logger.log(mokz::server::LogLevel::Info, "server_starting", {
+        {"version", MOKZ_VERSION},
+        {"pid", std::to_string(::GetCurrentProcessId())},
+    });
 
     mokz::ipc::ProcessIdentity identity;
     std::uint32_t idErr = 0;
@@ -512,6 +519,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     }
     for (const auto& w : userDictWarnings) {
         logger.log(mokz::server::LogLevel::Warn, "user_dict_warning", {{"message", w}});
+    }
+    for (const auto& w : runtime.history().lastLoadWarnings()) {
+        logger.log(mokz::server::LogLevel::Warn, "history_warning", {{"message", w}});
     }
 
     mokz::server::SessionManagerConfig smCfg;

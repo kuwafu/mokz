@@ -155,6 +155,24 @@ if [ "$FROM_BUILD" = true ]; then
     install -m 755 "${BUILD_DIR}/cli/mokz" "${PKG_ROOT}/usr/bin/mokz"
   fi
 
+  if [ -d "${REPO_ROOT}/assets/icons" ]; then
+    if [ -f "${REPO_ROOT}/assets/icons/mokz-kelp.svg" ]; then
+      install -d -m 755 "${PKG_ROOT}/usr/share/icons/hicolor/scalable/apps"
+      install -m 644 "${REPO_ROOT}/assets/icons/mokz-kelp.svg" \
+        "${PKG_ROOT}/usr/share/icons/hicolor/scalable/apps/mokz.svg"
+    fi
+    for sz in 16 24 32 48 64 128 256; do
+      if [ -f "${REPO_ROOT}/assets/icons/png/mokz-kelp-${sz}.png" ]; then
+        install -d -m 755 "${PKG_ROOT}/usr/share/icons/hicolor/${sz}x${sz}/apps"
+        install -m 644 "${REPO_ROOT}/assets/icons/png/mokz-kelp-${sz}.png" \
+          "${PKG_ROOT}/usr/share/icons/hicolor/${sz}x${sz}/apps/mokz.png"
+      fi
+    done
+    install -d -m 755 "${PKG_ROOT}/usr/share/fcitx5/mokz/icons"
+    cp -rf "${REPO_ROOT}/assets/icons/"* "${PKG_ROOT}/usr/share/fcitx5/mokz/icons/"
+    chmod -R a+rX "${PKG_ROOT}/usr/share/fcitx5/mokz/icons"
+  fi
+
   [ -f "${REPO_ROOT}/LICENSE" ] && install -m 644 "${REPO_ROOT}/LICENSE" \
     "${PKG_ROOT}/usr/share/doc/${PKG_NAME}/copyright"
   [ -f "${REPO_ROOT}/THIRD_PARTY_LICENSES.md" ] && install -m 644 "${REPO_ROOT}/THIRD_PARTY_LICENSES.md" \
@@ -222,6 +240,24 @@ else
   if [ -f "${SRC_DIR}/mokz" ]; then
     install -d -m 755 "${PKG_ROOT}/usr/bin"
     install -m 755 "${SRC_DIR}/mokz" "${PKG_ROOT}/usr/bin/mokz"
+  fi
+
+  if [ -d "${SRC_DIR}/icons" ]; then
+    if [ -f "${SRC_DIR}/icons/mokz-kelp.svg" ]; then
+      install -d -m 755 "${PKG_ROOT}/usr/share/icons/hicolor/scalable/apps"
+      install -m 644 "${SRC_DIR}/icons/mokz-kelp.svg" \
+        "${PKG_ROOT}/usr/share/icons/hicolor/scalable/apps/mokz.svg"
+    fi
+    for sz in 16 24 32 48 64 128 256; do
+      if [ -f "${SRC_DIR}/icons/png/mokz-kelp-${sz}.png" ]; then
+        install -d -m 755 "${PKG_ROOT}/usr/share/icons/hicolor/${sz}x${sz}/apps"
+        install -m 644 "${SRC_DIR}/icons/png/mokz-kelp-${sz}.png" \
+          "${PKG_ROOT}/usr/share/icons/hicolor/${sz}x${sz}/apps/mokz.png"
+      fi
+    done
+    install -d -m 755 "${PKG_ROOT}/usr/share/fcitx5/mokz/icons"
+    cp -rf "${SRC_DIR}/icons/"* "${PKG_ROOT}/usr/share/fcitx5/mokz/icons/"
+    chmod -R a+rX "${PKG_ROOT}/usr/share/fcitx5/mokz/icons"
   fi
 
   [ -f "${SRC_DIR}/LICENSE" ] && install -m 644 "${SRC_DIR}/LICENSE" \

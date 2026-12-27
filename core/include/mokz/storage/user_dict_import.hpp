@@ -55,4 +55,14 @@ UserDictParseResult parseUserDictImportBytes(std::string_view rawBytes);
 UserDictImportResult importUserDictFile(const std::filesystem::path& sourcePath,
                                         const std::filesystem::path& targetDictPath);
 
+struct UserDictExportResult {
+    bool        ok = false;
+    std::string errorReason; // ok == false のとき 1 行理由 (UTF-8)
+    size_t      entryCount = 0;
+};
+
+// sourceDictPath (user_dict.tsv) を読み込み、端末引き継ぎ用の UTF-8 TSV として destPath へ原子書込する。
+UserDictExportResult exportUserDictFile(const std::filesystem::path& sourceDictPath,
+                                        const std::filesystem::path& destPath);
+
 } // namespace mokz

@@ -11,6 +11,10 @@ target_link_libraries(mokz_cli PRIVATE
     mokz_user_dict_import
 )
 
+target_compile_definitions(mokz_cli PRIVATE
+    MOKZ_VERSION="${PROJECT_VERSION}"
+)
+
 if(MSVC)
     target_compile_options(mokz_cli PRIVATE
         /utf-8

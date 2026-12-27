@@ -8,7 +8,12 @@ if(MOKZ_BUILD_WIN_SETTINGS)
 
     add_executable(mokz_settings WIN32
         src/main.cpp
+        mokz_settings.rc
         mokz_settings.manifest
+    )
+
+    target_include_directories(mokz_settings PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/../common"
     )
 
     target_compile_definitions(mokz_settings PRIVATE

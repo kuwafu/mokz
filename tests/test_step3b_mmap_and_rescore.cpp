@@ -947,6 +947,82 @@ void testSession4Regressions() {
         hm.recordCommit(tooLongYomi, "表記");
         EXPECT_FALSE(hm.lookupHistoryBin(tooLongYomi, "表記").found);
     }
+
+    // 3. アプデ時の破損/バージョン不一致バイナリキャッシュ警告とデータ引き継ぎ
+    {
+        const fs::path upgDir = tmp.dir / "upgrade_recovery";
+        fs::create_directories(upgDir);
+
+        // 3-a. 正常なレガシー履歴 (.decay) を保存した上で、互換性のないマジックの history.bin を配置
+        {
+            mokz::DecayHistory dh;
+            dh.recordCommit("ひきつぎ", "引継語");
+            dh.save(upgDir / "user_history.dat.decay");
+        }
+        {
+            std::ofstream ofs(upgDir / "history.bin", std::ios::binary);
+            const std::string badBin = "BADMAGIC_VERSION_MISMATCH_PAYLOAD_1234567890";
+            ofs.write(badBin.data(), static_cast<std::streamsize>(badBin.size()));
+        }
+
+        mokz::HistoryManager hm;
+        hm.initFromDirectory(upgDir);
+        const auto warns = hm.lastLoadWarnings();
+        EXPECT_FALSE(warns.empty());
+        bool hasQuarantineWarn = false;
+        for (const auto& w : warns) {
+            if (w.find("history.bin") != std::string::npos) hasQuarantineWarn = true;
+        }
+        EXPECT_TRUE(hasQuarantineWarn);
+        const auto recovered = hm.lookupHistoryBin("ひきつぎ", "引継語");
+        EXPECT_TRUE(recovered.found);
+        EXPECT_TRUE(recovered.effectiveScore > 0.0f);
+
+        bool foundBackup = false;
+        for (const auto& ent : fs::directory_iterator(upgDir)) {
+            if (ent.path().filename().string().find("history.bin.corrupt.") == 0u) {
+                foundBackup = true;
+            }
+        }
+        EXPECT_TRUE(foundBackup);
+
+        // 3-b. user_history.dat.decay が破損マジックのとき警告が記録されること
+        const fs::path badDecayDir = tmp.dir / "bad_decay";
+        fs::create_directories(badDecayDir);
+        {
+            std::ofstream ofs(badDecayDir / "user_history.dat.decay", std::ios::binary);
+            const std::string garbage = "INVALID_DECAY_DATA_0123456789";
+            ofs.write(garbage.data(), static_cast<std::streamsize>(garbage.size()));
+        }
+        mokz::HistoryManager hmBadDecay;
+        hmBadDecay.initFromDirectory(badDecayDir);
+        bool hasDecayWarn = false;
+        for (const auto& w : hmBadDecay.lastLoadWarnings()) {
+            if (w.find("user_history.dat.decay") != std::string::npos) hasDecayWarn = true;
+        }
+        EXPECT_TRUE(hasDecayWarn);
+
+        // 3-c. 破損した user_dict.g1.bin があっても user_dict.tsv から再ビルドして引き継げること
+        const fs::path udDir = tmp.dir / "ud_rebuild";
+        fs::create_directories(udDir);
+        const fs::path tsvPath = udDir / "user_dict.tsv";
+        {
+            std::ofstream ofs(tsvPath);
+            ofs << "もくず\t藻屑\t名詞\n";
+        }
+        {
+            std::ofstream ofs(udDir / "user_dict.g1.bin", std::ios::binary);
+            ofs << "CORRUPT_UDIC_HEADER_BYTES";
+        }
+        mokz::UserDict ud;
+        const auto udWarns = ud.loadFromFile(tsvPath);
+        EXPECT_TRUE(udWarns.empty());
+        const auto snap = ud.mappedSnapshot();
+        EXPECT_TRUE(snap != nullptr && snap->isValid());
+        const auto ex = snap->getExact("もくず");
+        EXPECT_EQ(ex.size(), size_t{1u});
+        EXPECT_EQ(ex[0], std::string("藻屑"));
+    }
 }
 
 } // namespace

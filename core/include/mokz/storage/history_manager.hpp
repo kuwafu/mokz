@@ -164,6 +164,11 @@ public:
     const HistoryBin& historyBin() const noexcept { return historyBin_; }
     HistoryBin& historyBin() noexcept { return historyBin_; }
 
+    std::vector<std::string> lastLoadWarnings() const {
+        std::shared_lock lock(mutex_);
+        return lastLoadWarnings_;
+    }
+
     void recordCommit(const std::string& yomi, const std::string& word) {
         const bool decayLearnable = DecayHistory::isLearnableWord(yomi, word);
         const bool binStorable    = HistoryBin::isStorableKey(yomi, word);
@@ -599,6 +604,7 @@ private:
         decayHistory_ = DecayHistory{};
         historyBin_.close();
         historyFileBytes_ = 0u;
+        lastLoadWarnings_.clear();
         std::lock_guard<std::mutex> flushLock(decayFlushMutex_);
         decayDirty_ = false;
         pendingDecayCommits_ = 0u;
@@ -619,11 +625,23 @@ private:
         ec.clear();
         const auto dst = std::filesystem::symlink_status(decayHistoryPath_, ec);
         if (!ec && std::filesystem::is_regular_file(dst) && !std::filesystem::is_symlink(dst)) {
-            decayHistory_.load(decayHistoryPath_);
+            bool decayCorrupt = false;
+            decayHistory_.load(decayHistoryPath_, &decayCorrupt);
+            if (decayCorrupt) {
+                lastLoadWarnings_.push_back(
+                    "user_history.dat.decay: invalid magic or truncated file, skipped");
+            }
         }
         if (!historyBinPath_.empty()) {
             bool created = false;
-            if (historyBin_.openOrCreate(historyBinPath_, lockPath_, created) && created) {
+            bool recoveredFromCorruption = false;
+            if (historyBin_.openOrCreate(
+                    historyBinPath_, lockPath_, created, &recoveredFromCorruption)) {
+                if (recoveredFromCorruption) {
+                    lastLoadWarnings_.push_back(
+                        "history.bin: corrupt or incompatible header quarantined (.corrupt.*) and recreated from legacy history");
+                }
+                if (created) {
                 std::vector<HistorySeedEntry> seeds;
                 seeds.reserve(decayHistory_.records().size() + commitHistory_.size());
                 std::unordered_set<std::pair<std::string_view, std::string_view>, PairViewHash> seenKeys;
@@ -656,6 +674,9 @@ private:
                 if (!seeds.empty()) {
                     (void)historyBin_.seedEntries(seeds, static_cast<uint64_t>(dTick));
                 }
+                }
+            } else if (historyBin_.hasWarning()) {
+                lastLoadWarnings_.push_back(historyBin_.lastWarning());
             }
         }
     }
@@ -678,6 +699,7 @@ private:
     std::filesystem::path historyBinPath_;
     std::filesystem::path lockPath_;
     DecayHistory decayHistory_;
+    std::vector<std::string> lastLoadWarnings_;
     mutable HistoryBin historyBin_;
 };
 

@@ -514,6 +514,14 @@ MOKZ_TEST(MokzConfigCliFlagsNonTtyAndPreservation) {
         EXPECT_EQ(loaded.config, mokz::MokzConfig{});
     }
 
+    // 7. --version でビルド定義のバージョンを出力して終了コード 0
+    {
+        const auto r = runCli(cfgPath, {"--version"});
+        EXPECT_EQ(r.exitCode, 0);
+        EXPECT_TRUE(r.stdoutText.find("mokz ") == 0u);
+        EXPECT_TRUE(r.stderrText.empty());
+    }
+
     std::error_code ec;
     fs::remove_all(tmpDir, ec);
 }

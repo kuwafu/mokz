@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="mo-light-strong" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34D399" />
+      <stop offset="45%" stop-color="#059669" />
+      <stop offset="100%" stop-color="#022C22" />
+    </linearGradient>
+  </defs>
+  <path fill="url(#mo-light-strong)" d="M4 4h56v4h-56zM18 0h4v12h-4zM42 0h4v12h-4zM6 18L9.5 15.5L15 20.5L11.5 23zM3 30.5L6.5 28L12 33L8.5 35.5zM10.5 41.5L14 43.5L7.5 60L3.5 58zM31 16h16v12h-16zM34.5 19.5v5h9v-5zM20 32h16v12h-16zM23.5 35.5v5h9v-5zM42 32h16v12h-16zM45.5 35.5v5h9v-5zM17 48h44v4h-44zM37 45h4v19h-4zM32 51L37 51L21 63.5L17 60.5zM41 51L46 51L61 60.5L57 63.5z" />
+</svg>
