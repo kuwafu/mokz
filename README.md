@@ -54,6 +54,7 @@ LLM（`deepseek-flash`）は開発時の辞書精査と知識蒸留用ソフト�
 | Ubuntu / Debian (amd64) | `mokz_2.5.1_amd64.deb` |
 | Linux 汎用 (x86_64) | `mokz-v2.5.1-x86_64.tar.gz` |
 | ソースコード | `mokz-v2.5.1-source.tar.gz` |
+| チェックサム | `SHA256SUMS.txt` |
 
 ### Windows 10 / 11 (x64)
 
@@ -74,7 +75,7 @@ LLM（`deepseek-flash`）は開発時の辞書精査と知識蒸留用ソフト�
 設定・ユーザー辞書の変更は再インストール不要で反映される。
 
 - **Windows**: 通知領域の Mokz アイコン、スタートメニュー「Mokz 設定」、`C:\Program Files\Mokz\mokz_settings.exe`、または `mokz.exe config`（互換・初回ウィザード用の `configure.bat` / `configure.ps1` も同梱）。
-- **Linux**: `mokz config`（例: `mokz config --show` / `mokz config --profile msime`）。
+- **Linux**: `mokz config`（例: `mokz config --show` / `mokz config --profile msime`）。Fcitx5 では `fcitx5-configtool` の入力メソッド設定からも編集可能。
 
 | OS | `config.ini` | ユーザー辞書・学習履歴（`user_dict.tsv` 等） |
 | --- | --- | --- |
@@ -84,7 +85,7 @@ LLM（`deepseek-flash`）は開発時の辞書精査と知識蒸留用ソフト�
 ## 主な機能
 
 - **履歴・ユーザー辞書の反映**: 登録語や学習語を文脈スコアと合成して順位付け。確定直後の `Ctrl+BackSpace` でテキスト復元と同時に誤学習スコアを弱める。
-- **ユーザー辞書の取り込み・書き出し**: Windows 設定画面から `.txt` / `.tsv`（UTF-8 / CP932）をドラッグ＆ドロップで取り込み可能。端末移行用に `mokz dict export <path>` も用意。
+- **ユーザー辞書の取り込み・書き出し**: Windows 設定画面から `.txt` / `.tsv`（UTF-8 / CP932）をドラッグ＆ドロップで取り込み可能。CLI の `mokz dict import <file...>` / `mokz dict export <path>` にも対応。
 - **データ保護と復旧**: 上書き更新時は設定・ユーザー辞書・学習履歴を保持。キャッシュ破損や非互換時は自動で退避して警告を記録する。
 - **テーマ連動アイコン・`config.ini` 集約**: ライト／ダークテーマに応じたアイコン表示に対応。`mozc` / `msime` のキー配列切替と辞書・学習の非破壊 ON/OFF を `config.ini` 1 枚で管理する。
 - **軽量なプロセス構成**: Electron や Qt に依存せず、Windows は軽量な TSF DLL・常駐サーバー・Win32 設定 UI に分離。
@@ -97,7 +98,7 @@ LLM（`deepseek-flash`）は開発時の辞書精査と知識蒸留用ソフト�
 - **Windows 構成**: x64 / x86 の薄い TSF DLL と常駐サーバー `mokz_server.exe` を名前付きパイプで分離し、自動起動はタスクスケジューラを既定とする。
 - **ベンチマーク条件**: `kwdlc_clean_all`（15,795 文・空履歴／空ユーザー辞書）、`stage2_test`（300 文）。
 
-内部フォーマット・スコア再計算式・詳細トグル・IPC 仕様は [docs/IME_SPEC_NEXT.md](docs/IME_SPEC_NEXT.md) および [docs/WINDOWS_PORT.md](docs/WINDOWS_PORT.md) を参照。
+内部フォーマット・スコア再計算式・詳細トグル・IPC 仕様・クロス OS 差分は [docs/SPEC.md](docs/SPEC.md) を参照。
 
 </details>
 
@@ -107,7 +108,7 @@ LLM（`deepseek-flash`）は開発時の辞書精査と知識蒸留用ソフト�
 
 ### Linux
 
-依存例: Ubuntu/Debian `build-essential cmake pkg-config libfcitx5core-dev fcitx5 libibus-1.0-dev libglib2.0-dev` / Fedora `gcc-c++ cmake make pkgconf-pkg-config fcitx5 fcitx5-devel ibus-devel glib2-devel` / Arch `base-devel cmake pkgconf fcitx5 ibus`。
+依存例: Ubuntu/Debian `build-essential cmake pkg-config libfcitx5core-dev fcitx5 libibus-1.0-dev libglib2.0-dev` / Fedora `gcc-c++ cmake make pkgconf-pkg-config fcitx5 fcitx5-devel ibus-devel glib2-devel glibc-gconv-extra` / Arch `base-devel cmake pkgconf fcitx5 ibus`。
 
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DMOKZ_BUILD_IBUS=AUTO
@@ -134,6 +135,6 @@ ctest --preset win-x86-tsf-release --output-on-failure
 
 ## ドキュメント・ライセンス
 
-- 仕様・キーバインド・設定詳細: [docs/IME_SPEC_NEXT.md](docs/IME_SPEC_NEXT.md)
-- Windows 構成・IPC・セットアップ詳細: [docs/WINDOWS_PORT.md](docs/WINDOWS_PORT.md)
+- 仕様リファレンス（正本）: [docs/SPEC.md](docs/SPEC.md)
+- 設計履歴（アーカイブ）: [docs/IME_SPEC_NEXT.md](docs/IME_SPEC_NEXT.md) / [docs/WINDOWS_PORT.md](docs/WINDOWS_PORT.md)
 - ライセンス: [LICENSE](LICENSE) / [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)

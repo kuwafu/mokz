@@ -1,3 +1,5 @@
+> **非正本（履歴・アーカイブ）**: 現行仕様は [docs/SPEC.md](SPEC.md) を参照してください。
+
 # Mokz Windows (TSF) 移植 設計仕様・引き継ぎドキュメント
 
 > **現行ステータス（`v2.2.3` 時点）**: **Out-of-Process 構成・IPC v4・`mokz_settings.exe`・通知領域トレイアイコン・ZIP + `install.bat`/`install.ps1` 配布方式を実装済み**

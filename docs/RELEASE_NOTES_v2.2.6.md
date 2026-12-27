@@ -1,3 +1,5 @@
+> **非正本（履歴・アーカイブ）**: 現行仕様は [docs/SPEC.md](SPEC.md) を参照してください。
+
 # Mokz v2.2.6 Release Notes
 
 ## 概要
