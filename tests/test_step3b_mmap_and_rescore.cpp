@@ -617,30 +617,76 @@ void testUnifiedRescoreRankingUndoAndToggles() {
         EXPECT_EQ(s1ws->cand_features[1].v[hp_ime::S1F_HISTORY_COMMIT_EXACT], 0.0f);
     }
 
-    // 5. MokzSession 確定直後の再変換 Undo (IDLE + Ctrl+BackSpace -> performUndoLastCommit) が recordUndo() を呼ぶこと
+    // 5. #46: MokzSession 確定直後の再変換 Undo (IDLE + Ctrl+BackSpace -> performUndoLastCommit) は
+    //    周囲削除完了まで recordUndo() を遅延し、失敗 (abortUndoCommit / reset) では負フィードバックを記録せず、
+    //    成功 (confirmUndoCommit または次操作継続) 時のみ recordUndo() を反映すること
     {
         mokz::MokzConfig cfg{};
         rt.applyConfig(cfg);
         mokz::MokzSession session(rt);
-        for (char c : std::string("nihonn")) {
-            (void)session.handleKeyEvent(
-                mokz::KeyEvent{mokz::KeyCode::PrintableAscii, mokz::KeyMod_None, c});
-        }
-        const auto committed =
-            session.handleKeyEvent(mokz::KeyEvent{mokz::KeyCode::Enter, mokz::KeyMod_None, 0});
-        EXPECT_EQ(committed.committedText, std::string("にほん"));
-        EXPECT_TRUE(session.canUndoLastCommit());
+        auto typeAndCommitNihon = [&]() {
+            for (char c : std::string("nihonn")) {
+                (void)session.handleKeyEvent(
+                    mokz::KeyEvent{mokz::KeyCode::PrintableAscii, mokz::KeyMod_None, c});
+            }
+            const auto committed =
+                session.handleKeyEvent(mokz::KeyEvent{mokz::KeyCode::Enter, mokz::KeyMod_None, 0});
+            EXPECT_EQ(committed.committedText, std::string("にほん"));
+            EXPECT_TRUE(session.canUndoLastCommit());
+        };
+
+        // 5a. 周囲削除失敗 (abortUndoCommit): recordUndo 未実行のまま IDLE へ戻る
+        typeAndCommitNihon();
         const auto beforeUndo = rt.history().lookupHistoryBin("にほん", "にほん");
         EXPECT_TRUE(beforeUndo.found);
         EXPECT_EQ(beforeUndo.undoCount, uint16_t{0u});
 
-        const auto undone =
+        const auto undoneAbort =
             session.handleKeyEvent(mokz::KeyEvent{mokz::KeyCode::BackSpace, mokz::KeyMod_Ctrl, 0});
-        EXPECT_TRUE(undone.undoCommit.active);
-        const auto afterUndo = rt.history().lookupHistoryBin("にほん", "にほん");
-        EXPECT_TRUE(afterUndo.found);
-        EXPECT_EQ(afterUndo.undoCount, uint16_t{1u});
-        EXPECT_TRUE(afterUndo.effectiveScore < beforeUndo.effectiveScore);
+        EXPECT_TRUE(undoneAbort.undoCommit.active);
+        const auto whilePending = rt.history().lookupHistoryBin("にほん", "にほん");
+        EXPECT_EQ(whilePending.undoCount, uint16_t{0u});
+
+        session.abortUndoCommit();
+        EXPECT_FALSE(session.hasComposition());
+        EXPECT_FALSE(session.canUndoLastCommit());
+        const auto afterAbort = rt.history().lookupHistoryBin("にほん", "にほん");
+        EXPECT_EQ(afterAbort.undoCount, uint16_t{0u});
+        EXPECT_TRUE(std::fabs(afterAbort.effectiveScore - beforeUndo.effectiveScore) < 1e-4f);
+
+        // 5b. 周囲削除失敗 (TSF Cancel -> reset()): 同様に recordUndo 未実行
+        typeAndCommitNihon();
+        const auto beforeReset = rt.history().lookupHistoryBin("にほん", "にほん");
+        const auto undoneReset =
+            session.handleKeyEvent(mokz::KeyEvent{mokz::KeyCode::BackSpace, mokz::KeyMod_Ctrl, 0});
+        EXPECT_TRUE(undoneReset.undoCommit.active);
+        (void)session.reset();
+        const auto afterReset = rt.history().lookupHistoryBin("にほん", "にほん");
+        EXPECT_EQ(afterReset.undoCount, beforeReset.undoCount);
+
+        // 5c. 周囲削除成功 (confirmUndoCommit): recordUndo が 1 回だけ適用されスコアが減衰
+        typeAndCommitNihon();
+        const auto beforeConfirm = rt.history().lookupHistoryBin("にほん", "にほん");
+        const auto undoneOk =
+            session.handleKeyEvent(mokz::KeyEvent{mokz::KeyCode::BackSpace, mokz::KeyMod_Ctrl, 0});
+        EXPECT_TRUE(undoneOk.undoCommit.active);
+        session.confirmUndoCommit();
+        session.confirmUndoCommit(); // 冪等性検証
+        const auto afterConfirm = rt.history().lookupHistoryBin("にほん", "にほん");
+        EXPECT_TRUE(afterConfirm.found);
+        EXPECT_EQ(afterConfirm.undoCount, uint16_t{1u});
+        EXPECT_TRUE(afterConfirm.effectiveScore < beforeConfirm.effectiveScore);
+        (void)session.reset();
+
+        // 5d. Windows TSF 経路（confirmUndoCommit 未呼出のまま次キー入力で継続）でも自動確定されること
+        typeAndCommitNihon();
+        const auto beforeAuto = rt.history().lookupHistoryBin("にほん", "にほん");
+        const auto undoneAuto =
+            session.handleKeyEvent(mokz::KeyEvent{mokz::KeyCode::BackSpace, mokz::KeyMod_Ctrl, 0});
+        EXPECT_TRUE(undoneAuto.undoCommit.active);
+        (void)session.handleKeyEvent(mokz::KeyEvent{mokz::KeyCode::Escape, mokz::KeyMod_None, 0});
+        const auto afterAuto = rt.history().lookupHistoryBin("にほん", "にほん");
+        EXPECT_EQ(afterAuto.undoCount, static_cast<uint16_t>(beforeAuto.undoCount + 1u));
     }
 }
 

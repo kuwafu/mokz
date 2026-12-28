@@ -54,6 +54,8 @@ public:
         return lastCommit_.valid && !lastCommit_.committedText.empty();
     }
     void clearLastCommit() noexcept { lastCommit_.clear(); }
+    void confirmUndoCommit();
+    void abortUndoCommit();
     bool isFlatConvertedEdit() const noexcept { return flatConvertedEdit_; }
     int currentGridCols() const noexcept;
 
@@ -212,7 +214,6 @@ private:
         PredictPrev,
         PredictPageMove,
         PredictGridMove,
-        PredictBackSpaceCommit,
         PredictEnterCommit,
         PredictEscape,
 
@@ -462,6 +463,7 @@ private:
     std::vector<ViterbiSegment> gammaBackupSegments_;
     SegmentEditState            segEdit_;
     LastCommitRecord            lastCommit_;
+    std::vector<std::pair<std::string, std::string>> pendingUndoPairs_;
     std::vector<CandidateEntry> currentCandidates_;
 };
 

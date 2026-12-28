@@ -552,6 +552,7 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
     (void)session.reset();
 
+    // #62: η (CONVERT_STAGE1) の BackSpace は誤確定せず予測選択解除で ALPHA へ戻り元の未確定読みを保持する
     for (char c : std::string("asshiria")) {
         EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
     }
@@ -561,10 +562,10 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
     EXPECT_TRUE(out.consumed);
     EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
-    EXPECT_EQ(out.committedText, std::string("アッシリ"));
-    EXPECT_FALSE(out.hasComposition);
-    EXPECT_TRUE(joinPreedit(out).empty());
-    EXPECT_FALSE(out.candidates.visible);
+    EXPECT_TRUE(out.committedText.empty());
+    EXPECT_TRUE(out.hasComposition);
+    EXPECT_EQ(joinPreedit(out), std::string("あっしりあ"));
+    (void)session.reset();
 
     // B2 フラット編集 (msime): 複数文節 CONVERT_STAGE2（「今日は良い天気」、文節 0「今日は」選択中）での BackSpace ->
     // 確定前全文を漢字混じり 1 本のフラットバッファへ展開して末尾 1 文字を削除（「今日は良い天」/ charPos == 6）
@@ -600,7 +601,7 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     EXPECT_FALSE(out.hasComposition);
     EXPECT_TRUE(joinPreedit(out).empty());
 
-    // η (CONVERT_STAGE1) の BackSpace は従来通り空文字確定でコンポジション終了
+    // #62: η (CONVERT_STAGE1) の BackSpace は 1 文字でも誤確定・消去せず ALPHA へ戻り元読み ("か") を保持
     // Step 3-B: 本番推論経路（enginesReady==true）では辞書外の履歴語がスコア無視で先頭を強奪しないこと
     runtime.history().recordCommit("か", "蚊");
     EXPECT_TRUE(session.handleKeyEvent(asciiKey('k')).consumed);
@@ -613,8 +614,8 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     EXPECT_TRUE(out.consumed);
     EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
     EXPECT_TRUE(out.committedText.empty());
-    EXPECT_FALSE(out.hasComposition);
-    EXPECT_TRUE(joinPreedit(out).empty());
+    EXPECT_TRUE(out.hasComposition);
+    EXPECT_EQ(joinPreedit(out), std::string("か"));
 
     session.setProfile(mokz::KeymapProfile::Mozc);
     (void)session.reset();

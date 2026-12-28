@@ -598,6 +598,20 @@ MOKZ_TEST(Issue8ShiftUppercaseFallback) {
         EXPECT_FALSE(notMerged.shiftDown);
         EXPECT_EQ(notMerged.unicodeChar, static_cast<std::uint32_t>('w'));
     }
+
+    // 3. #55 (AUD-06): CapsLock ON (shiftDown=false, unicodeChar='N') は kModNone+'N' として伝達され
+    //    Core 側で通常ローマ字へ正規化されること。また変換中の Shift+Space は kModShift 付きで伝達されること。
+    {
+        LocalMirrorState idle{true, false, ImeMode::Inputting, false};
+        RawKeyInput capsN{'N', false, false, false, false, 'N', false, 0x31};
+        EXPECT_EQ(classifyKeyEvent(idle, capsN, outKey), KeyDecision::EatLocallyThenKey);
+        EXPECT_EQ(outKey, (KeyEvent{KeyCode::PrintableAscii, kModNone, 'N'}));
+
+        LocalMirrorState conv{true, true, ImeMode::ConvertStage2, true};
+        RawKeyInput shiftSpace{kVkSpace, true, false, false, false, ' ', false, 0x39};
+        EXPECT_EQ(classifyKeyEvent(conv, shiftSpace, outKey), KeyDecision::QueryServerTestKey);
+        EXPECT_EQ(outKey, (KeyEvent{KeyCode::Space, kModShift, 0}));
+    }
 }
 
 MOKZ_TEST(Issue14TabHeldDigitModifier) {
@@ -879,6 +893,42 @@ MOKZ_TEST(Stage1EditSessionQueueSerializesCommitAndSubsequentTyping) {
     EXPECT_EQ(batch[0].snapshot.preedit[0].text, std::string("きょ"));
     EXPECT_FALSE(q.finishEditSession().has_value());
     EXPECT_FALSE(q.inFlight());
+
+    // 4. #46: undoCommit.active 境界（true -> false / false -> true 双方）は絶対にコアレスしないこと
+    {
+        SessionSnapshot undoSnap = makeSnap("", true, "にほん");
+        undoSnap.undoCommit.active       = true;
+        undoSnap.undoCommit.expectedText = "にほん";
+        undoSnap.undoCommit.utf8Chars    = 3u;
+        undoSnap.undoCommit.utf16Units   = 3u;
+
+        // (a) undoCommit.active == true -> false: 後続未確定更新が undoSnap を上書きしないこと
+        EXPECT_TRUE(q.enqueueSnapshot(1, undoSnap));
+        EXPECT_FALSE(q.enqueueSnapshot(1, makeSnap("", true, "にほんあ")));
+        EXPECT_EQ(q.pendingCount(), 2u);
+        batch = q.drainForContext(1);
+        EXPECT_EQ(batch.size(), 2u);
+        EXPECT_TRUE(batch[0].snapshot.undoCommit.active);
+        EXPECT_EQ(batch[0].snapshot.undoCommit.expectedText, std::string("にほん"));
+        EXPECT_EQ(batch[0].snapshot.preedit[0].text, std::string("にほん"));
+        EXPECT_FALSE(batch[1].snapshot.undoCommit.active);
+        EXPECT_EQ(batch[1].snapshot.preedit[0].text, std::string("にほんあ"));
+        EXPECT_FALSE(q.finishEditSession().has_value());
+        EXPECT_FALSE(q.inFlight());
+
+        // (b) undoCommit.active == false -> true: undoSnap が先行未確定更新を上書きしないこと
+        EXPECT_TRUE(q.enqueueSnapshot(1, makeSnap("", true, "あ")));
+        EXPECT_FALSE(q.enqueueSnapshot(1, undoSnap));
+        EXPECT_EQ(q.pendingCount(), 2u);
+        batch = q.drainForContext(1);
+        EXPECT_EQ(batch.size(), 2u);
+        EXPECT_FALSE(batch[0].snapshot.undoCommit.active);
+        EXPECT_EQ(batch[0].snapshot.preedit[0].text, std::string("あ"));
+        EXPECT_TRUE(batch[1].snapshot.undoCommit.active);
+        EXPECT_EQ(batch[1].snapshot.undoCommit.expectedText, std::string("にほん"));
+        EXPECT_FALSE(q.finishEditSession().has_value());
+        EXPECT_FALSE(q.inFlight());
+    }
 }
 
 MOKZ_TEST(EditSessionQueueAbortedAsyncReleasesInFlight) {
@@ -1334,6 +1384,29 @@ MOKZ_TEST(V4UndoCtrlBackSpaceAndOverrideGridCols) {
               KeyDecision::PassThrough);
     EXPECT_EQ(classifyKeyEvent(idleUndo, RawKeyInput{'C', false, true, false, false, 0x03}, outKey),
               KeyDecision::PassThrough);
+
+    // #47: onPassThroughKeyDown は純粋修飾キーでは canUndoLastCommit を保持し、
+    //      Ctrl+C / Ctrl+A / Ctrl+V / 矢印等の非修飾キーではクリアする
+    for (std::uint16_t modVk : {kVkControl, kVkLControl, kVkShift, kVkCapital, kVkMenu, kVkLWin}) {
+        LocalMirrorState st = idleUndo;
+        onPassThroughKeyDown(st, RawKeyInput{modVk, false, false, false, false, 0});
+        EXPECT_TRUE(st.canUndoLastCommit);
+        EXPECT_EQ(classifyKeyEvent(st, RawKeyInput{kVkBack, false, true, false, false, 0}, outKey),
+                  KeyDecision::QueryServerTestKey);
+    }
+    for (const RawKeyInput& nonMod : {
+             RawKeyInput{'C', false, true, false, false, 0x03},
+             RawKeyInput{'A', false, true, false, false, 0x01},
+             RawKeyInput{'V', false, true, false, false, 0x16},
+             RawKeyInput{kVkLeft, false, false, false, false, 0},
+         }) {
+        LocalMirrorState st = idleUndo;
+        EXPECT_EQ(classifyKeyEvent(st, nonMod, outKey), KeyDecision::PassThrough);
+        onPassThroughKeyDown(st, nonMod);
+        EXPECT_FALSE(st.canUndoLastCommit);
+        EXPECT_EQ(classifyKeyEvent(st, RawKeyInput{kVkBack, false, true, false, false, 0}, outKey),
+                  KeyDecision::PassThrough);
+    }
 
     // clearComposition() / canUndoLastCommit=false 後は透過に戻る
     idleUndo.clearComposition();

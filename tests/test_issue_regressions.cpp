@@ -988,4 +988,184 @@ MOKZ_TEST(Issue56_Aud04_LongKanaSpanChunkingAndUserDictIntegrity) {
     fs::remove_all(workDir, ec);
 }
 
+// #45 (ETA Ctrl+* 9種), #62 (ETA+BS 予測選択解除), #55 (CapsLock 正規化 & GAMMA Shift+Space)
+MOKZ_TEST(Issue45And62And55_EtaCtrlKeysBackSpaceCancelAndShiftSpace) {
+    namespace fs = std::filesystem;
+    const fs::path workDir = fs::temp_directory_path() / "mokz_test_issue45_62_55";
+    std::error_code ec;
+    fs::remove_all(workDir, ec);
+    EXPECT_TRUE(createSyntheticDictForIssues(workDir));
+
+    mokz::EngineRuntime rt;
+    EXPECT_TRUE(rt.init(workDir, workDir / "user"));
+    // "にほん" プレフィクスで複数の予測候補が出るよう学習履歴を投入
+    rt.history().recordCommit("にほん", "日本");
+    rt.history().recordCommit("にほんご", "日本語");
+    rt.history().recordCommit("にほんじん", "日本人");
+    rt.history().recordCommit("にほんばし", "日本橋");
+
+    for (mokz::KeymapProfile prof : {mokz::KeymapProfile::Mozc, mokz::KeymapProfile::MsIme}) {
+        mokz::MokzSession s(rt);
+        s.setProfile(prof);
+
+        auto enterEta = [&]() {
+            (void)s.reset();
+            for (char c : std::string_view("nihonn")) {
+                EXPECT_TRUE(sendVerified(s, asciiEv(c)).consumed);
+            }
+            auto eta = sendVerified(s, specialEv(mokz::KeyCode::Tab));
+            EXPECT_EQ(s.state(), mokz::SessionState::ETA);
+            EXPECT_TRUE(eta.candidates.visible);
+            EXPECT_TRUE(eta.candidates.items.size() >= 3u);
+            return eta;
+        };
+
+        // 1. #62: ETA + BackSpace / Shift+BackSpace は誤確定せず予測選択解除して ALPHA へ戻る
+        for (const auto& bsEv : {
+                 specialEv(mokz::KeyCode::BackSpace),
+                 specialEv(mokz::KeyCode::BackSpace, mokz::KeyMod_Shift),
+             }) {
+            (void)enterEta();
+            const auto out = sendVerified(s, bsEv);
+            EXPECT_TRUE(out.consumed);
+            EXPECT_EQ(s.state(), mokz::SessionState::ALPHA);
+            EXPECT_TRUE(out.committedText.empty());
+            EXPECT_TRUE(out.hasComposition);
+            EXPECT_EQ(joinPreedit(out), std::string("にほん"));
+        }
+
+        // 2. #45: ETA の Ctrl+* 全 9 種（mozc / msime 差含む）
+        // (a) Ctrl+Enter -> 選択中予測候補を確定 (PredictEnterCommit -> IDLE)
+        {
+            const auto eta = enterEta();
+            const std::string chosen = eta.candidates.items[static_cast<size_t>(eta.candidates.selectedIndex)];
+            const auto out = sendVerified(s, specialEv(mokz::KeyCode::Enter, mokz::KeyMod_Ctrl));
+            EXPECT_TRUE(out.consumed);
+            EXPECT_EQ(s.state(), mokz::SessionState::IDLE);
+            EXPECT_EQ(out.committedText, chosen);
+            EXPECT_FALSE(out.hasComposition);
+        }
+
+        // (b) Ctrl+BackSpace -> 予測選択解除して ALPHA 復帰
+        {
+            (void)enterEta();
+            const auto out = sendVerified(s, specialEv(mokz::KeyCode::BackSpace, mokz::KeyMod_Ctrl));
+            EXPECT_TRUE(out.consumed);
+            EXPECT_EQ(s.state(), mokz::SessionState::ALPHA);
+            EXPECT_TRUE(out.committedText.empty());
+            EXPECT_EQ(joinPreedit(out), std::string("にほん"));
+        }
+
+        // (c) Ctrl+Z -> mozc は ALPHA 復帰 (consumed=true)、msime は PassThrough (consumed=false, ETA 維持)
+        {
+            (void)enterEta();
+            const auto out = sendVerified(s, asciiEv('z', mokz::KeyMod_Ctrl));
+            if (prof == mokz::KeymapProfile::Mozc) {
+                EXPECT_TRUE(out.consumed);
+                EXPECT_EQ(s.state(), mokz::SessionState::ALPHA);
+                EXPECT_EQ(joinPreedit(out), std::string("にほん"));
+            } else {
+                EXPECT_FALSE(out.consumed);
+                EXPECT_EQ(s.state(), mokz::SessionState::ETA);
+            }
+        }
+
+        // (d) Ctrl+Down / Ctrl+N -> 次予測候補 (PredictNext), Ctrl+Right -> 末尾 (CandidateLast), Ctrl+Left -> 先頭 (CandidateFirst)
+        {
+            const auto eta = enterEta();
+            const int total = static_cast<int>(eta.candidates.items.size());
+            EXPECT_EQ(eta.candidates.selectedIndex, 0);
+
+            const auto d1 = sendVerified(s, specialEv(mokz::KeyCode::Down, mokz::KeyMod_Ctrl));
+            EXPECT_TRUE(d1.consumed);
+            EXPECT_EQ(s.state(), mokz::SessionState::ETA);
+            EXPECT_EQ(d1.candidates.selectedIndex, 1);
+
+            const auto n2 = sendVerified(s, asciiEv('n', mokz::KeyMod_Ctrl));
+            EXPECT_TRUE(n2.consumed);
+            EXPECT_EQ(s.state(), mokz::SessionState::ETA);
+            EXPECT_EQ(n2.candidates.selectedIndex, 2);
+
+            const auto lastOut = sendVerified(s, specialEv(mokz::KeyCode::Right, mokz::KeyMod_Ctrl));
+            EXPECT_TRUE(lastOut.consumed);
+            EXPECT_EQ(s.state(), mokz::SessionState::ETA);
+            EXPECT_EQ(lastOut.candidates.selectedIndex, total - 1);
+
+            const auto firstOut = sendVerified(s, specialEv(mokz::KeyCode::Left, mokz::KeyMod_Ctrl));
+            EXPECT_TRUE(firstOut.consumed);
+            EXPECT_EQ(s.state(), mokz::SessionState::ETA);
+            EXPECT_EQ(firstOut.candidates.selectedIndex, 0);
+        }
+
+        // (e) Ctrl+D / Ctrl+Delete -> 学習候補削除 (PurgeCandidate) が両プロファイルで消費されること
+        {
+            rt.history().recordCommit("にほんてすと1", "日本テスト1");
+            rt.history().recordCommit("にほんてすと2", "日本テスト2");
+            (void)s.reset();
+            for (char c : std::string_view("nihontesuto")) {
+                EXPECT_TRUE(sendVerified(s, asciiEv(c)).consumed);
+            }
+            const auto eta1 = sendVerified(s, specialEv(mokz::KeyCode::Tab));
+            EXPECT_EQ(s.state(), mokz::SessionState::ETA);
+            EXPECT_TRUE(eta1.candidates.items.size() >= 2u);
+            const auto purgedD = sendVerified(s, asciiEv('d', mokz::KeyMod_Ctrl));
+            EXPECT_TRUE(purgedD.consumed);
+
+            if (s.state() != mokz::SessionState::ETA) {
+                (void)s.reset();
+                for (char c : std::string_view("nihontesuto")) {
+                    EXPECT_TRUE(sendVerified(s, asciiEv(c)).consumed);
+                }
+                (void)sendVerified(s, specialEv(mokz::KeyCode::Tab));
+            }
+            EXPECT_EQ(s.state(), mokz::SessionState::ETA);
+            const auto purgedDel = sendVerified(s, specialEv(mokz::KeyCode::Delete, mokz::KeyMod_Ctrl));
+            EXPECT_TRUE(purgedDel.consumed);
+        }
+
+        // 3. #55: CapsLock ON (!hasShift, 'N','I','H','O','N' + Enter) は通常ローマ字「にほん」になること
+        {
+            (void)s.reset();
+            mokz::SessionOutput out;
+            for (char c : std::string_view("NIHON")) {
+                out = sendVerified(s, asciiEv(c, mokz::KeyMod_None));
+                EXPECT_TRUE(out.consumed);
+            }
+            EXPECT_FALSE(s.tempAsciiMode());
+            EXPECT_EQ(joinPreedit(out), std::string("にほn"));
+            const auto ent = sendVerified(s, specialEv(mokz::KeyCode::Enter));
+            EXPECT_EQ(ent.committedText, std::string("にほん"));
+        }
+
+        // 4. #55: GAMMA の Shift+Space（KeyCode::Space と PrintableAscii(' ') 双方）で前候補移動、
+        //         IDLE の Shift+Space は半角スペースを維持すること
+        for (const auto& shiftSpaceEv : {
+                 specialEv(mokz::KeyCode::Space, mokz::KeyMod_Shift),
+                 asciiEv(' ', mokz::KeyMod_Shift),
+             }) {
+            (void)s.reset();
+            const auto idleSp = sendVerified(s, shiftSpaceEv);
+            EXPECT_TRUE(idleSp.consumed);
+            EXPECT_EQ(idleSp.committedText, std::string(" "));
+
+            for (char c : std::string_view("kanji")) {
+                (void)sendVerified(s, asciiEv(c));
+            }
+            (void)sendVerified(s, specialEv(mokz::KeyCode::Space)); // BETA
+            const auto g0 = sendVerified(s, specialEv(mokz::KeyCode::Space)); // GAMMA idx 0
+            EXPECT_EQ(s.state(), mokz::SessionState::GAMMA);
+            EXPECT_TRUE(g0.candidates.items.size() >= 2u);
+            const int idx0 = g0.candidates.selectedIndex;
+            const auto g1 = sendVerified(s, specialEv(mokz::KeyCode::Space));
+            EXPECT_EQ(g1.candidates.selectedIndex, idx0 + 1);
+            const auto gPrev = sendVerified(s, shiftSpaceEv);
+            EXPECT_TRUE(gPrev.consumed);
+            EXPECT_EQ(s.state(), mokz::SessionState::GAMMA);
+            EXPECT_EQ(gPrev.candidates.selectedIndex, idx0);
+        }
+    }
+
+    fs::remove_all(workDir, ec);
+}
+
 MOKZ_TEST_MAIN()

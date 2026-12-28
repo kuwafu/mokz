@@ -1038,4 +1038,146 @@ MOKZ_TEST(Issue34_IBusCandidateClickBoundsAndSegmentEditingCaret) {
     }
 }
 
+// #55 (AUD-06): IBus translateIBusKey の出力を直接 MokzSession::handleKeyEvent へ流した結合検証
+// - CapsLock ON (kLockMask, Shift なし) の大文字 keyval 'N','I','H','O','N' が通常ローマ字「にほん」になること
+// - CapsLock ON + Shift の小文字 keyval ('g', kLockMask | kShiftMask) は引き続き一時英数モードに入ること
+// - GAMMA の Shift+Space が前候補 (ConvertPrev) として動作し、IDLE の Shift+Space は半角スペースを維持すること
+MOKZ_TEST(Issue55_IBusCapsLockRomajiAndGammaShiftSpace) {
+    mokz::EngineRuntime& rt = sharedTestRuntime();
+    EXPECT_TRUE(rt.enginesReady());
+    mokz::MokzSession session(rt, mokz::FrontendCapabilities::singleColumnList());
+
+    // 1. CapsLock ON (Shift なし): IBusKeyTranslator_PrintableLettersAndShift と同一の
+    //    translateIBusKey('N', 0, kLockMask) 出力列をそのまま handleKeyEvent へ流す
+    IBusDispatchResult last;
+    for (char c : std::string_view("NIHON")) {
+        const auto ev = translateIBusKey(static_cast<std::uint32_t>(c), 0, kLockMask);
+        EXPECT_EQ(ev.code, mokz::KeyCode::PrintableAscii);
+        EXPECT_EQ(ev.ascii, c);
+        EXPECT_FALSE(ev.hasShift());
+        last = sendIBusKey(session, static_cast<std::uint32_t>(c), 0, kLockMask);
+        EXPECT_TRUE(last.consumed);
+    }
+    EXPECT_FALSE(session.tempAsciiMode());
+    EXPECT_EQ(joinPreedit(last.output), std::string("にほn"));
+    EXPECT_EQ(session.rawInputForTest(), std::string("nihon"));
+    const auto committed = sendIBusKey(session, kKeyReturn, 0, 0);
+    EXPECT_TRUE(committed.consumed);
+    EXPECT_EQ(committed.output.committedText, std::string("にほん"));
+
+    // 2. CapsLock ON + Shift で XKB が小文字 keyval を送るケースは一時英数モードへ遷移
+    session.reset();
+    const auto shiftWithCaps = sendIBusKey(session, 'g', 0, kLockMask | kShiftMask);
+    EXPECT_TRUE(shiftWithCaps.consumed);
+    EXPECT_TRUE(session.tempAsciiMode());
+    EXPECT_EQ(joinPreedit(shiftWithCaps.output), std::string("G"));
+
+    // 3. GAMMA の Shift+Space で前候補 (ConvertPrev) へ戻れること
+    session.reset();
+    (void)typeIBusAscii(session, "kanji");
+    const auto beta = sendIBusKey(session, kKeySpace, 0, 0);
+    EXPECT_EQ(session.state(), mokz::SessionState::BETA);
+    EXPECT_FALSE(beta.output.candidates.visible);
+
+    const auto gamma0 = sendIBusKey(session, kKeySpace, 0, 0);
+    EXPECT_EQ(session.state(), mokz::SessionState::GAMMA);
+    EXPECT_TRUE(gamma0.output.candidates.visible);
+    EXPECT_TRUE(gamma0.output.candidates.items.size() >= 2u);
+    const int idx0 = gamma0.output.candidates.selectedIndex;
+
+    const auto gamma1 = sendIBusKey(session, kKeySpace, 0, 0);
+    EXPECT_EQ(session.state(), mokz::SessionState::GAMMA);
+    EXPECT_EQ(gamma1.output.candidates.selectedIndex, idx0 + 1);
+
+    const auto gammaPrev = sendIBusKey(session, kKeySpace, 0, kShiftMask);
+    EXPECT_TRUE(gammaPrev.consumed);
+    EXPECT_EQ(session.state(), mokz::SessionState::GAMMA);
+    EXPECT_TRUE(gammaPrev.output.candidates.visible);
+    EXPECT_EQ(gammaPrev.output.candidates.selectedIndex, idx0);
+
+    // 4. IDLE の Shift+Space は従来通り半角スペースを出力すること
+    session.reset();
+    const auto idleShiftSpace = sendIBusKey(session, kKeySpace, 0, kShiftMask);
+    EXPECT_TRUE(idleShiftSpace.consumed);
+    EXPECT_EQ(idleShiftSpace.output.committedText, std::string(" "));
+    EXPECT_EQ(session.state(), mokz::SessionState::IDLE);
+}
+
+// #47: IBus 経路での純粋修飾キー判定と IDLE 時 canUndoLastCommit クリア条件の統一検証
+MOKZ_TEST(Issue47_IBusPureModifierAndIdleUndoInvalidation) {
+    // 1. isPureModifierKeyval 契約
+    EXPECT_TRUE(isPureModifierKeyval(0xffe1u)); // Shift_L
+    EXPECT_TRUE(isPureModifierKeyval(0xffe3u)); // Control_L
+    EXPECT_TRUE(isPureModifierKeyval(0xffe5u)); // Caps_Lock
+    EXPECT_TRUE(isPureModifierKeyval(0xffe9u)); // Alt_L
+    EXPECT_TRUE(isPureModifierKeyval(0xffebu)); // Super_L
+    EXPECT_TRUE(isPureModifierKeyval(0xffeeu)); // Hyper_R
+    EXPECT_TRUE(isPureModifierKeyval(kKeyISOLevel3Shift));
+    EXPECT_TRUE(isPureModifierKeyval(kKeyScrollLock));
+    EXPECT_TRUE(isPureModifierKeyval(kKeyNumLock));
+
+    EXPECT_FALSE(isPureModifierKeyval('c'));
+    EXPECT_FALSE(isPureModifierKeyval(kKeySpace));
+    EXPECT_FALSE(isPureModifierKeyval(kKeyReturn));
+    EXPECT_FALSE(isPureModifierKeyval(kKeyZenkakuHankaku));
+    EXPECT_FALSE(isPureModifierKeyval(kKeyKanji));
+
+    // 2. ibus_mokz_engine.cpp::process_key_event と同等の Unknown 経路クリア動作を検証
+    mokz::EngineRuntime& rt = sharedTestRuntime();
+    mokz::MokzSession    session(rt, mokz::FrontendCapabilities::singleColumnList());
+
+    auto dispatchLikeIBusEngine = [&](std::uint32_t keyval, std::uint32_t state) {
+        const mokz::KeyEvent ev = translateIBusKey(keyval, 0, state);
+        if (ev.code == mokz::KeyCode::Unknown) {
+            if ((state & kReleaseMask) == 0u &&
+                !session.hasComposition() &&
+                !isPureModifierKeyval(keyval)) {
+                session.clearLastCommit();
+            }
+            return IBusDispatchResult{false, {}};
+        }
+        IBusDispatchResult r;
+        r.output   = session.handleKeyEvent(ev);
+        r.consumed = r.output.consumed;
+        return r;
+    };
+
+    auto commitKana = [&]() {
+        session.reset();
+        (void)typeIBusAscii(session, "kanji");
+        const auto ent = sendIBusKey(session, kKeyReturn, 0, 0);
+        EXPECT_EQ(ent.output.committedText, std::string("かんじ"));
+        EXPECT_TRUE(session.canUndoLastCommit());
+    };
+
+    // 純粋修飾キー (Control_L) 押下だけでは Undo 権利が消えないこと（Ctrl+BackSpace 前段）
+    commitKana();
+    EXPECT_FALSE(dispatchLikeIBusEngine(0xffe3u /* Control_L */, 0).consumed);
+    EXPECT_TRUE(session.canUndoLastCommit());
+
+    // Ctrl+C / Ctrl+A / Ctrl+V は IDLE で即 canUndoLastCommit をクリアし、続く Ctrl+BackSpace が透過になること
+    for (char c : {'c', 'a', 'v'}) {
+        commitKana();
+        const auto pass = dispatchLikeIBusEngine(static_cast<std::uint32_t>(c), kControlMask);
+        EXPECT_FALSE(pass.consumed);
+        EXPECT_FALSE(session.canUndoLastCommit());
+        const auto undoAttempt = dispatchLikeIBusEngine(kKeyBackSpace, kControlMask);
+        EXPECT_FALSE(undoAttempt.consumed);
+        EXPECT_FALSE(undoAttempt.output.undoCommit.active);
+    }
+
+    // KeyCode::Unknown へ落ちる非修飾キー（Super+C / Zenkaku_Hankaku）も IDLE ではクリアされること
+    for (const auto& [kv, st] : std::vector<std::pair<std::uint32_t, std::uint32_t>>{
+             {'c', kSuperMask},
+             {kKeyZenkakuHankaku, 0u},
+         }) {
+        commitKana();
+        EXPECT_FALSE(dispatchLikeIBusEngine(kv, st).consumed);
+        EXPECT_FALSE(session.canUndoLastCommit());
+        const auto undoAttempt = dispatchLikeIBusEngine(kKeyBackSpace, kControlMask);
+        EXPECT_FALSE(undoAttempt.consumed);
+        EXPECT_FALSE(undoAttempt.output.undoCommit.active);
+    }
+}
+
 MOKZ_TEST_MAIN()

@@ -48,6 +48,11 @@ static_assert(mokz::ibus_fe::kKeyF8             == static_cast<std::uint32_t>(IB
 static_assert(mokz::ibus_fe::kKeyF9             == static_cast<std::uint32_t>(IBUS_KEY_F9));
 static_assert(mokz::ibus_fe::kKeyF10            == static_cast<std::uint32_t>(IBUS_KEY_F10));
 static_assert(mokz::ibus_fe::kKeyISOLeftTab     == static_cast<std::uint32_t>(IBUS_KEY_ISO_Left_Tab));
+static_assert(mokz::ibus_fe::kKeyISOLevel3Shift == static_cast<std::uint32_t>(IBUS_KEY_ISO_Level3_Shift));
+static_assert(mokz::ibus_fe::kKeyScrollLock     == static_cast<std::uint32_t>(IBUS_KEY_Scroll_Lock));
+static_assert(mokz::ibus_fe::kKeyNumLock        == static_cast<std::uint32_t>(IBUS_KEY_Num_Lock));
+static_assert(mokz::ibus_fe::kKeyShiftL         == static_cast<std::uint32_t>(IBUS_KEY_Shift_L));
+static_assert(mokz::ibus_fe::kKeyHyperR         == static_cast<std::uint32_t>(IBUS_KEY_Hyper_R));
 static_assert(mokz::ibus_fe::kKeyZenkakuHankaku == static_cast<std::uint32_t>(IBUS_KEY_Zenkaku_Hankaku));
 
 namespace mokz::ibus_fe {
@@ -362,6 +367,10 @@ gboolean ibus_mokz_engine_process_key_event(IBusEngine* engine,
         const mokz::KeyEvent ev = mokz::ibus_fe::translateIBusKey(
             keyval, keycode, state, self->tab_held != FALSE);
         if (ev.code == mokz::KeyCode::Unknown) {
+            // #47: Super+* / F1..F5 等の非修飾未対応キーでも IDLE の単発 Undo をクリア（Windows TSF と統一）
+            if (!self->session->hasComposition() && !mokz::ibus_fe::isPureModifierKeyval(keyval)) {
+                self->session->clearLastCommit();
+            }
             return FALSE;
         }
 
@@ -373,14 +382,17 @@ gboolean ibus_mokz_engine_process_key_event(IBusEngine* engine,
         }
         if (out.consumed) {
             if (out.undoCommit.active) {
+                // #46: 周囲削除成功時のみ recordUndo を確定してキーを消費し、
+                //      失敗時は負フィードバック記録もキー握りつぶしも行わずホストへ素通しする。
                 if (tryDeleteSurroundingForUndo(self, out.undoCommit)) {
+                    self->session->confirmUndoCommit();
                     renderSessionOutput(self, out);
-                } else {
-                    (void)self->session->reset();
+                    return TRUE;
                 }
-            } else {
-                renderSessionOutput(self, out);
+                self->session->abortUndoCommit();
+                return FALSE;
             }
+            renderSessionOutput(self, out);
             return TRUE;
         }
         return FALSE;

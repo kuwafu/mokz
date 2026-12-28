@@ -165,4 +165,82 @@ MOKZ_TEST(Issue34_Fcitx5PerIcSessionIsolationAndWeakCallbackGuard) {
     std::filesystem::remove_all(tmpDir, ec);
 }
 
+// #46 & #47: Linux フロントエンド（Fcitx5 / IBus）の Undo 周囲削除成否ガードと IDLE Undo クリア統一契約
+MOKZ_TEST(Issue46And47_LinuxUndoSurroundingGuardAndIdleInvalidation) {
+    const auto tmpDir = std::filesystem::temp_directory_path() / "mokz_test_issue46_47_linux";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+
+    {
+        mokz::EngineRuntime rt;
+        rt.initHistoryOnly(tmpDir / "user");
+        mokz::MokzSession session(rt, mokz::FrontendCapabilities::singleColumnList());
+
+        auto commitNihongo = [&]() {
+            (void)session.reset();
+            for (char c : std::string("nihongo")) {
+                EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
+            }
+            const auto ent = session.handleKeyEvent(specialKey(mokz::KeyCode::Enter));
+            EXPECT_EQ(ent.committedText, std::string("にほんご"));
+            EXPECT_TRUE(session.canUndoLastCommit());
+        };
+
+        auto simulateLinuxUndoDispatch = [&](bool surroundingDeleteSucceeds) -> bool {
+            const auto out = session.handleKeyEvent(
+                mokz::KeyEvent{mokz::KeyCode::BackSpace, mokz::KeyMod_Ctrl, 0});
+            if (out.undoCommit.active) {
+                if (surroundingDeleteSucceeds) {
+                    session.confirmUndoCommit();
+                    return true; // Fcitx5 filterAndAccept / IBus return TRUE
+                }
+                session.abortUndoCommit();
+                return false; // 周囲削除失敗時は素通し
+            }
+            return out.consumed;
+        };
+
+        // 1. #46: 周囲削除失敗時は recordUndo せず・セッションを IDLE に戻し・キーも消費しない
+        commitNihongo();
+        {
+            const auto before = rt.history().lookupHistoryBin("にほんご", "にほんご");
+            EXPECT_TRUE(before.found);
+            EXPECT_EQ(before.undoCount, 0u);
+        }
+        EXPECT_FALSE(simulateLinuxUndoDispatch(/*surroundingDeleteSucceeds=*/false));
+        EXPECT_EQ(session.state(), mokz::SessionState::IDLE);
+        EXPECT_FALSE(session.hasComposition());
+        EXPECT_FALSE(session.canUndoLastCommit());
+        {
+            const auto afterFail = rt.history().lookupHistoryBin("にほんご", "にほんご");
+            EXPECT_TRUE(afterFail.found);
+            EXPECT_EQ(afterFail.undoCount, 0u);
+        }
+
+        // 2. #46: 周囲削除成功時は confirmUndoCommit() で recordUndo が確定し・キーを消費・未確定復元する
+        commitNihongo();
+        EXPECT_TRUE(simulateLinuxUndoDispatch(/*surroundingDeleteSucceeds=*/true));
+        EXPECT_EQ(session.state(), mokz::SessionState::ALPHA);
+        EXPECT_TRUE(session.hasComposition());
+        EXPECT_EQ(joinPreedit(session.snapshot(true)), std::string("にほんご"));
+        {
+            const auto afterOk = rt.history().lookupHistoryBin("にほんご", "にほんご");
+            EXPECT_TRUE(afterOk.found);
+            EXPECT_EQ(afterOk.undoCount, 1u);
+        }
+
+        // 3. #47: IDLE 時に Ctrl+C / Ctrl+A / Ctrl+V が届いた直後は canUndoLastCommit が消えて Undo が素通し
+        for (char c : {'c', 'a', 'v'}) {
+            commitNihongo();
+            const auto pass = session.handleKeyEvent(
+                mokz::KeyEvent{mokz::KeyCode::PrintableAscii, mokz::KeyMod_Ctrl, c});
+            EXPECT_FALSE(pass.consumed);
+            EXPECT_FALSE(session.canUndoLastCommit());
+            EXPECT_FALSE(simulateLinuxUndoDispatch(/*surroundingDeleteSucceeds=*/true));
+        }
+    }
+
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
 MOKZ_TEST_MAIN()

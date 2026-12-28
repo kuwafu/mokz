@@ -481,6 +481,7 @@ bool MokzSession::reconvertFocusedSegmentAsJapanese() {
 }
 
 SessionOutput MokzSession::reconvertFocusedAsJapanese() {
+    confirmUndoCommit();
     const bool ok = reconvertFocusedSegmentAsJapanese();
     return snapshot(ok);
 }
@@ -1296,6 +1297,23 @@ void MokzSession::saveLastCommitForUndo(const std::string& committedText,
     lastCommit_.tempAscii      = tempAscii;
 }
 
+void MokzSession::confirmUndoCommit() {
+    if (pendingUndoPairs_.empty()) {
+        return;
+    }
+    auto pairs = std::move(pendingUndoPairs_);
+    pendingUndoPairs_.clear();
+    for (const auto& [yomi, word] : pairs) {
+        runtime_.history().recordUndo(yomi, word);
+    }
+}
+
+void MokzSession::abortUndoCommit() {
+    pendingUndoPairs_.clear();
+    lastCommit_.clear();
+    resetInternal();
+}
+
 SessionOutput MokzSession::performUndoLastCommit() {
     if (!canUndoLastCommit()) {
         return snapshot(false);
@@ -1304,10 +1322,9 @@ SessionOutput MokzSession::performUndoLastCommit() {
     LastCommitRecord rec = std::move(lastCommit_);
     lastCommit_.clear();
 
-    // 確定直後の BackSpace やり直し時は負のフィードバック（減衰 + undo_count 加算）を O(1) 記録
-    for (const auto& [yomi, word] : rec.committedPairs) {
-        runtime_.history().recordUndo(yomi, word);
-    }
+    // #46: 周囲削除が成功した時点で confirmUndoCommit()（または次操作）から recordUndo() を反映する。
+    // 周囲削除に失敗した場合は abortUndoCommit() / reset() で破棄し、負フィードバックを先行記録しない。
+    pendingUndoPairs_ = std::move(rec.committedPairs);
 
     currentPreedit_ = truncatePreeditToLimit(rec.preedit);
     rawInput_       = std::move(rec.rawInput);
@@ -2150,6 +2167,7 @@ void MokzSession::resetInternal() {
     flatConvertedEdit_   = false;
     stage1FromPending_   = false;
     segEdit_.clear();
+    pendingUndoPairs_.clear();
     state_               = SessionState::IDLE;
 }
 
@@ -2341,6 +2359,7 @@ std::string MokzSession::commitCurrentSelection() {
 }
 
 SessionOutput MokzSession::selectCandidate(int index) {
+    confirmUndoCommit();
     if (state_ != SessionState::ALPHA && state_ != SessionState::ETA &&
         state_ != SessionState::GAMMA) {
         return snapshot(false);
@@ -2372,6 +2391,7 @@ SessionOutput MokzSession::selectCandidate(int index) {
 }
 
 SessionOutput MokzSession::commitOnDeactivate() {
+    confirmUndoCommit();
     std::string committed = makeDisplayedTextForCommit();
     resetInternal();
     lastCommit_.clear();
@@ -2485,8 +2505,15 @@ MokzSession::KeyId MokzSession::classifyKeyId(const KeyEvent& ev,
     case KeyCode::End:       return KeyId::End;
     case KeyCode::PrintableAscii:
         if (!isPrintable) return KeyId::Unknown;
-        if ((ev.ascii >= 'A' && ev.ascii <= 'Z') ||
-            (hasShift && ev.ascii >= 'a' && ev.ascii <= 'z')) {
+        // #55 (AUD-06): PrintableAscii 経由の ' ' も Space / Shift+Space として統一処理する
+        if (ev.ascii == ' ') {
+            return hasShift ? KeyId::ShiftSpace : KeyId::Space;
+        }
+        // #55 (AUD-06): ShiftUpper は Shift 押下ありの英字のみに限定し、
+        // CapsLock ON 由来（!hasShift の 'A'..'Z'）は通常ローマ字入力 (Printable) として扱う。
+        if (hasShift &&
+            ((ev.ascii >= 'A' && ev.ascii <= 'Z') ||
+             (ev.ascii >= 'a' && ev.ascii <= 'z'))) {
             outUpper = static_cast<char>(
                 (ev.ascii >= 'a' && ev.ascii <= 'z') ? (ev.ascii - 'a' + 'A') : ev.ascii);
             return KeyId::ShiftUpper;
@@ -2636,12 +2663,16 @@ MokzSession::SessionCommand MokzSession::lookupCommand(KeymapProfile profile,
         set(S::ETA, K::Space,          C::Convert);
         set(S::ETA, K::ShiftSpace,     C::Convert);
         set(S::ETA, K::Enter,          C::PredictEnterCommit);
+        set(S::ETA, K::CtrlEnter,      C::PredictEnterCommit);
         set(S::ETA, K::Tab,            C::PredictNext);
         set(S::ETA, K::ShiftTab,       C::PredictPrev);
         set(S::ETA, K::TabDigit,       C::DigitSelect);
         set(S::ETA, K::Escape,         C::PredictEscape);
         set(S::ETA, K::ShiftEscape,    C::PredictEscape);
-        set(S::ETA, K::BackSpace,      C::PredictBackSpaceCommit);
+        set(S::ETA, K::CtrlZ,          C::PredictEscape);
+        set(S::ETA, K::BackSpace,      C::PredictEscape);
+        set(S::ETA, K::ShiftBackSpace, C::PredictEscape);
+        set(S::ETA, K::CtrlBackSpace,  C::PredictEscape);
         set(S::ETA, K::Delete,         C::NoOp);
         set(S::ETA, K::CtrlD,          C::PurgeCandidate);
         set(S::ETA, K::CtrlDelete,     C::PurgeCandidate);
@@ -2649,8 +2680,12 @@ MokzSession::SessionCommand MokzSession::lookupCommand(KeymapProfile profile,
         set(S::ETA, K::Right,          C::PredictGridMove);
         set(S::ETA, K::ShiftLeft,      C::NoOp);
         set(S::ETA, K::ShiftRight,     C::NoOp);
+        set(S::ETA, K::CtrlLeft,       C::CandidateFirst);
+        set(S::ETA, K::CtrlRight,      C::CandidateLast);
         set(S::ETA, K::Up,             C::PredictPrev);
         set(S::ETA, K::Down,           C::PredictNext);
+        set(S::ETA, K::CtrlDown,       C::PredictNext);
+        set(S::ETA, K::CtrlN,          C::PredictNext);
         set(S::ETA, K::PageUp,         C::PredictPageMove);
         set(S::ETA, K::PageDown,       C::PredictPageMove);
         set(S::ETA, K::FnKey,          C::ConvertToFn);
@@ -2724,6 +2759,9 @@ MokzSession::SessionCommand MokzSession::lookupCommand(KeymapProfile profile,
         set(S::GAMMA, K::End,            C::CandidateLast);
         set(S::GAMMA, K::CtrlLeft,       C::CandidateFirst);
         set(S::GAMMA, K::CtrlRight,      C::CandidateLast);
+
+        // ETA (msime では他状態と統一して Ctrl+Z は非割当・透過)
+        set(S::ETA, K::CtrlZ,            C::PassThrough);
 
         // EPSILON (msime 専用隔離サブ状態)
         set(S::EPSILON, K::Printable,      C::SegmentEditPrintable);
@@ -3407,14 +3445,14 @@ SessionOutput MokzSession::handleStage1Key(const KeyEvent& ev, const ResolvedKey
         return snapshot(true);
     }
 
-    case SessionCommand::PredictBackSpaceCommit: {
-        std::string committed = makeDisplayedTextForCommit();
-        KanaUtils::popBackUtf8(committed);
-        leftContext_.appendCommitted(committed, &runtime_.stage1());
-        lastCommit_.clear();
-        resetInternal();
-        return snapshot(true, std::move(committed));
-    }
+    case SessionCommand::CandidateFirst:
+    case SessionCommand::CandidateLast:
+        if (!currentCandidates_.empty()) {
+            selectedIndex_ = (action.command == SessionCommand::CandidateFirst)
+                                 ? 0
+                                 : (static_cast<int>(currentCandidates_.size()) - 1);
+        }
+        return snapshot(true);
 
     case SessionCommand::Convert:
         startViterbiConversion();
@@ -3982,11 +4020,24 @@ SessionOutput MokzSession::handleSegmentEditingKey(const KeyEvent& ev, const Res
 }
 
 SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
-    const ResolvedKeyAction action = resolveKeyAction(ev);
+    // #46: 直前 Undo の周囲削除が成功した状態で次キーが到達した場合、未確定の負フィードバックを確定する
+    confirmUndoCommit();
+
+    // #55 (AUD-06): CapsLock ON 由来（!hasShift の 'A'..'Z'）は小文字へ正規化して通常ローマ字入力とする
+    KeyEvent normalizedEv = ev;
+    if (normalizedEv.code == KeyCode::PrintableAscii &&
+        !normalizedEv.hasShift() && !normalizedEv.hasCtrl() && !normalizedEv.hasAlt() &&
+        normalizedEv.ascii >= 'A' && normalizedEv.ascii <= 'Z') {
+        normalizedEv.ascii = static_cast<char>(normalizedEv.ascii - 'A' + 'a');
+    }
+
+    const ResolvedKeyAction action = resolveKeyAction(normalizedEv);
     if (state_ == SessionState::IDLE && action.command == SessionCommand::Undo) {
         return performUndoLastCommit();
     }
-    if (state_ == SessionState::IDLE && action.keyId != KeyId::Unknown) {
+    // #47: Windows TSF / Fcitx5 / IBus で IDLE 時の Undo 失効条件を統一する。
+    //      純粋修飾キーを除く非 Undo キー（Ctrl+C / Ctrl+A / Ctrl+V 等を含む）で lastCommit_ をクリアする。
+    if (state_ == SessionState::IDLE && normalizedEv.code != KeyCode::Unknown) {
         lastCommit_.clear();
     }
     switch (action.command) {
@@ -4007,18 +4058,18 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
     }
 
     if (state_ == SessionState::ALPHA && tempAsciiMode_) {
-        return handleTempAsciiKey(ev, action);
+        return handleTempAsciiKey(normalizedEv, action);
     }
     if (state_ == SessionState::IDLE || state_ == SessionState::ALPHA) {
-        return handleInputtingKey(ev, action);
+        return handleInputtingKey(normalizedEv, action);
     }
     if (state_ == SessionState::ETA) {
-        return handleStage1Key(ev, action);
+        return handleStage1Key(normalizedEv, action);
     }
     if (state_ == SessionState::EPSILON) {
-        return handleSegmentEditingKey(ev, action);
+        return handleSegmentEditingKey(normalizedEv, action);
     }
-    return handleStage2Key(ev, action);
+    return handleStage2Key(normalizedEv, action);
 }
 
 } // namespace mokz

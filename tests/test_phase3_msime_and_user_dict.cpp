@@ -1293,13 +1293,19 @@ MOKZ_TEST(V222CtrlBackSpaceUndoAndInvalidation) {
             EXPECT_EQ(joinPreedit(flatUndo), std::string("今日は良い天"));
         }
 
-        // 4. 無効化チェック: 別キー・Space・フォーカス喪失 (commitOnDeactivate)・reset・部分確定 (Ctrl+Down)
+        // 4. 無効化チェック: 別キー・Ctrl+C/A/V/X・Alt+Left・Space・フォーカス喪失 (commitOnDeactivate)・reset・部分確定 (Ctrl+Down)
         for (const auto& invalidateEv : {
                  asciiKey('a'),
+                 asciiKey('c', mokz::KeyMod_Ctrl),
+                 asciiKey('a', mokz::KeyMod_Ctrl),
+                 asciiKey('v', mokz::KeyMod_Ctrl),
+                 asciiKey('x', mokz::KeyMod_Ctrl),
                  specialKey(mokz::KeyCode::Left),
+                 specialKey(mokz::KeyCode::Left, mokz::KeyMod_Alt),
                  specialKey(mokz::KeyCode::Home),
                  specialKey(mokz::KeyCode::End),
                  specialKey(mokz::KeyCode::BackSpace),
+                 specialKey(mokz::KeyCode::BackSpace, mokz::KeyMod_Ctrl | mokz::KeyMod_Shift),
                  specialKey(mokz::KeyCode::Enter),
                  specialKey(mokz::KeyCode::Space),
              }) {

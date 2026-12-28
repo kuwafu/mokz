@@ -324,6 +324,12 @@ KeyDecision classifyKeyEvent(const LocalMirrorState& mirror,
     return KeyDecision::QueryServerTestKey;
 }
 
+void onPassThroughKeyDown(LocalMirrorState& mirror, const RawKeyInput& raw) noexcept {
+    if (!mirror.hasComposition && mirror.canUndoLastCommit && !isPureModifierKey(raw.vk)) {
+        mirror.canUndoLastCommit = false;
+    }
+}
+
 bool shouldEatKeyUp(std::uint16_t vk) noexcept {
     // JIS 106/109 キーボードの半角/全角キーは KeyDown (0xF3) と KeyUp (0xF4) で
     // 異なる仮想キーコードが送出されるため、KeyUp も明示的に消費して漏洩を防ぐ。

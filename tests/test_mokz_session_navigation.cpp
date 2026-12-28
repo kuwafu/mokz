@@ -483,8 +483,9 @@ MOKZ_TEST(Issue9ShiftUppercaseAutoEnglishJapaneseBoundary) {
         EXPECT_EQ(segs[1].startChar, 6);
     }
 
-    // (d) Issue #8/#9 回帰: 文頭および未確定文字ありの両方から、kModShift あり／なし／小文字+kModShift の
-    //     いずれでも "UI" が一時英語入力として保持され、後続の助詞 "wo" で日本語入力へ自動復帰すること
+    // (d) Issue #8/#9/#55 回帰:
+    //     - kModShift あり（大文字・小文字問わず）は "UI" が一時英語入力として保持され、後続 "wo" で自動復帰
+    //     - kModShift なし大文字（CapsLock ON 由来）は #55 (AUD-06) により通常ローマ字 ("うい") として扱う
     {
         auto verifyUiWo = [&](bool withModShift, bool lowercaseAscii, std::string_view prefixRomaji,
                               std::string_view expectedPrefixKana) {
@@ -519,13 +520,34 @@ MOKZ_TEST(Issue9ShiftUppercaseAutoEnglishJapaneseBoundary) {
             EXPECT_EQ(joinPreedit(out), std::string(expectedPrefixKana) + "UIを");
         };
 
-        // 文頭（空状態）から: kModShift あり / なし / 小文字+kModShift
+        // 文頭（空状態）から: kModShift あり（大文字 / 小文字）
         verifyUiWo(/*withModShift=*/true, /*lowercaseAscii=*/false, "", "");
-        verifyUiWo(/*withModShift=*/false, /*lowercaseAscii=*/false, "", "");
         verifyUiWo(/*withModShift=*/true, /*lowercaseAscii=*/true, "", "");
-        // 未確定かな ("きょうは") がある状態から
+        // 未確定かな ("きょうは") がある状態から: kModShift あり
         verifyUiWo(/*withModShift=*/true, /*lowercaseAscii=*/false, "kyouha", "きょうは");
-        verifyUiWo(/*withModShift=*/false, /*lowercaseAscii=*/false, "kyouha", "きょうは");
+        verifyUiWo(/*withModShift=*/true, /*lowercaseAscii=*/true, "kyouha", "きょうは");
+
+        // #55 (AUD-06): kModShift なし大文字（CapsLock ON 由来）は一時英数へ入らず通常ローマ字入力
+        {
+            session.reset();
+            auto out = session.handleKeyEvent(asciiKey('U', mokz::KeyMod_None));
+            EXPECT_TRUE(out.consumed);
+            EXPECT_FALSE(out.tempAsciiMode);
+            EXPECT_EQ(joinPreedit(out), std::string("う"));
+
+            out = session.handleKeyEvent(asciiKey('I', mokz::KeyMod_None));
+            EXPECT_TRUE(out.consumed);
+            EXPECT_FALSE(out.tempAsciiMode);
+            EXPECT_EQ(joinPreedit(out), std::string("うい"));
+
+            session.reset();
+            (void)typeStr("kyouha");
+            out = session.handleKeyEvent(asciiKey('U', mokz::KeyMod_None));
+            EXPECT_FALSE(out.tempAsciiMode);
+            out = session.handleKeyEvent(asciiKey('I', mokz::KeyMod_None));
+            EXPECT_FALSE(out.tempAsciiMode);
+            EXPECT_EQ(joinPreedit(out), std::string("きょうはうい"));
+        }
     }
 
     std::filesystem::remove_all(synthDir, ec);

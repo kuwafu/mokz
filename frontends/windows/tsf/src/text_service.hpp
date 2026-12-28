@@ -128,6 +128,7 @@ private:
 
     // ITfEditSession スケジューリング＆実行（FIFO 直列化 + TF_ES_ASYNCDONTCARE | TF_ES_READWRITE）
     void scheduleApplySnapshot(ITfContext* pic, const ipc::SessionSnapshot& snap);
+    bool tryApplyUndoSnapshotSync(ITfContext* pic, const ipc::SessionSnapshot& snap) noexcept;
     void scheduleFailSafeEndComposition(ITfContext* pic) noexcept;
     void dispatchEditSession(ComPtr<ITfContext> ctx) noexcept;
     void onEditSessionAborted(ComPtr<ITfContext> ctx, std::uint64_t expectedToken) noexcept;

@@ -185,6 +185,10 @@ KeyDecision classifyKeyEvent(const LocalMirrorState& mirror,
                              const RawKeyInput& raw,
                              ipc::KeyEvent& outKey) noexcept;
 
+// #47: IDLE で PassThrough となる非修飾キー（Ctrl+C / Ctrl+A / Ctrl+V 等）押下時に
+// ローカルミラーの単発 Undo 可否をクリアする（純粋修飾キー単体は保持）。
+void onPassThroughKeyDown(LocalMirrorState& mirror, const RawKeyInput& raw) noexcept;
+
 // 半角/全角キーの KeyUp (VK_OEM_AUTO / VK_OEM_ENLW / VK_KANJI) が
 // OS / ホストアプリへ漏洩しないよう消費すべきかを判定する
 bool shouldEatKeyUp(std::uint16_t vk) noexcept;

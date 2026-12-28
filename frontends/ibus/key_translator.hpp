@@ -73,6 +73,19 @@ inline constexpr std::uint32_t kKeyF8              = 0xffc5u;
 inline constexpr std::uint32_t kKeyF9              = 0xffc6u;
 inline constexpr std::uint32_t kKeyF10             = 0xffc7u;
 inline constexpr std::uint32_t kKeyISOLeftTab      = 0xfe20u;
+inline constexpr std::uint32_t kKeyISOLevel3Shift  = 0xfe03u;
+inline constexpr std::uint32_t kKeyScrollLock      = 0xff14u;
+inline constexpr std::uint32_t kKeyNumLock         = 0xff7fu;
+inline constexpr std::uint32_t kKeyShiftL          = 0xffe1u;
+inline constexpr std::uint32_t kKeyHyperR          = 0xffeeu;
+
+// 純粋修飾キー・ロックキーの KeySym か（#47: IDLE Undo クリア判定の Windows TSF パリティ用）
+constexpr bool isPureModifierKeyval(std::uint32_t keyval) noexcept {
+    return (keyval >= kKeyShiftL && keyval <= kKeyHyperR) ||
+           keyval == kKeyISOLevel3Shift ||
+           keyval == kKeyScrollLock ||
+           keyval == kKeyNumLock;
+}
 
 // IBus の (keyval, keycode, state) を mokz::KeyEvent へ変換する純粋関数。
 // キーリリース・Super/Hyper 修飾・IME トグルキー・未対応キーは KeyCode::Unknown（非消費）を返す。

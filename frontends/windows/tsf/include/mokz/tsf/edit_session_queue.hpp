@@ -112,6 +112,8 @@ public:
             queue_.back().kind == EditSessionOpKind::ApplySnapshot &&
             queue_.back().snapshot.committedText.empty() &&
             snap.committedText.empty() &&
+            !queue_.back().snapshot.undoCommit.active &&
+            !snap.undoCommit.active &&
             queue_.back().snapshot.hasComposition &&
             snap.hasComposition;
 

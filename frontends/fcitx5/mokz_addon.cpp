@@ -547,7 +547,13 @@ public:
 
         // rawKey を参照し、Shift+英字を正規化前に確実に捕捉する
         const mokz::KeyEvent coreEv = translateFcitxKey(event.rawKey(), state->tabHeld);
-        if (coreEv.code == mokz::KeyCode::Unknown) return;
+        if (coreEv.code == mokz::KeyCode::Unknown) {
+            // #47: Super+* / F1..F5 等の非修飾未対応キーでも IDLE の単発 Undo をクリア（Windows TSF と統一）
+            if (!state->session().hasComposition() && !event.rawKey().isModifier()) {
+                state->session().clearLastCommit();
+            }
+            return;
+        }
 
         const bool expectedConsume = state->session().wouldConsume(coreEv);
         const auto out = state->session().handleKeyEvent(coreEv);
@@ -557,15 +563,19 @@ public:
         }
         if (out.consumed) {
             if (out.undoCommit.active) {
+                // #46: 周囲削除成功時のみ recordUndo を確定してキーを消費し、
+                //      失敗時は負フィードバック記録もキー握りつぶしも行わずホストへ素通しする。
                 if (tryDeleteSurroundingForUndo(ic, out.undoCommit)) {
+                    state->session().confirmUndoCommit();
                     renderOutput(ic, out);
+                    event.filterAndAccept();
                 } else {
-                    (void)state->session().reset();
+                    state->session().abortUndoCommit();
                 }
             } else {
                 renderOutput(ic, out);
+                event.filterAndAccept();
             }
-            event.filterAndAccept();
         }
     } catch (const std::exception& e) {
         FCITX_ERROR() << "[MokzAddon] Exception caught in keyEvent firewall: " << e.what();

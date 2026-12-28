@@ -8,8 +8,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cwchar>
 #include <limits>
+#include <memory>
 #include <new>
 #include <string>
 #include <string_view>
@@ -1503,6 +1505,9 @@ STDMETHODIMP CTextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM 
 
         switch (decision) {
         case KeyDecision::PassThrough:
+            // #47: TSF は OnTestKeyDown で *pfEaten = FALSE を返すと OnKeyDown を呼ばないため、
+            //      IDLE で通過する非修飾キー（Ctrl+C/A/V 等）押下時点でローカル Undo 可否をクリアする。
+            onPassThroughKeyDown(mirror_, raw);
             // ASCII モード・未変換中の非対象キーは IPC 0 回で即通過
             saveTested();
             *pfEaten = FALSE;
@@ -1610,9 +1615,7 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
         }
 
         if (decision == KeyDecision::PassThrough) {
-            if (!mirror_.hasComposition && mirror_.canUndoLastCommit && !isPureModifierKey(raw.vk)) {
-                mirror_.canUndoLastCommit = false;
-            }
+            onPassThroughKeyDown(mirror_, raw);
             *pfEaten = FALSE;
             return S_OK;
         }
@@ -1646,7 +1649,15 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
                 // Space 即確定 ("GitHub ") や Enter / Esc 時に非同期 EditSession 完了を待たず即時非表示化し残像を防ぐ
                 candidateWindow_.hide();
             }
-            scheduleApplySnapshot(pic, res.value.snapshot);
+            if (res.value.snapshot.undoCommit.active) {
+                // #46: Undo 周囲削除は同期 EditSession 限定で即時検証し、不可・失敗時は
+                // サーバー側 Cancel（recordUndo 抑止）＋ *pfEaten = FALSE でホストへ返却する。
+                if (!tryApplyUndoSnapshotSync(pic, res.value.snapshot)) {
+                    *pfEaten = FALSE;
+                }
+            } else {
+                scheduleApplySnapshot(pic, res.value.snapshot);
+            }
         }
         return S_OK;
     } catch (...) {
@@ -1787,6 +1798,84 @@ void CTextService::scheduleApplySnapshot(ITfContext* pic, const ipc::SessionSnap
     ComPtr<ITfContext> ctxRef(pic, true);
     if (editQueue_.enqueueSnapshot(ctxRef, snap)) {
         dispatchEditSession(std::move(ctxRef));
+    }
+}
+
+bool CTextService::tryApplyUndoSnapshotSync(ITfContext* pic,
+                                            const ipc::SessionSnapshot& snap) noexcept {
+    auto abortUndo = [&]() noexcept {
+        // 先行する非同期 EditSession キューや既存 composition_ を巻き込んで破棄せず、
+        // ローカル状態を IDLE 側へ戻してサーバー側 Undo のみ即時 Cancel（ロック内は pendingCancel_ へ退避）する。
+        mirror_.clearComposition();
+        lastTested_.clear();
+        clearLastValidTargetRect();
+        candidateWindow_.hide();
+        writeKeyboardOpenClose(mirror_.effectiveImeOpen());
+        updateLangBar();
+        requestOrDeferServerCancel();
+        flushPendingServerCancel();
+    };
+
+    if (!active_ || pic == nullptr || clientId_ == TF_CLIENTID_NULL) {
+        abortUndo();
+        return false;
+    }
+
+    // 先行 EditSession（直前確定など）が非同期完了待ちの間は Undo を同期差し込みせず即時中断する。
+    // editQueue_.cancelPendingSnapshotsForContext は呼ばず先行スナップショットを保全する。
+    if (editQueue_.inFlight() || !editQueue_.empty()) {
+        abortUndo();
+        return false;
+    }
+
+    try {
+        ComPtr<CTextService> selfRef(this, true);
+        ComPtr<ITfContext>   ctxRef(pic, true);
+        auto                 cancelled = std::make_shared<std::atomic<bool>>(false);
+
+        auto* session = new (std::nothrow) CEditSession(
+            [selfRef, ctxRef, snap, cancelled](TfEditCookie ec) -> HRESULT {
+                if (cancelled->load(std::memory_order_acquire)) {
+                    return E_ABORT;
+                }
+                const auto docLockGuard = selfRef->pendingCancel_.enterDocumentLock();
+                return selfRef->applySnapshotInEditSession(ctxRef.get(), ec, snap, true);
+            });
+        if (session == nullptr) {
+            abortUndo();
+            return false;
+        }
+
+        // #46: TF_ES_ASYNCDONTCARE は付けず TF_ES_SYNC | TF_ES_READWRITE 限定で実行し、
+        // TF_S_ASYNC 遅延による後続キー競合・新コンポジション誤消去・recordUndo 先行確定を構造的に排除する。
+        HRESULT       hrSession = S_OK;
+        const HRESULT hr        = pic->RequestEditSession(
+            clientId_,
+            session,
+            TF_ES_SYNC | TF_ES_READWRITE,
+            &hrSession);
+        const bool executed = session->wasExecuted();
+        session->disarmAbort();
+        session->Release();
+
+        if (hr != S_OK || hrSession != S_OK || !executed) {
+            // 想定外にホストが TF_S_ASYNC 等で遅延保持した場合でも後発 DoEditSession を無害化する
+            cancelled->store(true, std::memory_order_release);
+            if (pendingCancel_.hasPending()) {
+                // applySnapshotInEditSession 内の resetCompositionStateOnAbort(false) が
+                // ローカル状態クリア＋遅延 Cancel 予約済みのため、ロック外で即フラッシュする
+                flushPendingServerCancel();
+            } else {
+                abortUndo();
+            }
+            return false;
+        }
+
+        flushPendingServerCancel();
+        return true;
+    } catch (...) {
+        abortUndo();
+        return false;
     }
 }
 
@@ -2223,7 +2312,8 @@ HRESULT CTextService::applySnapshotInEditSession(ITfContext* pic,
             }
         }
         if (!undoOk) {
-            // 4-2: DoEditSession ロック内では同期 IPC Cancel を直接呼ばず、遅延リセット + E_ABORT で中断する
+            // 4-2 / #46: DoEditSession ロック内では同期 IPC Cancel を直接呼ばず、
+            // 遅延リセット（サーバー側 reset() で pendingUndoPairs_ を recordUndo せず破棄）+ E_ABORT で中断する。
             resetCompositionStateOnAbort(false);
             return E_ABORT;
         }

@@ -488,6 +488,9 @@ ipc::Status SessionManager::commitAction(std::uint64_t connectionId,
                     // 半角英数モードへ切替後は生の ASCII を常に末尾（一番右）へ追記できるようにする
                     e.pausedCharPos = static_cast<int>(mokz::KanaUtils::countUtf8Chars(e.pausedPreedit));
                     (void)e.session->reset();
+                } else {
+                    // #47: IME OFF 遷移時に未確定がなくても単発 Undo をクリアし、OFF→ON 往復での復活を防ぐ
+                    e.session->clearLastCommit();
                 }
             }
             if (!e.pausedPreedit.empty()) {

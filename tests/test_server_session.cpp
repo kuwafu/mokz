@@ -537,7 +537,7 @@ MOKZ_TEST(CompositionPreservingImeModeToggleInServer) {
                                   KeyEventRequest{sid, KeyEvent{KeyCode::Escape, kModNone, 0}}, resp));
         EXPECT_FALSE(resp.snapshot.hasComposition);
 
-        // (3) 複数文字（「アッシリア」）-> Tab (CONVERT_STAGE1) -> BackSpace -> 「アッシリ」確定・コンポジション終了
+        // (3) #62: 複数文字（「アッシリア」）-> Tab (CONVERT_STAGE1) -> BackSpace -> 誤確定せず ALPHA ("あっしりあ") へ復帰
         for (char c : std::string("asshiria")) {
             EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
                                       KeyEventRequest{sid, KeyEvent{KeyCode::PrintableAscii, kModNone, static_cast<std::uint8_t>(c)}},
@@ -550,9 +550,14 @@ MOKZ_TEST(CompositionPreservingImeModeToggleInServer) {
         EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
                                   KeyEventRequest{sid, KeyEvent{KeyCode::BackSpace, kModNone, 0}}, resp));
         EXPECT_TRUE(resp.snapshot.consumed);
-        EXPECT_EQ(resp.snapshot.committedText, "アッシリ");
+        EXPECT_TRUE(resp.snapshot.committedText.empty());
+        EXPECT_TRUE(resp.snapshot.hasComposition);
+        EXPECT_EQ(resp.snapshot.mode, ImeMode::Inputting);
+        EXPECT_EQ(joinPreedit(resp.snapshot), "あっしりあ");
+        // Escape でクリアして次テストへ
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid, KeyEvent{KeyCode::Escape, kModNone, 0}}, resp));
         EXPECT_FALSE(resp.snapshot.hasComposition);
-        EXPECT_TRUE(resp.snapshot.preedit.empty());
 
         // Issue #6 回帰: 半角/全角で OFF -> ON 往復したあとも未確定文字列が MokzSession へ復元され
         // そのまま Space 変換・Enter 確定できること
@@ -1222,6 +1227,43 @@ MOKZ_TEST(Batch8ServerIpcSegmentEditingProjectionAndCaretRoundTrip) {
         sendKey(KeyEvent{KeyCode::BackSpace, kModCtrl, 0});
         EXPECT_FALSE(resp.snapshot.consumed);
         EXPECT_FALSE(resp.snapshot.undoCommit.active);
+
+        // #47: 確定直後の SetImeClose -> SetImeOpen 往復でも単発 Undo がクリアされること
+        for (char c : std::string("nihonn")) {
+            sendKey(KeyEvent{KeyCode::PrintableAscii, kModNone, static_cast<std::uint8_t>(c)});
+        }
+        sendKey(KeyEvent{KeyCode::Enter, kModNone, 0});
+        EXPECT_TRUE(resp.snapshot.canUndoLastCommit);
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::CommitAction, reqId++,
+                                  CommitActionRequest{sid, CommitActionKind::SetImeClose}, resp));
+        EXPECT_FALSE(resp.snapshot.canUndoLastCommit);
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::CommitAction, reqId++,
+                                  CommitActionRequest{sid, CommitActionKind::SetImeOpen}, resp));
+        EXPECT_FALSE(resp.snapshot.canUndoLastCommit);
+
+        // #46: Undo 周囲削除失敗時の TSF Cancel -> recordUndo が記録されないこと
+        for (char c : std::string("nihonn")) {
+            sendKey(KeyEvent{KeyCode::PrintableAscii, kModNone, static_cast<std::uint8_t>(c)});
+        }
+        sendKey(KeyEvent{KeyCode::Enter, kModNone, 0});
+        const auto beforeAbort = runtime.history().lookupHistoryBin("にほん", "にほん");
+        EXPECT_TRUE(beforeAbort.found);
+        sendKey(KeyEvent{KeyCode::BackSpace, kModCtrl, 0});
+        EXPECT_TRUE(resp.snapshot.undoCommit.active);
+        // 周囲削除失敗を模擬して Cancel を送出 -> undoCount は増えない
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::CommitAction, reqId++,
+                                  CommitActionRequest{sid, CommitActionKind::Cancel}, resp));
+        const auto afterAbort = runtime.history().lookupHistoryBin("にほん", "にほん");
+        EXPECT_TRUE(afterAbort.found);
+        EXPECT_EQ(afterAbort.undoCount, beforeAbort.undoCount);
+
+        // #55 (AUD-06): TSF 経由で CapsLock ON (kModNone + 'N','I','H','O','N' + Enter) が「にほん」になること
+        for (char c : std::string("NIHON")) {
+            sendKey(KeyEvent{KeyCode::PrintableAscii, kModNone, static_cast<std::uint8_t>(c)});
+        }
+        EXPECT_FALSE(resp.snapshot.tempAsciiMode);
+        sendKey(KeyEvent{KeyCode::Enter, kModNone, 0});
+        EXPECT_EQ(resp.snapshot.committedText, std::string("にほん"));
 
         disp.onConnectionClosed(1);
     }
