@@ -33,6 +33,10 @@
 #include <unistd.h>
 #endif
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
 namespace mokz {
 
 namespace {
@@ -334,6 +338,39 @@ void readSlotPayloadAtomic(HistoryBinSlot& s, HistoryBinSlot& out) noexcept {
     atomicCopyFromCharArray(out.surface, s.surface, sizeof(out.surface));
 }
 
+inline void cpuSpinPause() noexcept {
+#if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+    _mm_pause();
+#elif defined(_MSC_VER) && (defined(_M_ARM64) || defined(_M_ARM))
+    __yield();
+#elif defined(__i386__) || defined(__x86_64__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+    __asm__ __volatile__("yield" ::: "memory");
+#else
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+#endif
+}
+
+inline void seqlockSpinBackoff(uint32_t retry) noexcept {
+    // ホットパスで OS yield/syscall を行わず、軽量 CPU スピンヒントのみで競合完了を待つ。
+    // 恒久奇数スロット（書込中クラッシュ残骸）でも 32 リトライ・計 1,444 pause (~20-60us) で有限終了し、
+    // 通常の短競合（retry 0..3）は 1 pause ずつ最小遅延で再試行しつつ短い IRQ / キャッシュ遅延も吸収する。
+    uint32_t spins = 1u;
+    if (retry >= 24u) {
+        spins = 128u;
+    } else if (retry >= 20u) {
+        spins = 64u;
+    } else if (retry >= 12u) {
+        spins = 16u;
+    } else if (retry >= 4u) {
+        spins = 4u;
+    }
+    for (uint32_t i = 0u; i < spins; ++i) {
+        cpuSpinPause();
+    }
+}
+
 enum class SlotProbeOutcome : uint8_t {
     Empty = 0,
     Skip,
@@ -346,14 +383,14 @@ SlotProbeOutcome probeSlotForHashAtomic(HistoryBinSlot& s,
     for (uint32_t retry = 0u; retry < HistoryBin::kMaxSeqlockRetries; ++retry) {
         const uint32_t seq1 = atomicLoadAcquire(s.seq);
         if ((seq1 & 1u) != 0u) {
-            if (retry >= 4u) std::this_thread::yield();
+            seqlockSpinBackoff(retry);
             continue;
         }
         const uint16_t state = atomicLoadRelaxed(s.state);
         if (state == HistoryBin::kSlotEmpty) {
             std::atomic_thread_fence(std::memory_order_acquire);
             if (atomicLoadRelaxed(s.seq) != seq1) {
-                if (retry >= 4u) std::this_thread::yield();
+                seqlockSpinBackoff(retry);
                 continue;
             }
             return SlotProbeOutcome::Empty;
@@ -361,7 +398,7 @@ SlotProbeOutcome probeSlotForHashAtomic(HistoryBinSlot& s,
         if (state != HistoryBin::kSlotLive) {
             std::atomic_thread_fence(std::memory_order_acquire);
             if (atomicLoadRelaxed(s.seq) != seq1) {
-                if (retry >= 4u) std::this_thread::yield();
+                seqlockSpinBackoff(retry);
                 continue;
             }
             return SlotProbeOutcome::Skip;
@@ -370,7 +407,7 @@ SlotProbeOutcome probeSlotForHashAtomic(HistoryBinSlot& s,
         if (kh != expectedHash) {
             std::atomic_thread_fence(std::memory_order_acquire);
             if (atomicLoadRelaxed(s.seq) != seq1) {
-                if (retry >= 4u) std::this_thread::yield();
+                seqlockSpinBackoff(retry);
                 continue;
             }
             return SlotProbeOutcome::Skip;
@@ -388,7 +425,7 @@ SlotProbeOutcome probeSlotForHashAtomic(HistoryBinSlot& s,
         atomicCopyFromCharArray(outSnap.surface, s.surface, sizeof(outSnap.surface));
         std::atomic_thread_fence(std::memory_order_acquire);
         if (atomicLoadRelaxed(s.seq) != seq1) {
-            if (retry >= 4u) std::this_thread::yield();
+            seqlockSpinBackoff(retry);
             continue;
         }
         return SlotProbeOutcome::MatchedHash;
@@ -401,14 +438,14 @@ bool tryReadLiveSlotAtomic(HistoryBinSlot& s, HistoryBinSlot& outSnap) noexcept 
     for (uint32_t retry = 0u; retry < HistoryBin::kMaxSeqlockRetries; ++retry) {
         const uint32_t seq1 = atomicLoadAcquire(s.seq);
         if ((seq1 & 1u) != 0u) {
-            if (retry >= 4u) std::this_thread::yield();
+            seqlockSpinBackoff(retry);
             continue;
         }
         const uint16_t state = atomicLoadRelaxed(s.state);
         if (state != HistoryBin::kSlotLive) {
             std::atomic_thread_fence(std::memory_order_acquire);
             if (atomicLoadRelaxed(s.seq) != seq1) {
-                if (retry >= 4u) std::this_thread::yield();
+                seqlockSpinBackoff(retry);
                 continue;
             }
             return false;
@@ -417,7 +454,7 @@ bool tryReadLiveSlotAtomic(HistoryBinSlot& s, HistoryBinSlot& outSnap) noexcept 
         readSlotPayloadAtomic(s, outSnap);
         std::atomic_thread_fence(std::memory_order_acquire);
         if (atomicLoadRelaxed(s.seq) != seq1) {
-            if (retry >= 4u) std::this_thread::yield();
+            seqlockSpinBackoff(retry);
             continue;
         }
         return outSnap.state == HistoryBin::kSlotLive;

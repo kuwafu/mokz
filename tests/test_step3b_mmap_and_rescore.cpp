@@ -1042,38 +1042,92 @@ void testSession5Aud10AndAud18Regressions() {
         }
         EXPECT_TRUE(liveSlot != nullptr);
 
+        std::atomic<bool> started{false};
         std::atomic<bool> stop{false};
+        std::atomic<uint64_t> writeCycles{0u};
         std::thread contender([&]() {
             uint32_t seq = std::atomic_ref<uint32_t>(liveSlot->seq).load(std::memory_order_relaxed);
+            started.store(true, std::memory_order_release);
             while (!stop.load(std::memory_order_acquire)) {
                 const uint32_t odd = (seq & ~1u) + 1u;
+                const uint32_t step = (odd >> 1u) & 7u;
                 std::atomic_ref<uint32_t>(liveSlot->seq).store(odd, std::memory_order_relaxed);
                 std::atomic_thread_fence(std::memory_order_release);
-                // 短い書込中ウィンドウを模擬して即座に偶数へ戻す
-                std::this_thread::yield();
+                // 奇数区間内は実書込と同等の軽量 in-memory 更新のみ（OS yield は行わない）
+                std::atomic_ref<uint16_t>(liveSlot->commit_count).store(
+                    static_cast<uint16_t>(1u + step), std::memory_order_relaxed);
+                std::atomic_ref<float>(liveSlot->score_ema).store(
+                    1.0f + 0.25f * static_cast<float>(step), std::memory_order_relaxed);
                 seq = odd + 1u;
                 std::atomic_ref<uint32_t>(liveSlot->seq).store(seq, std::memory_order_release);
+                writeCycles.fetch_add(1u, std::memory_order_relaxed);
+                // 書込サイクル間（偶数 seq 復帰後）でのみ yield する
                 std::this_thread::yield();
             }
         });
+        while (!started.load(std::memory_order_acquire) ||
+               writeCycles.load(std::memory_order_relaxed) == 0u) {
+            std::this_thread::yield();
+        }
 
         int lookupMisses = 0;
         int collectMisses = 0;
+        int tornReads = 0;
+        uint32_t seenStepMask = 0u;
         for (int i = 0; i < 120; ++i) {
-            if (!hb.lookup("きょうごう", "競合テスト").found) {
-                ++lookupMisses;
+            for (int j = 0; j < 8; ++j) {
+                const auto r = hb.lookup("きょうごう", "競合テスト");
+                if (!r.found) {
+                    ++lookupMisses;
+                } else if (r.commitCount < 1u || r.commitCount > 8u) {
+                    ++tornReads;
+                } else {
+                    const uint32_t step = static_cast<uint32_t>(r.commitCount - 1u);
+                    const float expectedEma = 1.0f + 0.25f * static_cast<float>(step);
+                    if (std::fabs(r.scoreEma - expectedEma) > 1e-4f) {
+                        ++tornReads;
+                    }
+                    seenStepMask |= (1u << step);
+                }
             }
             const auto ex = hb.collectExact("きょうごう");
             if (ex.empty() || ex[0] != "競合テスト") {
                 ++collectMisses;
             }
+            if ((i % 30) == 29) {
+                std::this_thread::yield();
+            }
         }
         stop.store(true, std::memory_order_release);
         contender.join();
-        raw.close();
 
+        int distinctObservedSteps = 0;
+        for (uint32_t bit = 0u; bit < 8u; ++bit) {
+            if ((seenStepMask & (1u << bit)) != 0u) {
+                ++distinctObservedSteps;
+            }
+        }
+        EXPECT_TRUE(writeCycles.load(std::memory_order_relaxed) >= 10u);
+        EXPECT_TRUE(distinctObservedSteps >= 2);
+        EXPECT_EQ(tornReads, 0);
         EXPECT_EQ(lookupMisses, 0);
         EXPECT_EQ(collectMisses, 0);
+
+        // 1-b. 恒久奇数スロット（書込中クラッシュ模擬）では kMaxSeqlockRetries 上限で安全スキップし
+        //      無限ループに陥らず、他スロット参照も健全に動作すること
+        const uint32_t stuckSeq =
+            std::atomic_ref<uint32_t>(liveSlot->seq).load(std::memory_order_relaxed) | 1u;
+        std::atomic_ref<uint32_t>(liveSlot->seq).store(stuckSeq, std::memory_order_release);
+        EXPECT_FALSE(hb.lookup("きょうごう", "競合テスト").found);
+        EXPECT_TRUE(hb.collectExact("きょうごう").empty());
+        EXPECT_TRUE(hb.recordCommit("べつ", "別"));
+        EXPECT_TRUE(hb.lookup("べつ", "別").found);
+        const auto otherEx = hb.collectExact("べつ");
+        EXPECT_EQ(otherEx.size(), size_t{1u});
+        if (!otherEx.empty()) {
+            EXPECT_EQ(otherEx[0], std::string("別"));
+        }
+        raw.close();
     }
 
 #if !defined(_WIN32)
