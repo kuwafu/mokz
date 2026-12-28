@@ -2,7 +2,7 @@
 
 # Mokz Windows (TSF) 移植 設計仕様・引き継ぎドキュメント
 
-> **現行ステータス（`v2.2.3` 時点）**: **Out-of-Process 構成・IPC v4・`mokz_settings.exe`・通知領域トレイアイコン・ZIP + `install.bat`/`install.ps1` 配布方式を実装済み**
+> **現行ステータス（アーカイブ追記）**: Out-of-Process 構成・**IPC v5**・`mokz_settings.exe`（「辞書を書き出す…」導線含む）・通知領域トレイアイコン・ZIP + `install.bat`/`install.ps1` 配布方式（`configure.bat`/`configure.ps1` は残置）。最新仕様の正本は [docs/SPEC.md](SPEC.md) です。
 >
 > （以下 §2〜§3 の一部は Phase 0〜2 完了時点の検証スナップショットです。最新仕様は §1.4・§4・§5 および [IME_SPEC_NEXT.md](IME_SPEC_NEXT.md) を参照してください。）
 
@@ -37,7 +37,7 @@
 - サーバー単一インスタンス Mutex: `Local\mokz-server-mutex-v1-<UserSidHash>`
 - サーバー起動完了通知 Event: `Local\mokz-server-ready-v1-<UserSidHash>`
 
-※ オブジェクト名サフィックスは互換維持のため `v1` のままですが、フレームヘッダの `protocol_version` は現行 **`4`** です（[protocol.hpp](../frontends/windows/ipc/include/mokz/ipc/protocol.hpp)）。
+※ オブジェクト名サフィックスは互換維持のため `v1` のままですが、フレームヘッダの `protocol_version` は現行 **`5`** です（[protocol.hpp](../frontends/windows/ipc/include/mokz/ipc/protocol.hpp)）。
 
 #### AppContainer 対応 SDDL ACL ＋ 二段認証
 - 初回パイプ作成時に **`FILE_FLAG_FIRST_PIPE_INSTANCE`**（パイプハイジャック防止）、全インスタンスに **`PIPE_REJECT_REMOTE_CLIENTS`**・**`FILE_FLAG_OVERLAPPED`** を必須指定。
@@ -53,11 +53,11 @@
 
 #### バイナリフレーミング＆フェイルセーフ
 - x86 DLL ↔ x64 Server 間の ABI 差を吸収するため、生構造体の `memcpy` を禁止し、固定幅リトルエンディアンの明示的 `BinaryWriter` / `BinaryReader` を用いる。文字列は全フィールド UTF-8（TSF 境界でのみ UTF-8 ↔ UTF-16 変換）。
-- **固定フレームヘッダ（24 bytes、現行 IPC v4）**:
-  - `magic (u32 = 0x5A4B4F4D 'MOKZ')` / `protocol_version (u16 = 4)` / `msg_type (u16)` / `flags (u32)` / `payload_size (u32, 上限 256 KiB)` / `request_id (u64)`
-  - 旧 `v1`〜`v3` や未来バージョンとの混在時は `HeaderError::VersionMismatch` でペイロード読取前に安全切断し、直接入力パススルーへフォールバックする。
+- **固定フレームヘッダ（24 bytes、現行 IPC v5）**:
+  - `magic (u32 = 0x5A4B4F4D 'MOKZ')` / `protocol_version (u16 = 5)` / `msg_type (u16)` / `flags (u32)` / `payload_size (u32, 上限 256 KiB)` / `request_id (u64)`
+  - 旧 `v1`〜`v4` や未来バージョンとの混在時は `HeaderError::VersionMismatch` でペイロード読取前に安全切断し、直接入力パススルーへフォールバックする。
 - **メッセージ種別**: `PING`/`PONG`, `CREATE_SESSION`, `DESTROY_SESSION`, `TEST_KEY_EVENT`, `KEY_EVENT`, `SELECT_CANDIDATE`, `COMMIT_ACTION`, `SESSION_STATE_RESP`, `SHUTDOWN_SERVER`。
-- **応答形式**: 状態ズレ防止のため毎回 `SessionSnapshot` の完全スナップショットを返却。IPC v4 では `CandidateList::gridCols`（グリッド表示列数、上限 `16`）・`SessionSnapshot::canUndoLastCommit`・`UndoCommitRequest`（`active` / `utf8Chars` / `utf16Units` / `expectedText`）を含む。
+- **応答形式**: 状態ズレ防止のため毎回 `SessionSnapshot` の完全スナップショットを返却。IPC v5 では未使用の `pendingRomaji` を削除し、`KeyCode::Convert` / `NonConvert`・`CandidateList::gridCols`（グリッド表示列数、上限 `16`）・`SessionSnapshot::canUndoLastCommit`・`UndoCommitRequest`（`active` / `utf8Chars` / `utf16Units` / `expectedText`）を含む。
 - **境界値**: `kMaxTextBytes = 64 KiB`、`kMaxClientNameBytes = 256 B`、`kMaxPreeditSegments = 256`、`kMaxCandidates = 1024`、`kMaxCandidatePageSize = 64`、`kMaxCandidateGridCols = 16`。
 - **Status**: `Ok` / `MalformedRequest` / `UnknownSession` / `SessionLimitExceeded` / `UnsupportedMessage` / `ServerShuttingDown` / `InternalError` / `ResponseTooLarge` / `PermissionDenied`。
 - **TSF 2 段階キー通知最適化**: DLL 側に最小ミラーフラグ（`has_composition`, `mode`, `candidate_visible`, `ime_open`, `canUndoLastCommit` 等）をキャッシュし、非対象キーは `OnTestKeyDown` で IPC なし即通過（`pfEaten = FALSE`）、対象キーのみ `OnKeyDown` で 1 往復 RPC。
@@ -267,19 +267,19 @@ ctest --preset win-x86-tsf-release -V
 #### 環境変数オーバーライドの役割整理
 | 環境変数 | 対象 | 役割 |
 | --- | --- | --- |
-| `MOKZ_CONFIG_PATH` | 共通（`mokz_config` / `mokz_server.exe` / `mokz` CLI） | `config.ini` の配置パスを最優先で上書き（テスト・診断用）。 |
+| `MOKZ_CONFIG_PATH` | 共通（`mokz_config` / `mokz_server.exe` / `mokz_settings.exe` / `mokz` CLI） | `config.ini` の配置パスを最優先で上書き（Windows で `--user-data-dir` 未指定時は `user_dict.tsv` も同ディレクトリへ統一）。 |
 | `MOKZ_DATA_DIR` | 共通（`mokz_server.exe` / Fcitx5 / IBus） | 辞書・モデルディレクトリの探索先を上書き（`mokz_server.exe` では `--data-dir` の次点）。 |
-| `MOKZ_USER_DATA_DIR` | Linux IBus 専用 | `ibus-engine-mokz` のユーザーデータディレクトリを上書き（Windows `mokz_server.exe` では `--user-data-dir` を使用）。 |
+| `MOKZ_USER_DATA_DIR` | Linux 共通（Fcitx5 / IBus / CLI） | ユーザーデータディレクトリを最優先で上書き（Windows `mokz_server.exe` では `--user-data-dir` を使用）。 |
 
 #### `mokz_server.exe` の主なコマンドラインオプションと通知領域トレイアイコン
 - オプション（[win_main.cpp](../frontends/windows/server/src/win_main.cpp)）: `--data-dir` / `--user-data-dir` / `--log-dir` / `--pipe-name` / `--idle-ttl-sec`（既定 `1800`）/ `--history-flush-sec`（既定 `5`）/ `--debug-log`
 - 通知領域トレイアイコン（[tray_icon.cpp](../frontends/windows/server/src/tray_icon.cpp)）:
   - ダブルクリック: 同一ディレクトリの `mokz_settings.exe` を起動。
   - 右クリックメニュー: 「設定...」「設定・辞書フォルダを開く」「user_dict.tsv を開く」（誤操作による IME 停止を防ぐため、サーバー終了項目は意図的に非配置）。
-- 設定 UI: 別プロセスの軽量 Win32 GUI `mokz_settings.exe`（TSF DLL 非同梱、スタートメニュー「Mokz 設定」・通知領域アイコン・直接起動対応）。互換・初回ウィザード用途として `configure.bat` / `configure.ps1` および `mokz.exe config` も同梱。
+- 設定 UI: 別プロセスの軽量 Win32 GUI `mokz_settings.exe`（TSF DLL 非同梱、スタートメニュー「Mokz 設定」・通知領域アイコン・直接起動対応。D&D 取り込み・`PreserveExistingParent` 契約の「辞書を書き出す…」導線を含む）。互換・初回ウィザード用途として `configure.bat` / `configure.ps1` および `mokz.exe config` も残置同梱。
 
 #### ユーザーデータディレクトリ（`%LOCALAPPDATA%\Mokz\`）内の主なファイル
-- `config.ini`（設定正本） / `user_dict.tsv`（手動ユーザー辞書） / `user_history.dat`・`user_history.dat.decay`（学習履歴）/ `logs\mokz_server.log`（JSON Lines ログ）
+- `config.ini`（設定正本） / `user_dict.tsv`（手動ユーザー辞書） / `history.bin`（学習履歴正本。旧 `user_history.dat`・`user_history.dat.decay` は初回移行読込互換のみ）/ `logs\mokz_server.log`（JSON Lines ログ）
 
 ### 4.2.1 `mokz_bench.exe` による計測
 

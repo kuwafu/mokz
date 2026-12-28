@@ -15,6 +15,7 @@
 #include "mokz/ipc/pipe_client.hpp"
 #include "mokz/tsf/edit_session_queue.hpp"
 #include "mokz/tsf/key_translator.hpp"
+#include "mokz/tsf/warmup_state.hpp"
 #include "tsf_compat.hpp"
 
 #include <array>
@@ -108,14 +109,44 @@ private:
 
     // IPC セッション管理・フェイルセーフ
     struct WarmupContext {
+        struct UniqueEvent {
+            HANDLE handle = nullptr;
+
+            UniqueEvent() noexcept = default;
+            explicit UniqueEvent(HANDLE h) noexcept : handle(h) {}
+            ~UniqueEvent() noexcept {
+                if (handle != nullptr) {
+                    ::CloseHandle(handle);
+                    handle = nullptr;
+                }
+            }
+
+            UniqueEvent(const UniqueEvent&) = delete;
+            UniqueEvent& operator=(const UniqueEvent&) = delete;
+
+            HANDLE get() const noexcept { return handle; }
+            void signal() const noexcept {
+                if (handle != nullptr) {
+                    (void)::SetEvent(handle);
+                }
+            }
+        };
+
         std::shared_ptr<ipc::PipeClient> client;
-        std::atomic<bool>                inFlight{false};
-        std::atomic<bool>                cancelled{false};
+        // 手動リセット Event: Deactivate() から待機・自動起動ポーリング・Overlapped I/O を即時中断する
+        UniqueEvent                      stopEvent{::CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+        WarmupLifecycle                  lifecycle;
+
+        bool cancel() noexcept {
+            stopEvent.signal();
+            return lifecycle.requestCancel();
+        }
     };
     static VOID CALLBACK warmupThreadpoolCallback(PTP_CALLBACK_INSTANCE instance, PVOID context) noexcept;
     void scheduleWarmup() noexcept;
     bool ensureRemoteSession(bool allowTimeoutRetry = false,
-                             bool* outUsedTimeoutRetry = nullptr) noexcept;
+                             bool* outUsedTimeoutRetry = nullptr,
+                             bool* outBusy = nullptr) noexcept;
     bool flushPendingServerImeOpenSync(bool allowTimeoutRetry = false,
                                        bool* outUsedTimeoutRetry = nullptr) noexcept;
     ipc::RpcResult<ipc::SessionStateResponse> sendTestKeyWithRecovery(const ipc::KeyEvent& ipcKey);

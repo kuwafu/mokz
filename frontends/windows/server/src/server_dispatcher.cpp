@@ -27,6 +27,8 @@ static_assert(static_cast<std::uint16_t>(ipc::KeyCode::F9) == static_cast<std::u
 static_assert(static_cast<std::uint16_t>(ipc::KeyCode::F10) == static_cast<std::uint16_t>(mokz::KeyCode::F10));
 static_assert(static_cast<std::uint16_t>(ipc::KeyCode::Home) == static_cast<std::uint16_t>(mokz::KeyCode::Home));
 static_assert(static_cast<std::uint16_t>(ipc::KeyCode::End) == static_cast<std::uint16_t>(mokz::KeyCode::End));
+static_assert(static_cast<std::uint16_t>(ipc::KeyCode::Convert) == static_cast<std::uint16_t>(mokz::KeyCode::Convert));
+static_assert(static_cast<std::uint16_t>(ipc::KeyCode::NonConvert) == static_cast<std::uint16_t>(mokz::KeyCode::NonConvert));
 
 static_assert(static_cast<std::uint8_t>(ipc::kModShift) == static_cast<std::uint8_t>(mokz::KeyMod_Shift));
 static_assert(static_cast<std::uint8_t>(ipc::kModCtrl) == static_cast<std::uint8_t>(mokz::KeyMod_Ctrl));

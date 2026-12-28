@@ -122,6 +122,39 @@ bool translateRawKeyToIpc(const LocalMirrorState& mirror,
             outKey = ipc::KeyEvent{ipc::KeyCode::PrintableAscii, ipc::kModCtrl, 'n'};
             return true;
         }
+        // #62: 変換中限定で Ctrl+H/M/G (BS/Enter/Cancel) および Ctrl+U/I/O/P/T (F6..F10) を転送
+        if (raw.vk == 'H' || raw.unicodeChar == 'h' || raw.unicodeChar == 'H') {
+            outKey = ipc::KeyEvent{ipc::KeyCode::PrintableAscii, ipc::kModCtrl, 'h'};
+            return true;
+        }
+        if (raw.vk == 'M' || raw.unicodeChar == 'm' || raw.unicodeChar == 'M') {
+            outKey = ipc::KeyEvent{ipc::KeyCode::PrintableAscii, ipc::kModCtrl, 'm'};
+            return true;
+        }
+        if (raw.vk == 'G' || raw.unicodeChar == 'g' || raw.unicodeChar == 'G') {
+            outKey = ipc::KeyEvent{ipc::KeyCode::PrintableAscii, ipc::kModCtrl, 'g'};
+            return true;
+        }
+        if (raw.vk == 'U' || raw.unicodeChar == 'u' || raw.unicodeChar == 'U') {
+            outKey = ipc::KeyEvent{ipc::KeyCode::PrintableAscii, ipc::kModCtrl, 'u'};
+            return true;
+        }
+        if (raw.vk == 'I' || raw.unicodeChar == 'i' || raw.unicodeChar == 'I') {
+            outKey = ipc::KeyEvent{ipc::KeyCode::PrintableAscii, ipc::kModCtrl, 'i'};
+            return true;
+        }
+        if (raw.vk == 'O' || raw.unicodeChar == 'o' || raw.unicodeChar == 'O') {
+            outKey = ipc::KeyEvent{ipc::KeyCode::PrintableAscii, ipc::kModCtrl, 'o'};
+            return true;
+        }
+        if (raw.vk == 'P' || raw.unicodeChar == 'p' || raw.unicodeChar == 'P') {
+            outKey = ipc::KeyEvent{ipc::KeyCode::PrintableAscii, ipc::kModCtrl, 'p'};
+            return true;
+        }
+        if (raw.vk == 'T' || raw.unicodeChar == 't' || raw.unicodeChar == 'T') {
+            outKey = ipc::KeyEvent{ipc::KeyCode::PrintableAscii, ipc::kModCtrl, 't'};
+            return true;
+        }
         switch (raw.vk) {
         case kVkReturn:
             outKey = ipc::KeyEvent{ipc::KeyCode::Enter, ipc::kModCtrl, 0};
@@ -203,6 +236,12 @@ bool translateRawKeyToIpc(const LocalMirrorState& mirror,
         return true;
     case kVkF10:
         outKey = ipc::KeyEvent{ipc::KeyCode::F10, mods, 0};
+        return true;
+    case kVkConvert:
+        outKey = ipc::KeyEvent{ipc::KeyCode::Convert, mods, 0};
+        return true;
+    case kVkNonConvert:
+        outKey = ipc::KeyEvent{ipc::KeyCode::NonConvert, mods, 0};
         return true;
     default:
         break;

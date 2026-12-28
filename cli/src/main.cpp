@@ -415,18 +415,13 @@ std::filesystem::path resolveDefaultUserDictPath() {
         overridePath && *overridePath) {
         return std::filesystem::path(overridePath);
     }
-    const std::filesystem::path cfgPath = mokz::resolveDefaultConfigPath();
-    if (cfgPath.empty()) return {};
-    return cfgPath.parent_path() / L"user_dict.tsv";
+    return mokz::resolveDefaultUserDictPath();
 #else
     if (const char* overridePath = std::getenv("MOKZ_USER_DICT_PATH");
         overridePath && *overridePath) {
         return std::filesystem::path(overridePath);
     }
-    if (const char* home = std::getenv("HOME"); home && *home) {
-        return std::filesystem::path(home) / ".local" / "share" / "fcitx5" / "mokz" / "user_dict.tsv";
-    }
-    return {};
+    return mokz::resolveDefaultUserDictPath();
 #endif
 }
 

@@ -243,4 +243,63 @@ MOKZ_TEST(Issue46And47_LinuxUndoSurroundingGuardAndIdleInvalidation) {
     std::filesystem::remove_all(tmpDir, ec);
 }
 
+// #60 (AUD-14): Linux Fcitx5 / IBus 共通 nextTabHeldState の固着防止遷移テスト
+MOKZ_TEST(Issue60_TabHeldStateTransitionGuards) {
+    using mokz::TabChordEventInfo;
+    using mokz::nextTabHeldState;
+
+    auto tabPress = [](bool blockingMod) {
+        return TabChordEventInfo{false, true, false, false, false, blockingMod};
+    };
+    auto tabRelease = []() {
+        return TabChordEventInfo{true, true, false, false, false, false};
+    };
+    auto shiftTabPress = []() {
+        return TabChordEventInfo{false, true, true, false, false, true};
+    };
+    auto digitPress = [](bool blockingMod) {
+        return TabChordEventInfo{false, false, false, false, true, blockingMod};
+    };
+    auto otherKeyPress = [](bool blockingMod = false) {
+        return TabChordEventInfo{false, false, false, false, false, blockingMod};
+    };
+    auto modPress = []() {
+        return TabChordEventInfo{false, false, false, true, false, false};
+    };
+
+    // 通常の Tab + 1..9 -> Tab 離上
+    bool held = false;
+    held = nextTabHeldState(held, tabPress(false));
+    EXPECT_TRUE(held);
+    held = nextTabHeldState(held, digitPress(false));
+    EXPECT_TRUE(held);
+    held = nextTabHeldState(held, modPress());
+    EXPECT_TRUE(held);
+    held = nextTabHeldState(held, tabRelease());
+    EXPECT_FALSE(held);
+
+    // Ctrl+Tab / Alt+Tab / Super+Tab / Shift+Tab (ISO_Left_Tab) では絶対に tabHeld が立たない
+    EXPECT_FALSE(nextTabHeldState(false, tabPress(true)));
+    EXPECT_FALSE(nextTabHeldState(true, tabPress(true)));
+    EXPECT_FALSE(nextTabHeldState(false, shiftTabPress()));
+    EXPECT_FALSE(nextTabHeldState(true, shiftTabPress()));
+
+    // Tab 離上イベントを取りこぼしても非 Tab・非数字キー ('a' / Space / Enter 等) や修飾付き数字で即解除
+    held = nextTabHeldState(false, tabPress(false));
+    EXPECT_TRUE(held);
+    held = nextTabHeldState(held, otherKeyPress(false));
+    EXPECT_FALSE(held);
+
+    held = nextTabHeldState(false, tabPress(false));
+    EXPECT_TRUE(held);
+    held = nextTabHeldState(held, digitPress(true)); // Ctrl+1 等
+    EXPECT_FALSE(held);
+
+    // 別キーの離上では既存の tabHeld を誤解除しない
+    held = nextTabHeldState(false, tabPress(false));
+    EXPECT_TRUE(held);
+    held = nextTabHeldState(held, TabChordEventInfo{true, false, false, false, true, false});
+    EXPECT_TRUE(held);
+}
+
 MOKZ_TEST_MAIN()

@@ -145,7 +145,7 @@
   <path d="M 718 508 L 718 534 L 460 534" fill="none" stroke="#d29922" stroke-width="1.3" stroke-dasharray="4 3"/>
 
   <rect x="112" y="544" width="696" height="38" rx="8" fill="#0d1117" stroke="#2ea043" stroke-opacity="0.75" stroke-width="1.2"/>
-  <text x="460" y="567" text-anchor="middle" fill="#c9d1d9" font-size="11" class="sans">統一対数オッズ再計算: <tspan fill="#79c0ff" class="mono">S = S_base + Δ_user</tspan> (user_dict.g*.bin・Recall 注入済) <tspan fill="#79c0ff" class="mono">+ Δ_hist</tspan> (history.bin)</text>
+  <text x="460" y="567" text-anchor="middle" fill="#c9d1d9" font-size="11" class="sans">統一対数オッズ再計算: <tspan fill="#79c0ff" class="mono">S = S_base + Δ_user</tspan> (user_dict.tsv / UserDictSnapshot・Recall 注入済) <tspan fill="#79c0ff" class="mono">+ Δ_hist</tspan> (history.bin)</text>
 
   <line x1="460" y1="582" x2="460" y2="600" stroke="#3fb950" stroke-width="1.6" marker-end="url(#arrowGreen)"/>
   <rect x="240" y="602" width="440" height="42" rx="21" fill="url(#outputGrad)" stroke="#3fb950" stroke-width="1.5" filter="url(#glowGreen)"/>

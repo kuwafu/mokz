@@ -25,7 +25,9 @@ enum class KeyCode : uint16_t {
     F9,
     F10,
     Home,
-    End
+    End,
+    Convert,    // JIS 変換キー
+    NonConvert  // JIS 無変換キー
 };
 
 enum KeyModifier : uint8_t {
@@ -66,5 +68,34 @@ struct KeyEvent {
         }
     }
 };
+
+// Linux フロントエンド（Fcitx5 / IBus）共通の Tab 押下状態遷移ヘルパー（AUD-14 固着対策）
+struct TabChordEventInfo {
+    bool isRelease           = false;
+    bool isTabPressOrRelease = false; // Tab / KP_Tab / ISO_Left_Tab
+    bool isShiftTab          = false; // ISO_Left_Tab
+    bool isPureModifier      = false;
+    bool isDigit1To9         = false; // '1'..'9' または KP_1..KP_9
+    bool hasBlockingModifier = false; // Shift / Ctrl / Alt / Super / Hyper / Meta
+};
+
+constexpr bool nextTabHeldState(bool currentTabHeld, const TabChordEventInfo& info) noexcept {
+    if (info.isRelease) {
+        return info.isTabPressOrRelease ? false : currentTabHeld;
+    }
+    if (info.isShiftTab) {
+        return false;
+    }
+    if (info.isTabPressOrRelease) {
+        return !info.hasBlockingModifier;
+    }
+    if (info.isPureModifier) {
+        return currentTabHeld;
+    }
+    if (currentTabHeld && info.isDigit1To9 && !info.hasBlockingModifier) {
+        return true;
+    }
+    return false;
+}
 
 } // namespace mokz

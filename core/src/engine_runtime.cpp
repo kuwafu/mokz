@@ -174,6 +174,7 @@ EngineRuntime::ConfigReloadResult EngineRuntime::reloadConfigAndUserDictIfChange
         configuredConfigPath_.empty() ? resolveDefaultConfigPath() : configuredConfigPath_;
     const FileStamp cfgStamp = probeFileStamp(cfgTarget);
     const bool prevUserDict  = config_.userDict;
+    const bool prevLearning  = config_.learning;
 
     if (cfgStamp.valid && cfgStamp != lastConfigStamp_) {
         ConfigLoadResult loaded = loadConfigFile(cfgTarget);
@@ -188,6 +189,12 @@ EngineRuntime::ConfigReloadResult EngineRuntime::reloadConfigAndUserDictIfChange
             userDictRescoreEnabled_.store(config_.userDictRescore, std::memory_order_release);
             learningRescoreEnabled_.store(config_.learningRescore, std::memory_order_release);
             history_.setLearningEnabled(config_.learning);
+            if (!prevLearning && config_.learning) {
+                auto histWarnings = history_.lastLoadWarnings();
+                res.warnings.insert(res.warnings.end(),
+                                    std::make_move_iterator(histWarnings.begin()),
+                                    std::make_move_iterator(histWarnings.end()));
+            }
 
             if (!config_.userDict) {
                 userDict_.setEnabledNoLoad(false);

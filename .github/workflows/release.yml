@@ -394,9 +394,9 @@ jobs:
 
           ---
 
-          ### IPC v4・キーバインド変更の注意書き
+          ### IPC v5・キーバインド変更の注意書き
 
-          - **Windows Named Pipe IPC v4**: 候補グリッド列数（`CandidateList::gridCols`）と確定取消 Undo 要求（`UndoCommitRequest` / `canUndoLastCommit`）を追加した **IPC v4** を使用します。旧バージョン（IPC v1〜v3）から更新した際は、起動中アプリへ新 DLL を反映するため**アプリの再起動または再サインインが必須**です（混在時は `version_mismatch` で安全切断されます）。
+          - **Windows Named Pipe IPC v5**: 未使用の `SessionSnapshot::pendingRomaji` を削除し、JIS `Convert` / `NonConvert` キーコードを追加した **IPC v5** を使用します（候補グリッド列数 `gridCols`・確定取消 `UndoCommitRequest` / `canUndoLastCommit` を維持）。**IPC v4 → v5 は非互換のため、更新時は起動中アプリの再起動または再サインインが必須です**（旧バージョンとの混在時は `version_mismatch` で安全切断されます）。
           - **確定取消 Undo（`Ctrl+BackSpace`）**: `mozc` / `msime` 共通で `IDLE` かつ直前確定が有効なときのみ `Ctrl+BackSpace` で直前確定をテキスト復元し、`recordUndo()` で負のフィードバックを記録します（周囲テキストの完全一致・非読み取り専用・選択なしを確認して安全削除。別入力 / フォーカス喪失 / リセットで無効化）。
           - **`commit_on_segment_move = true`（`config.ini`）**: `β` および `γ`（1 列時）で左文節を確定しつつ次文節へ移動し、複数列グリッド表示中（`gridCols >= 2`）は離脱までグリッド内列移動を継続します。
           - **履歴削除キー**: 旧 `Shift+BackSpace` / `Shift+Delete` から、**`γ` / `η` 限定の `Ctrl+D` / `Ctrl+Delete`** へ変更しています（`learning = false` 時は no-op）。

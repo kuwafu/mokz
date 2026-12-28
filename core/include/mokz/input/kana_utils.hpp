@@ -402,9 +402,17 @@ public:
             {"みゃ","mya"},{"みゅ","myu"},{"みょ","myo"},
             {"りゃ","rya"},{"りゅ","ryu"},{"りょ","ryo"},
             {"ふぁ","fa"}, {"ふぃ","fi"}, {"ふぇ","fe"}, {"ふぉ","fo"},
-            {"てぃ","thi"},{"でぃ","dhi"},{"とぅ","twu"},{"どぅ","dwu"},
-            {"うぃ","wi"}, {"うぇ","we"},
-            {"あ","a"},{"い","i"},{"う","u"},{"え","e"},{"お","o"},
+            {"ゔぁ","va"}, {"ゔぃ","vi"}, {"ゔぇ","ve"}, {"ゔぉ","vo"},
+            {"ゔゃ","vya"},{"ゔゅ","vyu"},{"ゔょ","vyo"},
+            {"くぁ","qa"}, {"くぃ","qi"}, {"くぇ","qe"}, {"くぉ","qo"},
+            {"ぐぁ","gwa"},{"ぐぃ","gwi"},{"ぐぇ","gwe"},{"ぐぉ","gwo"},
+            {"つぁ","tsa"},{"つぃ","tsi"},{"つぇ","tse"},{"つぉ","tso"},
+            {"てゃ","tha"},{"てぃ","thi"},{"てゅ","thu"},{"てぇ","the"},{"てょ","tho"},
+            {"でゃ","dha"},{"でぃ","dhi"},{"でゅ","dhu"},{"でぇ","dhe"},{"でょ","dho"},
+            {"とぅ","twu"},{"どぅ","dwu"},
+            {"うぁ","wha"},{"うぃ","wi"}, {"うぇ","we"}, {"うぉ","who"},
+            {"いぇ","ye"},
+            {"あ","a"},{"い","i"},{"う","u"},{"え","e"},{"お","o"},{"ゔ","vu"},
             {"か","ka"},{"き","ki"},{"く","ku"},{"け","ke"},{"こ","ko"},
             {"が","ga"},{"ぎ","gi"},{"ぐ","gu"},{"げ","ge"},{"ご","go"},
             {"さ","sa"},{"し","shi"},{"す","su"},{"せ","se"},{"そ","so"},
@@ -420,7 +428,7 @@ public:
             {"ら","ra"},{"り","ri"},{"る","ru"},{"れ","re"},{"ろ","ro"},
             {"わ","wa"},{"を","wo"},{"ん","n"},
             {"ぁ","xa"},{"ぃ","xi"},{"ぅ","xu"},{"ぇ","xe"},{"ぉ","xo"},
-            {"ゃ","xya"},{"ゅ","xyu"},{"ょ","xyo"},{"ゎ","xwa"},
+            {"ゃ","xya"},{"ゅ","xyu"},{"ょ","xyo"},{"ゎ","xwa"},{"ヵ","xka"},{"ヶ","xke"},
             {"ー","-"},{"、",","},{"。","."},{"・","/"},{"「","["},{"」","]"}
         };
 
@@ -634,29 +642,65 @@ public:
         return out;
     }
 
-    static std::string applyFnConversion(const std::string& hira, const std::string& rawAscii, FnKey fn) {
+    // F9/F10 連打サイクル用モード:
+    // - F9:  0=全角小 (Lower), 1=全角大 (Upper), 2=全角先頭大 (Title)
+    // - F10: 0=生文字列 (Raw), 1=半角大 (Upper), 2=半角先頭大 (Title)
+    enum class AlphaCaseCycle : uint8_t {
+        Default = 0,
+        Upper   = 1,
+        Title   = 2,
+    };
+
+    static std::string applyFnConversion(const std::string& hira,
+                                         const std::string& rawAscii,
+                                         FnKey fn,
+                                         AlphaCaseCycle caseMode = AlphaCaseCycle::Default) {
         if (fn == FnKey::F6) return hira;
-        if (fn == FnKey::F10) return rawAscii.empty() ? hira : rawAscii;
         if (fn == FnKey::F8) return toHalfWidthKana(hira);
-        if (fn == FnKey::F9) {
+        if (fn == FnKey::F7) return toFullWidthKatakana(hira);
+        if (fn == FnKey::F9 || fn == FnKey::F10) {
             const std::string& in = rawAscii.empty() ? hira : rawAscii;
+            const bool fullWidth  = (fn == FnKey::F9);
             std::string out;
+            out.reserve(fullWidth ? in.size() * 3u : in.size());
             size_t pos = 0;
+            bool wordStart = true;
 
             while (pos < in.size()) {
-                const uint32_t cp = decodeUtf8(in, pos);
-                if (cp == 0x20) {
-                    appendUtf8(out, 0x3000);
-                } else if (cp >= 0x21 && cp <= 0x7E) {
-                    appendUtf8(out, cp + 0xFEE0);
+                uint32_t cp = decodeUtf8(in, pos);
+                if (cp >= 'A' && cp <= 'Z') {
+                    if (caseMode == AlphaCaseCycle::Default) {
+                        if (fullWidth) cp = static_cast<uint32_t>(cp - 'A' + 'a');
+                    } else if (caseMode == AlphaCaseCycle::Title) {
+                        if (!wordStart) cp = static_cast<uint32_t>(cp - 'A' + 'a');
+                    }
+                    wordStart = false;
+                } else if (cp >= 'a' && cp <= 'z') {
+                    if (caseMode == AlphaCaseCycle::Upper) {
+                        cp = static_cast<uint32_t>(cp - 'a' + 'A');
+                    } else if (caseMode == AlphaCaseCycle::Title && wordStart) {
+                        cp = static_cast<uint32_t>(cp - 'a' + 'A');
+                    }
+                    wordStart = false;
+                } else if (cp >= '0' && cp <= '9') {
+                    wordStart = false;
+                } else {
+                    wordStart = true;
+                }
+
+                if (fullWidth) {
+                    if (cp == 0x20u) {
+                        appendUtf8(out, 0x3000u);
+                    } else if (cp >= 0x21u && cp <= 0x7Eu) {
+                        appendUtf8(out, cp + 0xFEE0u);
+                    } else {
+                        appendUtf8(out, cp);
+                    }
                 } else {
                     appendUtf8(out, cp);
                 }
             }
             return out;
-        }
-        if (fn == FnKey::F7) {
-            return toFullWidthKatakana(hira);
         }
         return hira;
     }

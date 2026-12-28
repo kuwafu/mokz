@@ -155,7 +155,7 @@ int main(int argc, char* argv[]) {
                 "ja",
                 "MIT",
                 "Mokz Contributors",
-                "input-keyboard",
+                "mokz",
                 "default");
             if (desc) {
                 ibus_component_add_engine(component, desc);

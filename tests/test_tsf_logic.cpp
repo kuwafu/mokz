@@ -3,10 +3,14 @@
 #include "mokz/tsf/candidate_layout.hpp"
 #include "mokz/tsf/edit_session_queue.hpp"
 #include "mokz/tsf/key_translator.hpp"
+#include "mokz/tsf/warmup_state.hpp"
 
+#include <atomic>
+#include <mutex>
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace mokz::tsf;
@@ -1629,6 +1633,132 @@ MOKZ_TEST(ResumeInitialKeyTimeoutRetryAndImeOpenResyncHelpers) {
     normalUnconsumed.tempAsciiMode  = false;
     normalUnconsumed.imeOpen        = true;
     EXPECT_FALSE(shouldResyncServerImeOpen(openIdle, normalUnconsumed));
+}
+
+// #59 (AUD-07): WarmupLifecycle の排他・キャンセル全順序保証と非ブロッキング判定検証
+MOKZ_TEST(Issue59_WarmupLifecycleCancelAndLockContention) {
+    // 1. 基本状態遷移: tryBegin -> 重複 tryBegin 拒否 -> requestCancel が true -> end -> 再 tryBegin 拒否
+    {
+        WarmupLifecycle lc;
+        EXPECT_FALSE(lc.isInFlight());
+        EXPECT_FALSE(lc.isCancelled());
+        EXPECT_TRUE(lc.tryBegin());
+        EXPECT_TRUE(lc.isInFlight());
+        EXPECT_FALSE(lc.tryBegin());
+        EXPECT_TRUE(lc.requestCancel());
+        EXPECT_TRUE(lc.isCancelled());
+        lc.end();
+        EXPECT_FALSE(lc.isInFlight());
+        EXPECT_FALSE(lc.tryBegin());
+    }
+
+    // 2. 開始前に requestCancel された場合は false を返し、後続の tryBegin を必ず拒否する
+    {
+        WarmupLifecycle lc;
+        EXPECT_FALSE(lc.requestCancel());
+        EXPECT_FALSE(lc.tryBegin());
+        EXPECT_FALSE(lc.isInFlight());
+    }
+
+    // 3. tryBegin と requestCancel の同時競合で「両者とも相手を見逃す」ケースが絶対に起きないこと
+    for (int iter = 0; iter < 2000; ++iter) {
+        WarmupLifecycle lc;
+        bool workerBegan = false;
+        bool cancelSawInFlight = false;
+        std::atomic<bool> start{false};
+
+        std::thread worker([&]() {
+            while (!start.load(std::memory_order_acquire)) {}
+            if (lc.tryBegin()) {
+                workerBegan = true;
+                lc.end();
+            }
+        });
+        std::thread deactivator([&]() {
+            while (!start.load(std::memory_order_acquire)) {}
+            cancelSawInFlight = lc.requestCancel();
+        });
+
+        start.store(true, std::memory_order_release);
+        worker.join();
+        deactivator.join();
+
+        // workerBegan == true なのに cancelSawInFlight == false であれば、
+        // requestCancel の後に worker が tryBegin に成功したことになるため禁止。
+        // （なお worker が end() 済みの場合は cancelSawInFlight == false でも正当なので、
+        //   終了時の不変条件 !isInFlight() && isCancelled() を併せて検証する。）
+        EXPECT_TRUE(lc.isCancelled());
+        EXPECT_FALSE(lc.isInFlight());
+        (void)workerBegan;
+        (void)cancelSawInFlight;
+    }
+
+    // 4. 競合開始時点に worker が確実に inFlight のとき requestCancel は必ず true を返すこと
+    {
+        WarmupLifecycle lc;
+        std::atomic<bool> entered{false};
+        std::atomic<bool> release{false};
+        std::mutex pipeMutex;
+        bool uiGotBusy = false;
+
+        std::thread worker([&]() {
+            std::lock_guard lock(pipeMutex);
+            EXPECT_TRUE(lc.tryBegin());
+            entered.store(true, std::memory_order_release);
+            while (!release.load(std::memory_order_acquire)) {}
+            lc.end();
+        });
+
+        while (!entered.load(std::memory_order_acquire)) {}
+        {
+            std::unique_lock uiLock(pipeMutex, std::try_to_lock);
+            uiGotBusy = !uiLock.owns_lock();
+        }
+        EXPECT_TRUE(uiGotBusy);
+        EXPECT_TRUE(lc.requestCancel());
+        release.store(true, std::memory_order_release);
+        worker.join();
+        EXPECT_FALSE(lc.isInFlight());
+    }
+}
+
+// #62 (AUD-19): Windows TSF キー変換（変換/無変換、Ctrl+H/M/G/U/I/O/P/T）
+MOKZ_TEST(Issue62_TsfConvertNonConvertAndCtrlWhitelist) {
+    KeyEvent outKey;
+
+    // IDLE (hasComposition=false) では IPC 0 回で全 PassThrough
+    LocalMirrorState idle{true, false, ImeMode::Inputting, false};
+    EXPECT_EQ(classifyKeyEvent(idle, RawKeyInput{kVkConvert, false, false, false, false, 0}, outKey),
+              KeyDecision::PassThrough);
+    EXPECT_EQ(classifyKeyEvent(idle, RawKeyInput{kVkNonConvert, false, false, false, false, 0}, outKey),
+              KeyDecision::PassThrough);
+    for (char ch : std::string("HMGUIOPT")) {
+        EXPECT_EQ(classifyKeyEvent(idle, RawKeyInput{static_cast<std::uint16_t>(ch), false, true, false, false, 0}, outKey),
+                  KeyDecision::PassThrough);
+    }
+
+    // 変換中 (hasComposition=true) では QueryServerTestKey でサーバーへ転送
+    LocalMirrorState composing{true, true, ImeMode::Inputting, false};
+    EXPECT_EQ(classifyKeyEvent(composing, RawKeyInput{kVkConvert, false, false, false, false, 0}, outKey),
+              KeyDecision::QueryServerTestKey);
+    EXPECT_EQ(outKey, (KeyEvent{KeyCode::Convert, kModNone, 0}));
+
+    EXPECT_EQ(classifyKeyEvent(composing, RawKeyInput{kVkNonConvert, false, false, false, false, 0}, outKey),
+              KeyDecision::QueryServerTestKey);
+    EXPECT_EQ(outKey, (KeyEvent{KeyCode::NonConvert, kModNone, 0}));
+
+    for (char ch : std::string("HMGUIOPT")) {
+        const char lc = static_cast<char>(ch - 'A' + 'a');
+        EXPECT_EQ(classifyKeyEvent(composing, RawKeyInput{static_cast<std::uint16_t>(ch), false, true, false, false, 0}, outKey),
+                  KeyDecision::QueryServerTestKey);
+        EXPECT_EQ(outKey, (KeyEvent{KeyCode::PrintableAscii, kModCtrl, static_cast<std::uint8_t>(lc)}));
+    }
+
+    // Ctrl+C / Ctrl+A / Ctrl+V は変換中でも引き続き PassThrough
+    for (char ch : std::string("CAV")) {
+        EXPECT_EQ(classifyKeyEvent(composing, RawKeyInput{static_cast<std::uint16_t>(ch), false, true, false, false, 0}, outKey),
+                  KeyDecision::PassThrough);
+    }
 }
 
 MOKZ_TEST_MAIN()

@@ -64,6 +64,7 @@ inline constexpr auto buildSortedRomajiTable() noexcept {
         // 小書き文字
         {"xa", "ぁ"}, {"xi", "ぃ"}, {"xu", "ぅ"}, {"xe", "ぇ"}, {"xo", "ぉ"},
         {"la", "ぁ"}, {"li", "ぃ"}, {"lu", "ぅ"}, {"le", "ぇ"}, {"lo", "ぉ"},
+        {"xka", "ヵ"}, {"lka", "ヵ"}, {"xke", "ヶ"}, {"lke", "ヶ"},
         {"xtsu", "っ"}, {"ltsu", "っ"}, {"xtu", "っ"}, {"ltu", "っ"},
         {"xya", "ゃ"}, {"xyu", "ゅ"}, {"xyo", "ょ"},
         {"lya", "ゃ"}, {"lyu", "ゅ"}, {"lyo", "ょ"},
@@ -71,6 +72,7 @@ inline constexpr auto buildSortedRomajiTable() noexcept {
         {"n'", "ん"},
 
         // 標準拡張
+        {"ye", "いぇ"},
         {"jya", "じゃ"}, {"jyi", "じぃ"}, {"jyu", "じゅ"}, {"jye", "じぇ"}, {"jyo", "じょ"},
         {"tsa", "つぁ"}, {"tsi", "つぃ"}, {"tse", "つぇ"}, {"tso", "つぉ"},
         {"fya", "ふゃ"}, {"fyu", "ふゅ"}, {"fyo", "ふょ"},
@@ -116,6 +118,36 @@ inline constexpr bool isStrictlySortedRomajiTable(const std::array<RomajiEntry, 
 inline constexpr auto kRomajiTable = buildSortedRomajiTable();
 static_assert(isStrictlySortedRomajiTable(kRomajiTable),
               "kRomajiTable must be strictly sorted with no empty or duplicate entries");
+
+// mozc プロファイル専用の代表 z 記号（msime では暴発防止のため無効化する）
+inline constexpr auto buildSortedMozcZSymbolTable() noexcept {
+    auto entries = std::to_array<RomajiEntry>({
+        {"z-", "〜"},
+        {"z,", "‥"},
+        {"z.", "…"},
+        {"z/", "・"},
+        {"z[", "『"},
+        {"z]", "』"},
+        {"zh", "←"},
+        {"zj", "↓"},
+        {"zk", "↑"},
+        {"zl", "→"},
+    });
+    for (size_t i = 1; i < entries.size(); ++i) {
+        const RomajiEntry key = entries[i];
+        size_t j = i;
+        while (j > 0 && key.romaji < entries[j - 1].romaji) {
+            entries[j] = entries[j - 1];
+            --j;
+        }
+        entries[j] = key;
+    }
+    return entries;
+}
+
+inline constexpr auto kMozcZSymbolTable = buildSortedMozcZSymbolTable();
+static_assert(isStrictlySortedRomajiTable(kMozcZSymbolTable),
+              "kMozcZSymbolTable must be strictly sorted with no empty or duplicate entries");
 
 } // namespace detail
 
@@ -270,7 +302,7 @@ public:
         // 末尾側サフィックスが有効なローマ字プレフィックスであり、かつどのサフィックスも
         // まだかな確定（完全一致・促音・撥音）できない間は pending_ に保持する。
         while (!pending_.empty()) {
-            const std::string_view exact = lookupExactFixed(pending_);
+            const std::string_view exact = lookupExactFixed(pending_, mozcZSymbolsEnabled_);
             if (!exact.empty()) {
                 units.push_back({std::string(exact), pendingRaw_, false});
                 pending_.clear();
@@ -298,7 +330,7 @@ public:
                 continue;
             }
 
-            if (isStrictPrefixFixed(pending_)) {
+            if (isStrictPrefixFixed(pending_, mozcZSymbolsEnabled_)) {
                 break;
             }
 
@@ -306,13 +338,13 @@ public:
             bool hasPrefixSuffix     = false;
             for (size_t i = 1; i < pending_.size(); ++i) {
                 const std::string_view sub(pending_.data() + i, pending_.size() - i);
-                if (!lookupExactFixed(sub).empty() ||
+                if (!lookupExactFixed(sub, mozcZSymbolsEnabled_).empty() ||
                     isDoubleConsonantAt(sub) ||
                     isNBeforeNonVowelAt(sub)) {
                     hasResolvableSuffix = true;
                     break;
                 }
-                if (isStrictPrefixFixed(sub)) {
+                if (isStrictPrefixFixed(sub, mozcZSymbolsEnabled_)) {
                     hasPrefixSuffix = true;
                 }
             }
@@ -386,8 +418,15 @@ public:
         return res;
     }
 
+    void setMozcZSymbolsEnabled(bool enabled) noexcept {
+        mozcZSymbolsEnabled_ = enabled;
+    }
+    bool mozcZSymbolsEnabled() const noexcept {
+        return mozcZSymbolsEnabled_;
+    }
+
     bool isValidPendingPrefix(std::string_view s) const noexcept {
-        return isStrictPrefixFixed(s);
+        return isStrictPrefixFixed(s, mozcZSymbolsEnabled_);
     }
 
     void setPending(std::string_view s) {
@@ -501,28 +540,47 @@ private:
         return lo;
     }
 
-    static constexpr std::string_view lookupExactFixed(std::string_view sv) noexcept {
+    static constexpr std::string_view lookupExactFixed(std::string_view sv,
+                                                       bool enableMozcZ = false) noexcept {
         if (sv.empty()) return {};
         const size_t idx = lowerBoundIndex(sv);
         if (idx < detail::kRomajiTable.size() && detail::kRomajiTable[idx].romaji == sv) {
             return detail::kRomajiTable[idx].kana;
         }
+        if (enableMozcZ) {
+            for (const auto& e : detail::kMozcZSymbolTable) {
+                if (e.romaji == sv) return e.kana;
+            }
+        }
         return {};
     }
 
-    static constexpr bool isStrictPrefixFixed(std::string_view sv) noexcept {
+    static constexpr bool isStrictPrefixFixed(std::string_view sv,
+                                              bool enableMozcZ = false) noexcept {
         if (sv.empty()) return false;
         size_t idx = lowerBoundIndex(sv);
         if (idx < detail::kRomajiTable.size() && detail::kRomajiTable[idx].romaji == sv) {
             ++idx;
         }
-        return idx < detail::kRomajiTable.size() &&
-               detail::kRomajiTable[idx].romaji.size() > sv.size() &&
-               detail::kRomajiTable[idx].romaji.compare(0, sv.size(), sv) == 0;
+        if (idx < detail::kRomajiTable.size() &&
+            detail::kRomajiTable[idx].romaji.size() > sv.size() &&
+            detail::kRomajiTable[idx].romaji.compare(0, sv.size(), sv) == 0) {
+            return true;
+        }
+        if (enableMozcZ) {
+            for (const auto& e : detail::kMozcZSymbolTable) {
+                if (e.romaji.size() > sv.size() &&
+                    e.romaji.compare(0, sv.size(), sv) == 0) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     std::string pending_;
     std::string pendingRaw_;
+    bool        mozcZSymbolsEnabled_ = false;
 
     static constexpr bool isDoubleConsonantAt(std::string_view s) noexcept {
         return s.size() >= 2 && s[0] == s[1] &&

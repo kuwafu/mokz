@@ -62,6 +62,7 @@ constexpr int kIdChkUserDictRescore = 1012;
 constexpr int kIdChkLearningRescore = 1013;
 constexpr int kIdBtnImportDict      = 1014;
 constexpr int kIdLblVersion         = 1015;
+constexpr int kIdBtnExportDict      = 1016;
 constexpr int kIdBtnSave            = IDOK;
 constexpr int kIdBtnCancel          = IDCANCEL;
 
@@ -71,7 +72,7 @@ constexpr int  kIdImportBtnClose      = IDCANCEL;
 constexpr UINT kMsgImportDeferredDrop = WM_APP + 1;
 
 constexpr int kBaseClientW   = 468;
-constexpr int kBaseClientH   = 354;
+constexpr int kBaseClientH   = 390;
 constexpr int kImportClientW = 396;
 constexpr int kImportClientH = 264;
 
@@ -185,6 +186,7 @@ struct SettingsState {
     HWND btnOpenDir    = nullptr;
     HWND btnOpenDict   = nullptr;
     HWND btnImportDict = nullptr;
+    HWND btnExportDict = nullptr;
     HWND lblHint       = nullptr;
     HWND lblVersion    = nullptr;
     HWND lblWarning  = nullptr;
@@ -250,17 +252,18 @@ void layoutControls(SettingsState& st) noexcept {
     moveChild(st.chkLearning,        34, 166, 400,  24, d);
     moveChild(st.chkLearningRescore, 54, 190, 380,  22, d);
 
-    moveChild(st.btnOpenDir,    16, 234, 156,  30, d);
-    moveChild(st.btnOpenDict,  178, 234, 130,  30, d);
-    moveChild(st.btnImportDict, 314, 234, 138,  30, d);
+    moveChild(st.btnOpenDir,    16, 234, 214,  30, d);
+    moveChild(st.btnOpenDict,  238, 234, 214,  30, d);
+    moveChild(st.btnImportDict, 16, 270, 214,  30, d);
+    moveChild(st.btnExportDict,238, 270, 214,  30, d);
 
-    moveChild(st.lblHint,     16, 272, 344,  20, d);
-    moveChild(st.lblVersion, 364, 272,  88,  20, d);
-    moveChild(st.lblWarning,  16, 290, 436,  18, d);
+    moveChild(st.lblHint,     16, 308, 344,  20, d);
+    moveChild(st.lblVersion, 364, 308,  88,  20, d);
+    moveChild(st.lblWarning,  16, 326, 436,  18, d);
 
-    moveChild(st.btnDefaults, 16, 312, 108,  28, d);
-    moveChild(st.btnSave,    232, 312, 120,  28, d);
-    moveChild(st.btnCancel,  360, 312,  92,  28, d);
+    moveChild(st.btnDefaults, 16, 348, 108,  28, d);
+    moveChild(st.btnSave,    232, 348, 120,  28, d);
+    moveChild(st.btnCancel,  360, 348,  92,  28, d);
 }
 
 void calcOuterWindowSize(HWND hwnd, int dpi, int& outW, int& outH) noexcept {
@@ -690,6 +693,50 @@ void promptAndImportUserDict(HWND hwnd,
     }
     const std::vector<std::filesystem::path> paths{std::filesystem::path(fileBuf.data())};
     importUserDictFiles(hwnd, st, paths, outSummary);
+}
+
+void promptAndExportUserDict(HWND hwnd, const SettingsState& st) {
+    constexpr wchar_t kDefaultExportName[] = L"user_dict.tsv";
+    std::vector<wchar_t> fileBuf(4096u, L'\0');
+    std::copy_n(kDefaultExportName,
+                sizeof(kDefaultExportName) / sizeof(wchar_t),
+                fileBuf.data());
+
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize  = sizeof(ofn);
+    ofn.hwndOwner    = hwnd;
+    ofn.lpstrFilter  = L"TSV ファイル (*.tsv)\0*.tsv\0すべてのファイル (*.*)\0*.*\0\0";
+    ofn.nFilterIndex = 1;
+    ofn.lpstrDefExt  = L"tsv";
+    ofn.lpstrFile    = fileBuf.data();
+    ofn.nMaxFile     = static_cast<DWORD>(fileBuf.size());
+    ofn.lpstrTitle   = L"ユーザー辞書を書き出す";
+    ofn.Flags        = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_NOREADONLYRETURN;
+
+    if (::GetSaveFileNameW(&ofn) == FALSE) {
+        const DWORD dlgErr = ::CommDlgExtendedError();
+        if (dlgErr != 0u) {
+            std::wstring msg = L"保存ダイアログを開けませんでした。\nCommDlg error: " +
+                               std::to_wstring(dlgErr);
+            ::MessageBoxW(hwnd, msg.c_str(), kAppTitle, MB_OK | MB_ICONWARNING);
+        }
+        return;
+    }
+
+    const std::filesystem::path destPath(fileBuf.data());
+    // 親ディレクトリの DACL / 権限を変更しない PreserveExistingParent 契約を含む
+    // 既存の exportUserDictFile() をそのまま呼び出す（独自書込は行わない）。
+    const mokz::UserDictExportResult res = mokz::exportUserDictFile(st.userDictPath, destPath);
+    if (!res.ok) {
+        std::wstring msg = L"ユーザー辞書の書き出しに失敗しました。\n";
+        msg += utf8ToWide(res.errorReason);
+        ::MessageBoxW(hwnd, msg.c_str(), kAppTitle, MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    std::wstring msg = L"エクスポート完了: " + std::to_wstring(res.entryCount) + L" 件\n";
+    msg += destPath.wstring();
+    ::MessageBoxW(hwnd, msg.c_str(), kAppTitle, MB_OK | MB_ICONINFORMATION);
 }
 
 std::vector<std::filesystem::path> extractPathsFromHdrop(HDROP hDrop) {
@@ -1258,6 +1305,9 @@ bool createAllControls(HWND hwnd, SettingsState& st, HINSTANCE hInst) noexcept {
     st.btnImportDict = createCtrl(
         hwnd, L"BUTTON", L"ユーザー辞書を取り込む",
         BS_PUSHBUTTON | WS_TABSTOP, kIdBtnImportDict, hInst);
+    st.btnExportDict = createCtrl(
+        hwnd, L"BUTTON", L"辞書を書き出す…",
+        BS_PUSHBUTTON | WS_TABSTOP, kIdBtnExportDict, hInst);
 
     st.lblHint = createCtrl(
         hwnd, L"STATIC", L"設定は再インストール不要で自動反映されます。",
@@ -1284,7 +1334,7 @@ bool createAllControls(HWND hwnd, SettingsState& st, HINSTANCE hInst) noexcept {
            st.chkUserDictRescore != nullptr && st.chkLearning != nullptr &&
            st.chkLearningRescore != nullptr &&
            st.btnOpenDir != nullptr && st.btnOpenDict != nullptr &&
-           st.btnImportDict != nullptr &&
+           st.btnImportDict != nullptr && st.btnExportDict != nullptr &&
            st.lblHint != nullptr && st.lblVersion != nullptr && st.lblWarning != nullptr &&
            st.btnDefaults != nullptr && st.btnSave != nullptr && st.btnCancel != nullptr;
 }
@@ -1376,6 +1426,9 @@ LRESULT CALLBACK settingsWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             return 0;
         case kIdBtnImportDict:
             showDictImportDialog(hwnd, *st);
+            return 0;
+        case kIdBtnExportDict:
+            promptAndExportUserDict(hwnd, *st);
             return 0;
         case kIdBtnDefaults:
             applyConfigToControls(*st, mokz::MokzConfig{});

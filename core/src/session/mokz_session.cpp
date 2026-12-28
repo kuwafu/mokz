@@ -122,7 +122,9 @@ MokzSession::MokzSession(EngineRuntime& runtime, FrontendCapabilities capabiliti
       workspace_(*ownedWorkspace_),
       capabilities_(capabilities.normalized()),
       profile_(runtime.config().profile),
-      commitOnSegmentMove_(runtime.config().commitOnSegmentMove) {}
+      commitOnSegmentMove_(runtime.config().commitOnSegmentMove) {
+    romajiConverter_.setMozcZSymbolsEnabled(profile_ == KeymapProfile::Mozc);
+}
 
 MokzSession::MokzSession(EngineRuntime& runtime,
                          EngineWorkspace& externalWorkspace,
@@ -132,10 +134,13 @@ MokzSession::MokzSession(EngineRuntime& runtime,
       workspace_(externalWorkspace),
       capabilities_(capabilities.normalized()),
       profile_(runtime.config().profile),
-      commitOnSegmentMove_(runtime.config().commitOnSegmentMove) {}
+      commitOnSegmentMove_(runtime.config().commitOnSegmentMove) {
+    romajiConverter_.setMozcZSymbolsEnabled(profile_ == KeymapProfile::Mozc);
+}
 
 void MokzSession::setProfile(KeymapProfile profile) noexcept {
     profile_ = profile;
+    romajiConverter_.setMozcZSymbolsEnabled(profile_ == KeymapProfile::Mozc);
     // mozc プロファイルでは ε (SEGMENT_EDITING) は到達不能。
     // 万一 ε 滞在中に mozc へ切り替えられた場合は安全に脱出する。
     if (profile_ == KeymapProfile::Mozc && state_ == SessionState::EPSILON) {
@@ -2158,7 +2163,15 @@ void MokzSession::resetInternal() {
     stage1FromPending_   = false;
     segEdit_.clear();
     pendingUndoPairs_.clear();
+    clearFnCycleState();
     state_               = SessionState::IDLE;
+}
+
+void MokzSession::clearFnCycleState() noexcept {
+    lastCycleFnKey_   = FnKey::None;
+    fnCycleStep_      = 0;
+    fnCycleIsNonConv_ = false;
+    fnCycleSegment_   = -1;
 }
 
 void MokzSession::enterTempAsciiWithUppercase(char c) {
@@ -2382,7 +2395,20 @@ SessionOutput MokzSession::selectCandidate(int index) {
 
 SessionOutput MokzSession::commitOnDeactivate() {
     confirmUndoCommit();
-    std::string committed = makeDisplayedTextForCommit();
+    std::string committed;
+    if (state_ == SessionState::ALPHA && !tempAsciiMode_ && !flatConvertedEdit_) {
+        const IntentEvaluation intentEval = evaluateCurrentIntent();
+        if ((intentEval.intent == InputIntent::LikelyEnglish ||
+             intentEval.intent == InputIntent::MixedEnJaPreview) &&
+            !intentEval.displayText.empty()) {
+            committed = intentEval.displayText;
+        } else {
+            flushPendingAtCursor();
+            committed = currentPreedit_;
+        }
+    } else {
+        committed = makeDisplayedTextForCommit();
+    }
     resetInternal();
     lastCommit_.clear();
     leftContext_.clear();
@@ -2458,9 +2484,25 @@ MokzSession::KeyId MokzSession::classifyKeyId(const KeyEvent& ev,
     }
 
     if (hasCtrl) {
-        if (isPrintable && (ev.ascii == 'z' || ev.ascii == 'Z')) return KeyId::CtrlZ;
-        if (isPrintable && (ev.ascii == 'n' || ev.ascii == 'N')) return KeyId::CtrlN;
-        if (isPrintable && (ev.ascii == 'd' || ev.ascii == 'D')) return KeyId::CtrlD;
+        if (isPrintable) {
+            const char lc = (ev.ascii >= 'A' && ev.ascii <= 'Z')
+                                ? static_cast<char>(ev.ascii - 'A' + 'a')
+                                : ev.ascii;
+            switch (lc) {
+            case 'z': return KeyId::CtrlZ;
+            case 'n': return KeyId::CtrlN;
+            case 'd': return KeyId::CtrlD;
+            case 'h': return KeyId::CtrlH;
+            case 'm': return KeyId::CtrlM;
+            case 'g': return KeyId::CtrlG;
+            case 'u': outFn = FnKey::F6;  return KeyId::FnKey;
+            case 'i': outFn = FnKey::F7;  return KeyId::FnKey;
+            case 'o': outFn = FnKey::F8;  return KeyId::FnKey;
+            case 'p': outFn = FnKey::F9;  return KeyId::FnKey;
+            case 't': outFn = FnKey::F10; return KeyId::FnKey;
+            default:  break;
+            }
+        }
         switch (ev.code) {
         case KeyCode::Enter:     return KeyId::CtrlEnter;
         case KeyCode::BackSpace: return KeyId::CtrlBackSpace;
@@ -2479,20 +2521,22 @@ MokzSession::KeyId MokzSession::classifyKeyId(const KeyEvent& ev,
     }
 
     switch (ev.code) {
-    case KeyCode::Space:     return hasShift ? KeyId::ShiftSpace : KeyId::Space;
-    case KeyCode::Enter:     return KeyId::Enter;
-    case KeyCode::Tab:       return hasShift ? KeyId::ShiftTab : KeyId::Tab;
-    case KeyCode::Escape:    return hasShift ? KeyId::ShiftEscape : KeyId::Escape;
-    case KeyCode::BackSpace: return hasShift ? KeyId::ShiftBackSpace : KeyId::BackSpace;
-    case KeyCode::Delete:    return hasShift ? KeyId::Unknown : KeyId::Delete;
-    case KeyCode::Left:      return hasShift ? KeyId::ShiftLeft : KeyId::Left;
-    case KeyCode::Right:     return hasShift ? KeyId::ShiftRight : KeyId::Right;
-    case KeyCode::Up:        return hasShift ? KeyId::ShiftUp : KeyId::Up;
-    case KeyCode::Down:      return hasShift ? KeyId::ShiftDown : KeyId::Down;
-    case KeyCode::PageUp:    return KeyId::PageUp;
-    case KeyCode::PageDown:  return KeyId::PageDown;
-    case KeyCode::Home:      return KeyId::Home;
-    case KeyCode::End:       return KeyId::End;
+    case KeyCode::Space:      return hasShift ? KeyId::ShiftSpace : KeyId::Space;
+    case KeyCode::Enter:      return KeyId::Enter;
+    case KeyCode::Tab:        return hasShift ? KeyId::ShiftTab : KeyId::Tab;
+    case KeyCode::Escape:     return hasShift ? KeyId::ShiftEscape : KeyId::Escape;
+    case KeyCode::BackSpace:  return hasShift ? KeyId::ShiftBackSpace : KeyId::BackSpace;
+    case KeyCode::Delete:     return hasShift ? KeyId::Unknown : KeyId::Delete;
+    case KeyCode::Left:       return hasShift ? KeyId::ShiftLeft : KeyId::Left;
+    case KeyCode::Right:      return hasShift ? KeyId::ShiftRight : KeyId::Right;
+    case KeyCode::Up:         return hasShift ? KeyId::ShiftUp : KeyId::Up;
+    case KeyCode::Down:       return hasShift ? KeyId::ShiftDown : KeyId::Down;
+    case KeyCode::PageUp:     return KeyId::PageUp;
+    case KeyCode::PageDown:   return KeyId::PageDown;
+    case KeyCode::Home:       return KeyId::Home;
+    case KeyCode::End:        return KeyId::End;
+    case KeyCode::Convert:    return hasShift ? KeyId::Unknown : KeyId::Convert;
+    case KeyCode::NonConvert: return hasShift ? KeyId::Unknown : KeyId::NonConvert;
     case KeyCode::PrintableAscii:
         if (!isPrintable) return KeyId::Unknown;
         // #55 (AUD-06): PrintableAscii 経由の ' ' も Space / Shift+Space として統一処理する
@@ -2574,6 +2618,11 @@ MokzSession::SessionCommand MokzSession::lookupCommand(KeymapProfile profile,
         set(S::ALPHA, K::CtrlRight,      C::MoveCursorEnd);
         set(S::ALPHA, K::CtrlDown,       C::MoveCursorEnd);
         set(S::ALPHA, K::CtrlN,          C::MoveCursorEnd);
+        set(S::ALPHA, K::CtrlH,          C::BackspaceChar);
+        set(S::ALPHA, K::CtrlM,          C::Commit);
+        set(S::ALPHA, K::CtrlG,          C::ClearComposition);
+        set(S::ALPHA, K::Convert,        C::Convert);
+        set(S::ALPHA, K::NonConvert,     C::CycleNonConvert);
         set(S::ALPHA, K::FnKey,          C::ConvertToFn);
 
         // BETA (CONVERTING_HIDDEN)
@@ -2608,6 +2657,11 @@ MokzSession::SessionCommand MokzSession::lookupCommand(KeymapProfile profile,
         set(S::BETA, K::CtrlRight,      C::SegmentFocusLast);
         set(S::BETA, K::CtrlDown,       C::CommitOnlyFirstSegment);
         set(S::BETA, K::CtrlN,          C::CommitOnlyFirstSegment);
+        set(S::BETA, K::CtrlH,          C::CancelToComposition);
+        set(S::BETA, K::CtrlM,          C::Commit);
+        set(S::BETA, K::CtrlG,          C::CancelToComposition);
+        set(S::BETA, K::Convert,        C::ConvertNext);
+        set(S::BETA, K::NonConvert,     C::CycleNonConvert);
         set(S::BETA, K::FnKey,          C::ConvertToFn);
 
         // GAMMA (CONVERTING_POPUP)
@@ -2645,6 +2699,11 @@ MokzSession::SessionCommand MokzSession::lookupCommand(KeymapProfile profile,
         set(S::GAMMA, K::CtrlRight,      C::SegmentFocusLast);
         set(S::GAMMA, K::CtrlDown,       C::CommitOnlyFirstSegment);
         set(S::GAMMA, K::CtrlN,          C::CommitOnlyFirstSegment);
+        set(S::GAMMA, K::CtrlH,          C::CancelToComposition);
+        set(S::GAMMA, K::CtrlM,          C::CommitOrAction);
+        set(S::GAMMA, K::CtrlG,          C::CancelToComposition);
+        set(S::GAMMA, K::Convert,        C::ConvertNext);
+        set(S::GAMMA, K::NonConvert,     C::CycleNonConvert);
         set(S::GAMMA, K::FnKey,          C::ConvertToFn);
 
         // ETA (隔離予測サブ状態 CONVERT_STAGE1)
@@ -2678,6 +2737,11 @@ MokzSession::SessionCommand MokzSession::lookupCommand(KeymapProfile profile,
         set(S::ETA, K::CtrlN,          C::PredictNext);
         set(S::ETA, K::PageUp,         C::PredictPageMove);
         set(S::ETA, K::PageDown,       C::PredictPageMove);
+        set(S::ETA, K::CtrlH,          C::PredictEscape);
+        set(S::ETA, K::CtrlM,          C::PredictEnterCommit);
+        set(S::ETA, K::CtrlG,          C::PredictEscape);
+        set(S::ETA, K::Convert,        C::Convert);
+        set(S::ETA, K::NonConvert,     C::CycleNonConvert);
         set(S::ETA, K::FnKey,          C::ConvertToFn);
 
         return t;
@@ -2726,6 +2790,8 @@ MokzSession::SessionCommand MokzSession::lookupCommand(KeymapProfile profile,
         set(S::BETA, K::Escape,         C::RevertSegmentToEdit);
         set(S::BETA, K::CtrlZ,          C::PassThrough);
         set(S::BETA, K::BackSpace,      C::EnterFlatEditBackspace);
+        set(S::BETA, K::CtrlH,          C::EnterFlatEditBackspace);
+        set(S::BETA, K::CtrlG,          C::RevertSegmentToEdit);
         set(S::BETA, K::CtrlBackSpace,  C::RevertSegmentToEdit);
         set(S::BETA, K::ShiftBackSpace, C::RevertSegmentToEdit);
         set(S::BETA, K::Delete,         C::EnterSegmentEditDelete);
@@ -2740,6 +2806,9 @@ MokzSession::SessionCommand MokzSession::lookupCommand(KeymapProfile profile,
         set(S::GAMMA, K::Escape,         C::ClosePopup);
         set(S::GAMMA, K::Enter,          C::MsImeEnterInGamma);
         set(S::GAMMA, K::CtrlEnter,      C::MsImeEnterInGamma);
+        set(S::GAMMA, K::CtrlM,          C::MsImeEnterInGamma);
+        set(S::GAMMA, K::CtrlG,          C::ClosePopup);
+        set(S::GAMMA, K::CtrlH,          C::ClosePopup);
         set(S::GAMMA, K::CtrlZ,          C::PassThrough);
         set(S::GAMMA, K::BackSpace,      C::ClosePopup);
         set(S::GAMMA, K::CtrlBackSpace,  C::RevertSegmentToEdit);
@@ -2784,6 +2853,11 @@ MokzSession::SessionCommand MokzSession::lookupCommand(KeymapProfile profile,
         set(S::EPSILON, K::ShiftDown,      C::NoOp);
         set(S::EPSILON, K::PageUp,         C::NoOp);
         set(S::EPSILON, K::PageDown,       C::NoOp);
+        set(S::EPSILON, K::CtrlH,          C::SegmentEditBackspace);
+        set(S::EPSILON, K::CtrlM,          C::SegmentEditEnter);
+        set(S::EPSILON, K::CtrlG,          C::SegmentEditRollback);
+        set(S::EPSILON, K::Convert,        C::SegmentEditReconvert);
+        set(S::EPSILON, K::NonConvert,     C::CycleNonConvert);
         set(S::EPSILON, K::FnKey,          C::ConvertToFn);
 
         return t;
@@ -2804,7 +2878,9 @@ MokzSession::ResolvedKeyAction MokzSession::resolveKeyAction(const KeyEvent& ev)
     const bool hasSegments   = !currentSegments_.empty();
 
     // 状態依存の成立条件をここで厳密化し、wouldConsume() と handleKeyEvent() の完全一致を保証する
-    if (res.command == SessionCommand::ConvertToFn && !hasText && state_ != SessionState::EPSILON) {
+    if ((res.command == SessionCommand::ConvertToFn ||
+         res.command == SessionCommand::CycleNonConvert) &&
+        !hasText && state_ != SessionState::EPSILON) {
         res.command = SessionCommand::PassThrough;
         return res;
     }
@@ -2887,13 +2963,42 @@ bool MokzSession::wouldConsume(const KeyEvent& ev) const noexcept {
     return resolveKeyAction(ev).consumed();
 }
 
-SessionOutput MokzSession::handleFnKey(FnKey fnKey) {
+SessionOutput MokzSession::handleFnKey(FnKey fnKey, bool fromNonConvert) {
     tempAsciiMode_ = false;
+    FnKey effectiveFn = fnKey;
+    KanaUtils::AlphaCaseCycle alphaCase = KanaUtils::AlphaCaseCycle::Default;
+    if (fromNonConvert) {
+        const uint8_t nextStep =
+            (fnCycleIsNonConv_ && fnCycleSegment_ == focusedSegmentIndex_)
+                ? static_cast<uint8_t>((fnCycleStep_ + 1u) % 3u)
+                : 0u;
+        fnCycleStep_      = nextStep;
+        fnCycleIsNonConv_ = true;
+        lastCycleFnKey_   = FnKey::None;
+        fnCycleSegment_   = focusedSegmentIndex_;
+        effectiveFn       = (nextStep == 0u) ? FnKey::F6
+                                             : (nextStep == 1u ? FnKey::F7 : FnKey::F8);
+    } else if (fnKey == FnKey::F9 || fnKey == FnKey::F10) {
+        const uint8_t nextStep =
+            (!fnCycleIsNonConv_ && lastCycleFnKey_ == fnKey && fnCycleSegment_ == focusedSegmentIndex_)
+                ? static_cast<uint8_t>((fnCycleStep_ + 1u) % 3u)
+                : 0u;
+        fnCycleStep_      = nextStep;
+        fnCycleIsNonConv_ = false;
+        lastCycleFnKey_   = fnKey;
+        fnCycleSegment_   = focusedSegmentIndex_;
+        alphaCase         = static_cast<KanaUtils::AlphaCaseCycle>(nextStep);
+    } else {
+        clearFnCycleState();
+    }
+    fnKey = effectiveFn;
+
     if (state_ == SessionState::EPSILON) {
         if (isSegmentEditEmpty()) {
             // §3.3: 0 文字待機中の F6〜F10 は空文節を破棄し、残りがあれば β へ文字種変換（全空なら IDLE）
             discardEmptySegmentAndRebuildToBeta(+1);
             if (state_ == SessionState::IDLE || currentSegments_.empty()) {
+                clearFnCycleState();
                 return snapshot(true);
             }
             // 下の通常 BETA 文字種変換へフォールスルー
@@ -2925,7 +3030,7 @@ SessionOutput MokzSession::handleFnKey(FnKey fnKey) {
                     if (convTrunc) return srcText;
                     return std::string(scratch.halfKataBuf, n);
                 }
-                return KanaUtils::applyFnConversion(base, srcRaw, fnKey);
+                return KanaUtils::applyFnConversion(base, srcRaw, fnKey, alphaCase);
             };
 
             if (segEdit_.editPreedit.empty()) {
@@ -2973,6 +3078,9 @@ SessionOutput MokzSession::handleFnKey(FnKey fnKey) {
             rawInput_.assign(dualBuffer_.rawAscii().data(), dualBuffer_.rawAscii().size());
             currentSegments_     = std::move(newSegments);
             focusedSegmentIndex_ = midIdx;
+            if (fromNonConvert || fnKey == FnKey::F9 || fnKey == FnKey::F10) {
+                fnCycleSegment_ = midIdx;
+            }
             charPos_             = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
             stage1FromPending_   = false;
             clearGammaTransientState();
@@ -3005,7 +3113,7 @@ SessionOutput MokzSession::handleFnKey(FnKey fnKey) {
             if (outTruncated) return std::string(originalFallback);
             return std::string(scratch.halfKataBuf, n);
         }
-        return KanaUtils::applyFnConversion(std::string(baseKana), rawAscii, key);
+        return KanaUtils::applyFnConversion(std::string(baseKana), rawAscii, key, alphaCase);
     };
 
     const bool isKanaFn = (fnKey == FnKey::F6 || fnKey == FnKey::F7 || fnKey == FnKey::F8);
@@ -3035,6 +3143,9 @@ SessionOutput MokzSession::handleFnKey(FnKey fnKey) {
         currentSegments_.clear();
         currentSegments_.push_back({0, totalChars, converted, segYomi, segYomi, "", 0, false});
         focusedSegmentIndex_ = 0;
+        if (fromNonConvert || fnKey == FnKey::F9 || fnKey == FnKey::F10) {
+            fnCycleSegment_ = 0;
+        }
         charPos_             = totalChars;
         stage1FromPending_   = false;
         clearGammaTransientState();
@@ -3085,6 +3196,9 @@ SessionOutput MokzSession::handleFnKey(FnKey fnKey) {
     }
     // F6〜F10 は Table A / B 共通で ConvertTo* -> β（γ の候補窓・単漢字展開・バックアップを完全解除）
     seg.candidateIndex = 0;
+    if (fromNonConvert || fnKey == FnKey::F9 || fnKey == FnKey::F10) {
+        fnCycleSegment_ = focusedSegmentIndex_;
+    }
     clearGammaTransientState();
     state_ = SessionState::BETA;
     return snapshot(true);
@@ -4030,6 +4144,11 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
     if (state_ == SessionState::IDLE && normalizedEv.code != KeyCode::Unknown) {
         lastCommit_.clear();
     }
+    if (action.command != SessionCommand::ConvertToFn &&
+        action.command != SessionCommand::CycleNonConvert &&
+        action.command != SessionCommand::PassThrough) {
+        clearFnCycleState();
+    }
     switch (action.command) {
     case SessionCommand::PassThrough:
     case SessionCommand::Revert:
@@ -4041,7 +4160,10 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
         return snapshot(false);
 
     case SessionCommand::ConvertToFn:
-        return handleFnKey(action.fnKey);
+        return handleFnKey(action.fnKey, false);
+
+    case SessionCommand::CycleNonConvert:
+        return handleFnKey(FnKey::F6, true);
 
     default:
         break;

@@ -418,8 +418,8 @@ MOKZ_TEST(IBusKeyTranslator_ReleaseModifiersAndPassthrough) {
     // IME 切替トグル・純粋修飾キーは非消費（Home/End は Phase 2 で KeyCode::Home/End として正式対応）
     EXPECT_EQ(translateIBusKey(kKeyZenkakuHankaku, 0, 0).code, mokz::KeyCode::Unknown);
     EXPECT_EQ(translateIBusKey(kKeyKanji, 0, 0).code, mokz::KeyCode::Unknown);
-    EXPECT_EQ(translateIBusKey(kKeyMuhenkan, 0, 0).code, mokz::KeyCode::Unknown);
-    EXPECT_EQ(translateIBusKey(kKeyHenkan, 0, 0).code, mokz::KeyCode::Unknown);
+    EXPECT_EQ(translateIBusKey(kKeyMuhenkan, 0, 0).code, mokz::KeyCode::NonConvert);
+    EXPECT_EQ(translateIBusKey(kKeyHenkan, 0, 0).code, mokz::KeyCode::Convert);
     EXPECT_EQ(translateIBusKey(kKeyEisuToggle, 0, 0).code, mokz::KeyCode::Unknown);
     EXPECT_EQ(translateIBusKey(kKeyHome, 0, 0).code, mokz::KeyCode::Home);
     EXPECT_EQ(translateIBusKey(kKeyEnd, 0, 0).code, mokz::KeyCode::End);
@@ -1166,7 +1166,7 @@ MOKZ_TEST(Issue47_IBusPureModifierAndIdleUndoInvalidation) {
         EXPECT_FALSE(undoAttempt.output.undoCommit.active);
     }
 
-    // KeyCode::Unknown へ落ちる非修飾キー（Super+C / Zenkaku_Hankaku）も IDLE ではクリアされること
+        // KeyCode::Unknown へ落ちる非修飾キー（Super+C / Zenkaku_Hankaku）も IDLE ではクリアされること
     for (const auto& [kv, st] : std::vector<std::pair<std::uint32_t, std::uint32_t>>{
              {'c', kSuperMask},
              {kKeyZenkakuHankaku, 0u},
@@ -1177,6 +1177,49 @@ MOKZ_TEST(Issue47_IBusPureModifierAndIdleUndoInvalidation) {
         const auto undoAttempt = dispatchLikeIBusEngine(kKeyBackSpace, kControlMask);
         EXPECT_FALSE(undoAttempt.consumed);
         EXPECT_FALSE(undoAttempt.output.undoCommit.active);
+    }
+}
+
+// #60 (AUD-15): focus_out (commitOnDeactivate) 時の末尾 'n' フラッシュ確定とパス解決共通化検証
+MOKZ_TEST(Issue60_IBusFocusOutTrailingNAndUnifiedUserDataDir) {
+    mokz::EngineRuntime& rt = sharedTestRuntime();
+    EXPECT_TRUE(rt.enginesReady());
+
+    // 1. "nihon" (末尾未確定 'n') -> commitOnDeactivate() で "にほん" が返り未確定・左文脈が消去される
+    {
+        mokz::MokzSession session(rt, mokz::FrontendCapabilities::singleColumnList());
+        (void)typeIBusAscii(session, "nihon");
+        EXPECT_TRUE(session.hasComposition());
+        const auto out = session.commitOnDeactivate();
+        EXPECT_EQ(out.committedText, std::string("にほん"));
+        EXPECT_FALSE(out.hasComposition);
+        EXPECT_TRUE(session.leftContext().empty());
+    }
+
+    // 2. "nihonnn" (確定済み "ん" + 末尾未確定 'n') -> commitOnDeactivate() で "にほんん" が返る
+    {
+        mokz::MokzSession session(rt, mokz::FrontendCapabilities::singleColumnList());
+        (void)typeIBusAscii(session, "nihonnn");
+        EXPECT_TRUE(session.hasComposition());
+        const auto out = session.commitOnDeactivate();
+        EXPECT_EQ(out.committedText, std::string("にほんん"));
+        EXPECT_FALSE(out.hasComposition);
+        EXPECT_TRUE(session.leftContext().empty());
+    }
+
+    // 3. IBus resolveUserDataDir() が mokz::platform::defaultUserDataDir() と完全一致すること
+    {
+        const char* prevUser = std::getenv("MOKZ_USER_DATA_DIR");
+        std::string savedUser = prevUser ? prevUser : "";
+        const std::filesystem::path customDir = "/tmp/mokz_test_ibus_unified_user_dir";
+        ::setenv("MOKZ_USER_DATA_DIR", customDir.c_str(), 1);
+        EXPECT_EQ(resolveUserDataDir(), customDir);
+        EXPECT_EQ(resolveUserDataDir(), mokz::platform::defaultUserDataDir());
+        if (prevUser) {
+            ::setenv("MOKZ_USER_DATA_DIR", savedUser.c_str(), 1);
+        } else {
+            ::unsetenv("MOKZ_USER_DATA_DIR");
+        }
     }
 }
 

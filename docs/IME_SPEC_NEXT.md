@@ -29,7 +29,7 @@
 - **環境変数オーバーライド**:
   - `MOKZ_CONFIG_PATH`: `config.ini` のパスを最優先で上書きする（`core/src/config/mokz_config.cpp`・`frontends/windows/server/src/win_main.cpp`）。
   - `MOKZ_DATA_DIR`: 辞書・言語モデルディレクトリの探索先を上書きする（Fcitx5・IBus・Windows `mokz_server.exe`）。Windows `mokz_server.exe` では `--data-dir` の次点。
-  - `MOKZ_USER_DATA_DIR`: Linux IBus（`frontends/ibus/key_translator.cpp`）のユーザーデータディレクトリを上書きする（Windows `mokz_server.exe` は `--user-data-dir` を使用）。
+  - `MOKZ_USER_DATA_DIR`: Linux 共通（`mokz::platform::defaultUserDataDir()`）でユーザーデータディレクトリを上書きする（Windows `mokz_server.exe` は `--user-data-dir` を使用）。現行の IPC v5・`history.bin` 単一正本仕様は [docs/SPEC.md](SPEC.md) を参照。
 
 ### 1.1.1 手動ユーザー辞書仕様（`user_dict.tsv`）
 - 配置先: 各 OS のユーザーデータディレクトリ直下の `user_dict.tsv`（Windows: `%LOCALAPPDATA%\Mokz\user_dict.tsv`、Linux: `$HOME/.local/share/fcitx5/mokz/user_dict.tsv`）。

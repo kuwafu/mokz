@@ -30,7 +30,7 @@ using namespace mokz::ipc;
 MOKZ_TEST(FrameHeaderFixedWidthLittleEndianGoldenBytes) {
     FrameHeader h;
     h.magic       = kMagic;           // 0x5A4B4F4D -> 'M','O','K','Z'
-    h.version     = kProtocolVersion; // 4 -> 04 00
+    h.version     = kProtocolVersion; // 5 -> 05 00
     h.msgType     = static_cast<std::uint16_t>(MsgType::KeyEvent); // 0x0202 -> 02 02
     h.flags       = kFlagResponse;    // 1 -> 01 00 00 00
     h.payloadSize = 0x00010203u;      // 03 02 01 00 (<= 256 KiB)
@@ -41,7 +41,7 @@ MOKZ_TEST(FrameHeaderFixedWidthLittleEndianGoldenBytes) {
 
     const std::array<std::uint8_t, kFrameHeaderSize> expected = {
         0x4Du, 0x4Fu, 0x4Bu, 0x5Au, // magic "MOKZ"
-        0x04u, 0x00u,               // version = 4
+        0x05u, 0x00u,               // version = 5
         0x02u, 0x02u,               // msg_type = 0x0202
         0x01u, 0x00u, 0x00u, 0x00u, // flags = kFlagResponse
         0x03u, 0x02u, 0x01u, 0x00u, // payload_size = 0x00010203
@@ -100,6 +100,11 @@ MOKZ_TEST(FrameHeaderValidationAndBoundaries) {
     FrameHeader legacyVer3 = valid;
     legacyVer3.version     = kProtocolVersionV3;
     encodeFrameHeader(legacyVer3, raw);
+    EXPECT_EQ(decodeFrameHeader(raw, kFrameHeaderSize, out), HeaderError::VersionMismatch);
+
+    FrameHeader legacyVer4 = valid;
+    legacyVer4.version     = kProtocolVersionV4;
+    encodeFrameHeader(legacyVer4, raw);
     EXPECT_EQ(decodeFrameHeader(raw, kFrameHeaderSize, out), HeaderError::VersionMismatch);
 
     FrameHeader futureVer = valid;
@@ -214,7 +219,6 @@ MOKZ_TEST(AllMessageTypesRoundTripAndWireSizes) {
     resp.snapshot.preeditCursorByte        = 9;
     resp.snapshot.activeSegmentIndex       = 1;
     resp.snapshot.tempAsciiMode            = true;
-    resp.snapshot.pendingRomaji            = "k";
     resp.snapshot.imeOpen                  = false;
     EXPECT_EQ(resp.snapshot.imeOpen, false);
     assertRoundTrip(MsgType::SessionStateResp, kFlagResponse, 12, resp);
@@ -310,7 +314,11 @@ MOKZ_TEST(ProtocolV2SingleKanjiExpandedAndCandidateKindsRoundTrip) {
                         KeyEventRequest{7, KeyEvent{KeyCode::Home, kModNone, 0}}, 12);
         assertRoundTrip(MsgType::KeyEvent, kFlagNone, 303,
                         KeyEventRequest{7, KeyEvent{KeyCode::End, kModNone, 0}}, 12);
-        EXPECT_FALSE(isValidKeyEvent(KeyEvent{static_cast<KeyCode>(static_cast<std::uint16_t>(KeyCode::End) + 1u), kModNone, 0}));
+        assertRoundTrip(MsgType::KeyEvent, kFlagNone, 309,
+                        KeyEventRequest{7, KeyEvent{KeyCode::Convert, kModNone, 0}}, 12);
+        assertRoundTrip(MsgType::KeyEvent, kFlagNone, 310,
+                        KeyEventRequest{7, KeyEvent{KeyCode::NonConvert, kModNone, 0}}, 12);
+        EXPECT_FALSE(isValidKeyEvent(KeyEvent{static_cast<KeyCode>(static_cast<std::uint16_t>(KeyCode::NonConvert) + 1u), kModNone, 0}));
 
         // v4: gridCols / canUndoLastCommit / undoCommit ラウンドトリップ + 不正拒否
         SessionStateResponse undoResp;
@@ -353,11 +361,48 @@ MOKZ_TEST(ProtocolV2SingleKanjiExpandedAndCandidateKindsRoundTrip) {
         badGrid.snapshot.candidates.gridCols = 1;
         EXPECT_TRUE(buildMessageFrame(MsgType::SessionStateResp, kFlagResponse, 308, badGrid).empty());
 
-        // v3 ヘッダは VersionMismatch で拒否
+        // v3 / v4 ヘッダは VersionMismatch で拒否
         FrameHeader v3Hdr = v1Hdr;
         v3Hdr.version     = kProtocolVersionV3;
         encodeFrameHeader(v3Hdr, raw);
         EXPECT_EQ(decodeFrameHeader(raw, kFrameHeaderSize, parsed), HeaderError::VersionMismatch);
+
+        FrameHeader v4Hdr = v1Hdr;
+        v4Hdr.version     = kProtocolVersionV4;
+        encodeFrameHeader(v4Hdr, raw);
+        EXPECT_EQ(decodeFrameHeader(raw, kFrameHeaderSize, parsed), HeaderError::VersionMismatch);
+
+        // v4 相当ペイロード（pendingRomaji 文字列が余計に残っている形式）は v5 復号で拒否されること
+        {
+            BinaryWriter w4(256);
+            w4.u32(static_cast<std::uint32_t>(Status::Ok));
+            w4.u64(42);
+            w4.boolean(true);  // consumed
+            w4.u8(0);          // Inputting
+            w4.boolean(false); // hasComposition
+            w4.string("", kMaxTextBytes);
+            w4.u32(0);         // n_segments
+            w4.boolean(false); // candidates.visible
+            w4.u32(0);         // selectedIndex
+            w4.u32(9);         // pageSize
+            w4.u32(0);         // n_items
+            w4.u32(0);         // charPos
+            w4.u32(0);         // preeditCursorByte
+            w4.u32(0);         // activeSegmentIndex
+            w4.boolean(false); // tempAsciiMode
+            w4.string("k", kMaxTextBytes); // 廃止済み pendingRomaji (v4)
+            w4.boolean(true);  // imeOpen
+            w4.boolean(false); // singleKanjiExpanded
+            w4.u32(0);         // n_kinds
+            w4.u32(0);         // gridCols
+            w4.boolean(false); // canUndoLastCommit
+            w4.boolean(false); // undoCommit.active
+            w4.u32(0);         // undoCommit.utf8Chars
+            w4.u32(0);         // undoCommit.utf16Units
+            w4.string("", kMaxTextBytes); // undoCommit.expectedText
+            SessionStateResponse decodedV4;
+            EXPECT_FALSE(decodePayload(w4.data(), decodedV4));
+        }
 
         // 不正 ImeMode (SegmentEditing + 1 = 4) は拒否されること
         SessionStateResponse badMode = segEditResp;

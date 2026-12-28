@@ -129,6 +129,14 @@ std::filesystem::path resolveServerConfigPath(const ServerCliOptions& opt,
     return mokz::resolveDefaultConfigPath();
 }
 
+std::filesystem::path resolveServerUserDictPath(const ServerCliOptions& opt,
+                                                const std::filesystem::path& userDataDir) {
+    if (!opt.userDataDir.empty()) {
+        return userDataDir / L"user_dict.tsv";
+    }
+    return mokz::resolveDefaultUserDictPath();
+}
+
 bool directoryHasModels(const std::filesystem::path& dir) noexcept {
     if (dir.empty()) return false;
     std::error_code ec;
@@ -530,9 +538,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         });
     }
 
-    const std::filesystem::path userDictPath = userDataDir / L"user_dict.tsv";
+    const std::filesystem::path userDictPath = resolveServerUserDictPath(opt, userDataDir);
     std::vector<std::string> userDictWarnings;
-    if (runtime.userDictEnabled()) {
+    if (runtime.userDictEnabled() && !userDictPath.empty()) {
         userDictWarnings = runtime.loadUserDictFile(userDictPath);
     }
 

@@ -141,7 +141,7 @@ PreeditLayout buildPreeditLayout(const mokz::SessionOutput& out);
 // アセット探索パス解決（MOKZ_DATA_DIR / fcitx5 既定パス / XDG データディレクトリ / /usr/share/mokz）
 std::filesystem::path resolveSystemDataDir();
 
-// ユーザー学習履歴保存先ディレクトリ解決（MOKZ_USER_DATA_DIR / fcitx5 既定パス / XDG_DATA_HOME）
+// ユーザー学習履歴保存先ディレクトリ解決（mokz::platform::defaultUserDataDir() へ委譲）
 std::filesystem::path resolveUserDataDir();
 
 } // namespace mokz::ibus_fe

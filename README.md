@@ -59,7 +59,7 @@ LLM（`deepseek-flash`）は開発時の辞書精査と知識蒸留用ソフト�
 ### Windows 10 / 11 (x64)
 
 1. ZIP を**すべて展開**し、直下の `install.bat` を実行する（UAC で「はい」）。
-2. `Win + Space` で Mokz Japanese IME を選択する（更新前から起動中のアプリは再起動または再サインイン）。
+2. `Win + Space` で Mokz Japanese IME を選択する（IPC v4→v5 更新等のため、更新前から起動中のアプリは再起動または再サインインが必要）。
 3. アンインストールは `uninstall.bat` を実行する（ユーザーデータは保持）。
 
 ### Linux
@@ -85,7 +85,7 @@ LLM（`deepseek-flash`）は開発時の辞書精査と知識蒸留用ソフト�
 ## 主な機能
 
 - **履歴・ユーザー辞書の反映**: 登録語や学習語を文脈スコアと合成して順位付け。確定直後の `Ctrl+BackSpace` でテキスト復元と同時に誤学習スコアを弱める。
-- **ユーザー辞書の取り込み・書き出し**: Windows 設定画面から `.txt` / `.tsv`（UTF-8 / CP932）をドラッグ＆ドロップで取り込み可能。CLI の `mokz dict import <file...>` / `mokz dict export <path>` にも対応。
+- **ユーザー辞書の取り込み・書き出し**: Windows 設定画面から `.txt` / `.tsv`（UTF-8 / CP932）のドラッグ＆ドロップ取り込みと「辞書を書き出す…」（親フォルダ権限非破壊）に対応。CLI の `mokz dict import <file...>` / `mokz dict export <path>` にも対応。
 - **データ保護と復旧**: 上書き更新時は設定・ユーザー辞書・学習履歴を保持。キャッシュ破損や非互換時は自動で退避して警告を記録する。
 - **テーマ連動アイコン・`config.ini` 集約**: ライト／ダークテーマに応じたアイコン表示に対応。`mozc` / `msime` のキー配列切替と辞書・学習の非破壊 ON/OFF を `config.ini` 1 枚で管理する。
 - **軽量なプロセス構成**: Electron や Qt に依存せず、Windows は軽量な TSF DLL・常駐サーバー・Win32 設定 UI に分離。
@@ -94,8 +94,8 @@ LLM（`deepseek-flash`）は開発時の辞書精査と知識蒸留用ソフト�
 <summary>技術詳細</summary>
 
 - **同梱モデル**: ベース 3 点（`dict.bin` 61,192,960 B / `kenlm.binary` 46,689,350 B / `reranker.bin` 513,088 B）と、同梱 3 点（`en_dict.bin` 495,168 B / `bio_tagger.bin` 55,744 B / `reranker_v2.bin` 178,560 B）。query-only KenLM を既定で静的リンク。
-- **高速化・データ保護**: システム辞書・ユーザー辞書・学習履歴をメモリマップで展開し、再起動なしのホットリロードと破損時の自動退避復旧に対応。
-- **Windows 構成**: x64 / x86 の薄い TSF DLL と常駐サーバー `mokz_server.exe` を名前付きパイプで分離し、自動起動はタスクスケジューラを既定とする。
+- **高速化・データ保護**: システム辞書・学習履歴（`history.bin` 単一正本）をメモリマップで展開し、ユーザー辞書（`user_dict.tsv` / `UserDictSnapshot`）とともに再起動なしのホットリロードと破損時の自動退避復旧に対応。
+- **Windows 構成**: x64 / x86 の薄い TSF DLL と常駐サーバー `mokz_server.exe` を名前付きパイプ（現行 IPC v5）で分離し、自動起動はタスクスケジューラを既定とする。
 - **ベンチマーク条件**: `kwdlc_clean_all`（15,795 文・空履歴／空ユーザー辞書）、`stage2_test`（300 文）。
 
 内部フォーマット・スコア再計算式・詳細トグル・IPC 仕様・クロス OS 差分は [docs/SPEC.md](docs/SPEC.md) を参照。

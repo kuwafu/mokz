@@ -344,8 +344,7 @@ STDMETHODIMP CTextService::Deactivate() {
 
         bool warmupRunning = false;
         if (warmupCtx_) {
-            warmupCtx_->cancelled.store(true, std::memory_order_release);
-            warmupRunning = warmupCtx_->inFlight.load(std::memory_order_acquire);
+            warmupRunning = warmupCtx_->cancel();
         }
         // ウォームアップスレッドが inFlight 中のとき pipeClient_ へ同時アクセスしないよう
         // ここでの destroySession() / disconnect() をスキップする。
@@ -1125,18 +1124,18 @@ VOID CALLBACK CTextService::warmupThreadpoolCallback(PTP_CALLBACK_INSTANCE /*ins
     struct InFlightGuard {
         std::shared_ptr<WarmupContext> c;
         ~InFlightGuard() noexcept {
-            c->inFlight.store(false, std::memory_order_release);
+            c->lifecycle.end();
         }
     } inFlightGuard{ctx};
 
     try {
-        if (!ctx->cancelled.load(std::memory_order_acquire) && ctx->client) {
+        if (!ctx->lifecycle.isCancelled() && ctx->client) {
             // 接続のみで放置するとサーバー側 Step 1 で pipe_initial_auth_timeout (5 秒) と
             // maxPendingConnections 枠滞留を起こすため、ping(0) で即座に認証を完了させる。
             // 通常完了後にここで disconnect() すると UI スレッドの createSession() との競合や
             // OnSetFocus ごとの再接続チャーンを招くため、キャンセル時のみ切断する。
-            (void)ctx->client->ping(0);
-            if (ctx->cancelled.load(std::memory_order_acquire)) {
+            (void)ctx->client->ping(0, ctx->stopEvent.get());
+            if (ctx->lifecycle.isCancelled()) {
                 ctx->client->disconnect();
             }
         }
@@ -1150,11 +1149,7 @@ void CTextService::scheduleWarmup() noexcept {
     if (pipeClient_->state() != ipc::ClientState::Disconnected) {
         return;
     }
-    if (warmupCtx_->inFlight.exchange(true, std::memory_order_acq_rel)) {
-        return;
-    }
-    if (warmupCtx_->cancelled.load(std::memory_order_acquire)) {
-        warmupCtx_->inFlight.store(false, std::memory_order_release);
+    if (!warmupCtx_->lifecycle.tryBegin()) {
         return;
     }
 
@@ -1176,11 +1171,11 @@ void CTextService::scheduleWarmup() noexcept {
         if (submitted != FALSE) {
             (void)holder.release();
         } else {
-            warmupCtx_->inFlight.store(false, std::memory_order_release);
+            warmupCtx_->lifecycle.end();
             dllRelease();
         }
     } catch (...) {
-        warmupCtx_->inFlight.store(false, std::memory_order_release);
+        warmupCtx_->lifecycle.end();
         if (refAdded) {
             dllRelease();
         }
@@ -1188,17 +1183,16 @@ void CTextService::scheduleWarmup() noexcept {
 }
 
 bool CTextService::ensureRemoteSession(bool allowTimeoutRetry,
-                                       bool* outUsedTimeoutRetry) noexcept {
+                                       bool* outUsedTimeoutRetry,
+                                       bool* outBusy) noexcept {
     if (outUsedTimeoutRetry != nullptr) {
         *outUsedTimeoutRetry = false;
     }
+    if (outBusy != nullptr) {
+        *outBusy = false;
+    }
     if (!pipeClient_) return false;
     if (sessionId_ != 0 && pipeClient_->isConnected()) return true;
-
-    // 切断後やセッション再作成時は旧セッション向けの保留中 Cancel と imeOpen 同期予約を必ず破棄し、
-    // 新セッション（サーバー再起動で同一数値 ID が再利用された場合を含む）への誤爆を防ぐ。
-    pendingCancel_.clearPending();
-    pendingServerImeOpenSync_ = false;
 
     try {
         ipc::CreateSessionRequest req;
@@ -1206,10 +1200,29 @@ bool CTextService::ensureRemoteSession(bool allowTimeoutRetry,
         req.clientArch = ipc::currentClientArch();
         req.clientName = currentProcessFileNameUtf8();
 
-        auto res = pipeClient_->createSession(req);
+        // バックグラウンド ping(0) が mutex_ を保持中であれば待機せず即座に Busy で逃がす
+        auto res = pipeClient_->tryCreateSession(req);
+        if (res.error == ipc::RpcError::Busy) {
+            if (outBusy != nullptr) {
+                *outBusy = true;
+            }
+            return false;
+        }
+
+        // 切断後やセッション再作成時は旧セッション向けの保留中 Cancel と imeOpen 同期予約を必ず破棄し、
+        // 新セッション（サーバー再起動で同一数値 ID が再利用された場合を含む）への誤爆を防ぐ。
+        pendingCancel_.clearPending();
+        pendingServerImeOpenSync_ = false;
+
         if (res.error == ipc::RpcError::Disconnected) {
             if (pipeClient_->state() != ipc::ClientState::CircuitOpen) {
-                res = pipeClient_->createSession(req);
+                res = pipeClient_->tryCreateSession(req);
+                if (res.error == ipc::RpcError::Busy) {
+                    if (outBusy != nullptr) {
+                        *outBusy = true;
+                    }
+                    return false;
+                }
             }
         } else if (allowTimeoutRetry &&
                    res.error == ipc::RpcError::Timeout &&
@@ -1217,7 +1230,13 @@ bool CTextService::ensureRemoteSession(bool allowTimeoutRetry,
             if (outUsedTimeoutRetry != nullptr) {
                 *outUsedTimeoutRetry = true;
             }
-            res = pipeClient_->createSession(req);
+            res = pipeClient_->tryCreateSession(req);
+            if (res.error == ipc::RpcError::Busy) {
+                if (outBusy != nullptr) {
+                    *outBusy = true;
+                }
+                return false;
+            }
         }
         if (!res.ok() || res.value.status != ipc::Status::Ok || res.value.sessionId == 0) {
             invalidateSessionId();
@@ -1275,8 +1294,9 @@ ipc::RpcResult<ipc::SessionStateResponse> CTextService::sendTestKeyWithRecovery(
     const ipc::KeyEvent& ipcKey) {
     flushPendingServerCancel();
     ipc::RpcResult<ipc::SessionStateResponse> res;
-    if (!ensureRemoteSession(false, nullptr)) {
-        res.error = ipc::RpcError::NotConnected;
+    bool busy = false;
+    if (!ensureRemoteSession(false, nullptr, &busy)) {
+        res.error = busy ? ipc::RpcError::Busy : ipc::RpcError::NotConnected;
         return res;
     }
     if (!flushPendingServerImeOpenSync(false, nullptr)) {
@@ -1324,8 +1344,9 @@ ipc::RpcResult<ipc::SessionStateResponse> CTextService::sendKeyWithRecovery(
     // CircuitOpen 到達後はリトライせず即抜けるため、サーバー完全停止時の UI 凍結を悪化させない。
     bool timeoutRetryAvailable = !mirror_.hasComposition;
     bool usedTimeoutRetry      = false;
-    if (!ensureRemoteSession(timeoutRetryAvailable, &usedTimeoutRetry)) {
-        res.error = ipc::RpcError::NotConnected;
+    bool busy                  = false;
+    if (!ensureRemoteSession(timeoutRetryAvailable, &usedTimeoutRetry, &busy)) {
+        res.error = busy ? ipc::RpcError::Busy : ipc::RpcError::NotConnected;
         return res;
     }
     if (usedTimeoutRetry) {
@@ -1524,10 +1545,10 @@ STDMETHODIMP CTextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM 
                 return S_OK;
             }
             // 未接続・サーキットブレーカー開放中の初回キーは OnTestKeyDown 側で接続確立を済ませ、
-            // 接続不可なら OnTestKeyDown から一貫して *pfEaten = FALSE を返す（OnKeyDown との不整合解消）。
+            // バックグラウンドウォームアップ中の mutex_ 競合 (Busy) や接続不可時は待機せず *pfEaten = FALSE を返す。
             // 既に Connected の通常時はロックフリー判定のみで IPC 0 回・即 *pfEaten = TRUE。
             if (pipeClient_->state() != ipc::ClientState::Connected) {
-                if (pipeClient_->connect() != ipc::RpcError::Ok) {
+                if (pipeClient_->tryConnect() != ipc::RpcError::Ok) {
                     *pfEaten = FALSE;
                     return S_OK;
                 }
@@ -1538,6 +1559,10 @@ STDMETHODIMP CTextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM 
 
         case KeyDecision::QueryServerTestKey: {
             const auto res = sendTestKeyWithRecovery(ipcKey);
+            if (res.error == ipc::RpcError::Busy) {
+                *pfEaten = FALSE;
+                return S_OK;
+            }
             if (!res.ok() || res.value.status != ipc::Status::Ok) {
                 handleServerFailure(pic);
                 *pfEaten = FALSE;
@@ -1629,6 +1654,10 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
         }
 
         const auto res = sendKeyWithRecovery(ipcKey);
+        if (res.error == ipc::RpcError::Busy) {
+            *pfEaten = FALSE;
+            return S_OK;
+        }
         if (!res.ok() || res.value.status != ipc::Status::Ok) {
             handleServerFailure(pic);
             *pfEaten = FALSE;

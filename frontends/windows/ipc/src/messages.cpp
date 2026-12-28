@@ -98,7 +98,6 @@ bool encode(BinaryWriter& w, const SessionSnapshot& v) {
     w.u32(v.preeditCursorByte);
     w.u32(v.activeSegmentIndex);
     w.boolean(v.tempAsciiMode);
-    w.string(v.pendingRomaji, kMaxTextBytes);
     w.boolean(v.imeOpen);
     w.boolean(v.singleKanjiExpanded);
     w.u32(static_cast<std::uint32_t>(c.itemKinds.size()));
@@ -265,8 +264,7 @@ bool decode(BinaryReader& r, SessionSnapshot& out) {
     }
 
     if (!r.u32(s.charPos) || !r.u32(s.preeditCursorByte) || !r.u32(s.activeSegmentIndex) ||
-        !r.boolean(s.tempAsciiMode) || !r.string(s.pendingRomaji, kMaxTextBytes) ||
-        !r.boolean(s.imeOpen) || !r.boolean(s.singleKanjiExpanded)) {
+        !r.boolean(s.tempAsciiMode) || !r.boolean(s.imeOpen) || !r.boolean(s.singleKanjiExpanded)) {
         return false;
     }
 
@@ -512,7 +510,6 @@ void clampSnapshotToLimits(SessionSnapshot& snap) {
     } else if (snap.activeSegmentIndex >= snap.preedit.size()) {
         snap.activeSegmentIndex = static_cast<std::uint32_t>(snap.preedit.size() - 1);
     }
-    snap.pendingRomaji = truncateUtf8(snap.pendingRomaji, kMaxTextBytes);
     snap.undoCommit.expectedText = truncateUtf8(snap.undoCommit.expectedText, kMaxTextBytes);
     if (!snap.undoCommit.active ||
         snap.undoCommit.utf8Chars == 0 ||

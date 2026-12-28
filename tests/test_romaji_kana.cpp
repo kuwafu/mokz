@@ -457,4 +457,56 @@ MOKZ_TEST(M6RomajiFixedBufferNoUtf8Truncation) {
     }
 }
 
+// #62 (AUD-20): 小書き・kanaToRomaji 拡張・mozc 限定 z 記号・F9/F10 サイクル
+MOKZ_TEST(Issue62_SmallKanaKanaToRomajiMozcZAndFnCycle) {
+    auto feedAll = [](const std::string& raw, bool mozcZ) {
+        mokz::RomajiConverter rc;
+        rc.setMozcZSymbolsEnabled(mozcZ);
+        std::string out;
+        for (char c : raw) out += rc.feed(c).committedKana;
+        out += rc.flush();
+        return out;
+    };
+
+    // 1. xka/lka=ヵ, xke/lke=ヶ, ye=いぇ
+    EXPECT_EQ(feedAll("xka", false), std::string("ヵ"));
+    EXPECT_EQ(feedAll("lka", false), std::string("ヵ"));
+    EXPECT_EQ(feedAll("xke", false), std::string("ヶ"));
+    EXPECT_EQ(feedAll("lke", false), std::string("ヶ"));
+    EXPECT_EQ(feedAll("ye", false), std::string("いぇ"));
+
+    // 2. kanaToRomaji 拡張
+    EXPECT_EQ(mokz::KanaUtils::kanaToRomaji("ゔ"), std::string("vu"));
+    EXPECT_EQ(mokz::KanaUtils::kanaToRomaji("ゔぁ"), std::string("va"));
+    EXPECT_EQ(mokz::KanaUtils::kanaToRomaji("くぁ"), std::string("qa"));
+    EXPECT_EQ(mokz::KanaUtils::kanaToRomaji("ぐぁ"), std::string("gwa"));
+    EXPECT_EQ(mokz::KanaUtils::kanaToRomaji("つぁつぃつぇつぉ"), std::string("tsatsitsetso"));
+    EXPECT_EQ(mokz::KanaUtils::kanaToRomaji("てゅでゅいぇヵヶ"), std::string("thudhuyexkaxke"));
+
+    // 3. mozc z 記号はプロファイル有効時のみ発火し、無効時 (msime) は暴発しない
+    EXPECT_EQ(feedAll("z-", true), std::string("〜"));
+    EXPECT_EQ(feedAll("z.", true), std::string("…"));
+    EXPECT_EQ(feedAll("z,", true), std::string("‥"));
+    EXPECT_EQ(feedAll("z/", true), std::string("・"));
+    EXPECT_EQ(feedAll("z[", true), std::string("『"));
+    EXPECT_EQ(feedAll("z]", true), std::string("』"));
+    EXPECT_EQ(feedAll("zhzjzkzl", true), std::string("←↓↑→"));
+
+    EXPECT_EQ(feedAll("z.", false), std::string("z。"));
+    EXPECT_EQ(feedAll("z,", false), std::string("z、"));
+    EXPECT_EQ(feedAll("z-", false), std::string("zー"));
+    EXPECT_EQ(feedAll("za", true), std::string("ざ"));
+
+    // 4. F9 / F10 連打サイクル（Default / Upper / Title）
+    using C = mokz::KanaUtils::AlphaCaseCycle;
+    EXPECT_EQ(mokz::KanaUtils::applyFnConversion("てすと", "abc", mokz::FnKey::F9, C::Default), std::string("ａｂｃ"));
+    EXPECT_EQ(mokz::KanaUtils::applyFnConversion("てすと", "abc", mokz::FnKey::F9, C::Upper),   std::string("ＡＢＣ"));
+    EXPECT_EQ(mokz::KanaUtils::applyFnConversion("てすと", "abc", mokz::FnKey::F9, C::Title),   std::string("Ａｂｃ"));
+    EXPECT_EQ(mokz::KanaUtils::applyFnConversion("てすと", "Sitenode", mokz::FnKey::F10, C::Default), std::string("Sitenode"));
+    EXPECT_EQ(mokz::KanaUtils::applyFnConversion("てすと", "Sitenode", mokz::FnKey::F10, C::Upper),   std::string("SITENODE"));
+    EXPECT_EQ(mokz::KanaUtils::applyFnConversion("てすと", "Sitenode", mokz::FnKey::F10, C::Title),   std::string("Sitenode"));
+    EXPECT_EQ(mokz::KanaUtils::applyFnConversion("てすと", "abc", mokz::FnKey::F10, C::Upper),   std::string("ABC"));
+    EXPECT_EQ(mokz::KanaUtils::applyFnConversion("てすと", "abc", mokz::FnKey::F10, C::Title),   std::string("Abc"));
+}
+
 MOKZ_TEST_MAIN()

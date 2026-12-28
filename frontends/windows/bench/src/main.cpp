@@ -102,6 +102,13 @@ const char* simdDisplayName(std::string_view backend) {
     return "Uninitialized";
 }
 
+const char* rerankerBackendDisplayName(mokz::RerankerBackend backend) {
+    if (backend == mokz::RerankerBackend::CnnGbdtV2) {
+        return "CnnGbdtV2 (Bi-CNN + GBDT / reranker_v2.bin)";
+    }
+    return "GruV1 (2-layer INT8 GRU fallback / reranker.bin)";
+}
+
 std::string joinCorePreedit(const mokz::SessionOutput& out) {
     std::string s;
     for (const auto& seg : out.preeditSegments) s += seg.text;
@@ -141,17 +148,28 @@ int main(int argc, char** argv) {
     std::cout << "Data directory : " << dataDir.string() << "\n";
     std::cout << "Iterations     : " << iterations << " (warmup=" << warmup << ")\n\n";
 
-    // 1 & 2. 個別コンポーネントロード計測 + SIMD ディスパッチ結果
-    const std::filesystem::path dictPath     = dataDir / "dict.bin";
-    const std::filesystem::path kenlmPath    = dataDir / "kenlm.binary";
-    const std::filesystem::path rerankerPath = dataDir / "reranker.bin";
+    // 1 & 2. 個別コンポーネントロード計測 + アクティブリランカー・SIMD ディスパッチ結果
+    const std::filesystem::path dictPath       = dataDir / "dict.bin";
+    const std::filesystem::path kenlmPath      = dataDir / "kenlm.binary";
+    const std::filesystem::path rerankerPath   = dataDir / "reranker.bin";
+    const std::filesystem::path enDictPath     = dataDir / "en_dict.bin";
+    const std::filesystem::path bioTaggerPath  = dataDir / "bio_tagger.bin";
+    const std::filesystem::path rerankerV2Path = dataDir / "reranker_v2.bin";
 
     std::cout << "[1] Dictionary & Model Load Timing\n";
     {
         std::error_code ec;
-        std::cout << "  Files: dict.bin=" << std::filesystem::file_size(dictPath, ec) << " B"
+        std::cout << "  Base files: dict.bin=" << std::filesystem::file_size(dictPath, ec) << " B"
                   << ", kenlm.binary=" << std::filesystem::file_size(kenlmPath, ec) << " B"
                   << ", reranker.bin=" << std::filesystem::file_size(rerankerPath, ec) << " B\n";
+        auto optionalSizeStr = [](const std::filesystem::path& p) -> std::string {
+            std::error_code fileEc;
+            if (!std::filesystem::is_regular_file(p, fileEc)) return "not found";
+            return std::to_string(std::filesystem::file_size(p, fileEc)) + " B";
+        };
+        std::cout << "  v2 files  : en_dict.bin=" << optionalSizeStr(enDictPath)
+                  << ", bio_tagger.bin=" << optionalSizeStr(bioTaggerPath)
+                  << ", reranker_v2.bin=" << optionalSizeStr(rerankerV2Path) << "\n";
 
         hp_ime::Stage1Engine stage1;
         const auto t0 = Clock::now();
@@ -168,13 +186,29 @@ int main(int argc, char** argv) {
         const bool ok2 = reranker.init(rerankerPath);
         const auto t3 = Clock::now();
         const double rerankerMs = elapsedMs(t2, t3);
-        std::cout << "  RerankerEngine::init (reranker.bin)          : "
+        std::cout << "  RerankerEngine::init (reranker.bin, GruV1)   : "
                   << (ok2 ? "OK" : "FAILED") << " (" << rerankerMs << " ms)\n";
         if (!ok2) return 1;
 
-        std::cout << "  First-pass Combined (Stage1 + Reranker)      : "
-                  << (stage1Ms + rerankerMs) << " ms\n";
-        std::cout << "  x86 SIMD Dispatch                            : "
+        double rerankerV2Ms = 0.0;
+        std::error_code v2Ec;
+        if (std::filesystem::is_regular_file(rerankerV2Path, v2Ec)) {
+            hp_ime::RerankerV2Engine rerankerV2;
+            const auto t4 = Clock::now();
+            const bool okV2 = rerankerV2.init(rerankerV2Path);
+            const auto t5 = Clock::now();
+            rerankerV2Ms = elapsedMs(t4, t5);
+            std::cout << "  RerankerV2Engine::init (reranker_v2.bin)     : "
+                      << (okV2 ? "OK" : "FAILED") << " (" << rerankerV2Ms << " ms"
+                      << ", trees=" << rerankerV2.numTrees()
+                      << ", vocab=" << rerankerV2.vocabSize() << ")\n";
+        } else {
+            std::cout << "  RerankerV2Engine::init (reranker_v2.bin)     : SKIPPED (fallback to GruV1)\n";
+        }
+
+        std::cout << "  First-pass Combined (Stage1 + V1 + V2)       : "
+                  << (stage1Ms + rerankerMs + rerankerV2Ms) << " ms\n";
+        std::cout << "  GruV1 x86 SIMD Dispatch                      : "
                   << simdDisplayName(reranker.activeBackendName()) << "\n";
     }
 
@@ -186,11 +220,16 @@ int main(int argc, char** argv) {
               << "  EngineRuntime::initEnginesOnly (warm reload) : "
               << (rtOk ? "OK" : "FAILED") << " (" << elapsedMs(rt0, rt1) << " ms)\n";
     std::cout << "  Active Reranker Backend                      : "
+              << rerankerBackendDisplayName(runtime.activeRerankerBackend()) << "\n";
+    std::cout << "  Optional Stage1 Assets                       : "
+              << "en_dict=" << (runtime.stage1().hasEnDict() ? "ON" : "OFF")
+              << ", bio_tagger=" << (runtime.stage1().hasBioTagger() ? "ON" : "OFF") << "\n";
+    std::cout << "  GruV1 Fallback SIMD                          : "
               << simdDisplayName(runtime.reranker().activeBackendName()) << "\n\n" << std::flush;
     if (!rtOk) return 1;
 
     // 3. 変換エンジン単体ベンチマーク
-    std::cout << "[2] Core Conversion Engine Benchmark (Romaji -> Viterbi -> GRU Reranker -> Candidates)\n";
+    std::cout << "[2] Core Conversion Engine Benchmark (Romaji -> Viterbi -> Active Reranker -> Candidates)\n";
     {
         auto workspace = std::make_unique<mokz::EngineWorkspace>();
         mokz::MokzSession session(runtime, *workspace);

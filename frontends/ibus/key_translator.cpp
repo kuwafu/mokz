@@ -141,6 +141,12 @@ mokz::KeyEvent translateIBusKey(std::uint32_t keyval,
     case kKeyF10:
         ev.code = mokz::KeyCode::F10;
         return ev;
+    case kKeyHenkan:
+        ev.code = mokz::KeyCode::Convert;
+        return ev;
+    case kKeyMuhenkan:
+        ev.code = mokz::KeyCode::NonConvert;
+        return ev;
     case kKeyKPSubtract:
         ev.code  = mokz::KeyCode::PrintableAscii;
         ev.ascii = '-';
@@ -164,8 +170,6 @@ mokz::KeyEvent translateIBusKey(std::uint32_t keyval,
     // IME 切替トグルキーは非消費としてアプリ・IBus へ透過
     case kKeyZenkakuHankaku:
     case kKeyKanji:
-    case kKeyMuhenkan:
-    case kKeyHenkan:
     case kKeyHiragana:
     case kKeyKatakana:
     case kKeyHiraganaKatakana:
@@ -302,22 +306,7 @@ std::filesystem::path resolveSystemDataDir() {
 }
 
 std::filesystem::path resolveUserDataDir() {
-    const char* envUserDir = std::getenv("MOKZ_USER_DATA_DIR");
-    if (envUserDir && *envUserDir) {
-        return std::filesystem::path(envUserDir);
-    }
-
-    const auto fcitxDefault = mokz::platform::defaultUserDataDir();
-    if (!fcitxDefault.empty()) {
-        return fcitxDefault;
-    }
-
-    const char* xdgDataHome = std::getenv("XDG_DATA_HOME");
-    if (xdgDataHome && *xdgDataHome) {
-        return std::filesystem::path(xdgDataHome) / "fcitx5" / "mokz";
-    }
-
-    return {};
+    return mokz::platform::defaultUserDataDir();
 }
 
 } // namespace mokz::ibus_fe

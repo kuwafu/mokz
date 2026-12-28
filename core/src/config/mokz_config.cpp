@@ -364,6 +364,24 @@ std::filesystem::path resolveDefaultConfigPath() {
 #endif
 }
 
+std::filesystem::path resolveDefaultUserDictPath() {
+#if defined(_WIN32)
+    const std::filesystem::path cfgPath = resolveDefaultConfigPath();
+    if (cfgPath.empty()) return {};
+    std::error_code absEc;
+    const std::filesystem::path absCfg = std::filesystem::absolute(cfgPath, absEc);
+    const std::filesystem::path normCfg = (!absEc && !absCfg.empty())
+                                              ? absCfg.lexically_normal()
+                                              : cfgPath.lexically_normal();
+    if (normCfg.parent_path().empty()) return {};
+    return normCfg.parent_path() / L"user_dict.tsv";
+#else
+    const std::filesystem::path userDir = platform::defaultUserDataDir();
+    if (userDir.empty()) return {};
+    return userDir / "user_dict.tsv";
+#endif
+}
+
 std::string formatDefaultConfigFile(const MokzConfig& config) {
     std::string out;
     out.reserve(384);

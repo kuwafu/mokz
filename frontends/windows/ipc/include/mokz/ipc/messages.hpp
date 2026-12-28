@@ -1,6 +1,6 @@
 #pragma once
 
-// Mokz Named Pipe IPC プロトコル v4 — メッセージ定義と（逆）シリアライズ
+// Mokz Named Pipe IPC プロトコル v5 — メッセージ定義と（逆）シリアライズ
 //
 // mokz_core には依存しない（x86 TSF DLL から利用するため）。サーバー側で
 // mokz::SessionOutput / mokz::KeyEvent との明示的な相互変換を行う。
@@ -24,7 +24,7 @@
 //                       u8 candidates_visible, u32 selected_index, u32 page_size,
 //                       u32 n_items, n * string,
 //                       u32 char_pos, u32 preedit_cursor_byte, u32 active_segment_index,
-//                       u8 temp_ascii_mode, string pending_romaji, u8 ime_open,
+//                       u8 temp_ascii_mode, u8 ime_open,
 //                       u8 single_kanji_expanded, u32 n_item_kinds (0 or n_items), n_item_kinds * u8 kind,
 //                       u32 grid_cols, u8 can_undo_last_commit,
 //                       u8 undo_active, u32 undo_utf8_chars, u32 undo_utf16_units, string undo_expected_text
@@ -63,8 +63,10 @@ enum class KeyCode : std::uint16_t {
     F10            = 18,
     Home           = 19,
     End            = 20,
+    Convert        = 21,
+    NonConvert     = 22,
 };
-inline constexpr std::uint16_t kMaxKeyCodeValue = static_cast<std::uint16_t>(KeyCode::End);
+inline constexpr std::uint16_t kMaxKeyCodeValue = static_cast<std::uint16_t>(KeyCode::NonConvert);
 
 enum KeyModifierBits : std::uint8_t {
     kModNone      = 0,
@@ -148,7 +150,6 @@ struct SessionSnapshot {
     std::uint32_t               preeditCursorByte   = 0;
     std::uint32_t               activeSegmentIndex  = 0;
     bool                        tempAsciiMode       = false;
-    std::string                 pendingRomaji;
     bool                        imeOpen             = true;
     bool                        singleKanjiExpanded = false;
     bool                        canUndoLastCommit   = false;

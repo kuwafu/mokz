@@ -137,9 +137,12 @@ private:
         Escape,
         ShiftEscape,
         CtrlZ,
+        CtrlG,
         BackSpace,
         ShiftBackSpace,
         CtrlBackSpace,
+        CtrlH,
+        CtrlM,
         Delete,
         CtrlDelete,
         CtrlD,
@@ -159,6 +162,8 @@ private:
         PageDown,
         Home,
         End,
+        Convert,
+        NonConvert,
         FnKey,
         Count,
     };
@@ -202,6 +207,7 @@ private:
         SegmentWidthShrink,
         SegmentWidthExpand,
         ConvertToFn,
+        CycleNonConvert,
         PurgeCandidate,
         DigitSelect,
         DigitSelectIfSuggest,
@@ -348,7 +354,8 @@ private:
     static KeyId classifyKeyId(const KeyEvent& ev, char& outUpper, int& outDigit, FnKey& outFn) noexcept;
     static SessionCommand lookupCommand(KeymapProfile profile, SessionState state, KeyId keyId) noexcept;
     ResolvedKeyAction resolveKeyAction(const KeyEvent& ev) const noexcept;
-    SessionOutput handleFnKey(FnKey fnKey);
+    SessionOutput handleFnKey(FnKey fnKey, bool fromNonConvert = false);
+    void clearFnCycleState() noexcept;
     SessionOutput handleTempAsciiKey(const KeyEvent& ev, const ResolvedKeyAction& action);
     SessionOutput handleInputtingKey(const KeyEvent& ev, const ResolvedKeyAction& action);
     SessionOutput handleStage1Key(const KeyEvent& ev, const ResolvedKeyAction& action);
@@ -451,6 +458,10 @@ private:
     bool stage1FromPending_   = false;
     bool singleKanjiExpanded_ = false;
     bool gammaGridExpanded_   = false;
+    FnKey   lastCycleFnKey_   = FnKey::None;
+    uint8_t fnCycleStep_      = 0;
+    bool    fnCycleIsNonConv_ = false;
+    int     fnCycleSegment_   = -1;
     int  charPos_             = 0;
     int  selectedIndex_       = 0;
     int  focusedSegmentIndex_ = 0;

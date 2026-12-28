@@ -335,6 +335,75 @@ MOKZ_TEST(StoragePathsKeepLegacyLinuxUserDataAndSeparateConfigIni) {
     if (!cfgPath.empty()) {
         EXPECT_EQ(cfgPath.parent_path().filename(), fs::path("mokz"));
     }
+
+    // #60 (AUD-15): MOKZ_USER_DATA_DIR / XDG_DATA_HOME 共通解決と既存パス保護
+    const char* prevHomeRaw = std::getenv("HOME");
+    const char* prevXdgRaw  = std::getenv("XDG_DATA_HOME");
+    const char* prevUserRaw = std::getenv("MOKZ_USER_DATA_DIR");
+    const bool hadHome = (prevHomeRaw != nullptr);
+    const bool hadXdg  = (prevXdgRaw != nullptr);
+    const bool hadUser = (prevUserRaw != nullptr);
+    const std::string prevHome = hadHome ? prevHomeRaw : "";
+    const std::string prevXdg  = hadXdg ? prevXdgRaw : "";
+    const std::string prevUser = hadUser ? prevUserRaw : "";
+
+    auto restoreEnv = [&]() {
+        if (hadHome) ::setenv("HOME", prevHome.c_str(), 1); else ::unsetenv("HOME");
+        if (hadXdg)  ::setenv("XDG_DATA_HOME", prevXdg.c_str(), 1); else ::unsetenv("XDG_DATA_HOME");
+        if (hadUser) ::setenv("MOKZ_USER_DATA_DIR", prevUser.c_str(), 1); else ::unsetenv("MOKZ_USER_DATA_DIR");
+    };
+
+    const fs::path tmpRoot   = makeTempDir("user_data_paths");
+    const fs::path fakeHome  = tmpRoot / "home";
+    const fs::path fakeXdg   = tmpRoot / "xdg_data";
+    const fs::path fakeOverride = tmpRoot / "override_dir";
+    const fs::path legacyDir = fakeHome / ".local" / "share" / "fcitx5" / "mokz";
+    const fs::path xdgDir    = fakeXdg / "fcitx5" / "mokz";
+
+    std::error_code ec;
+    fs::create_directories(fakeHome, ec);
+    fs::create_directories(fakeXdg, ec);
+
+    // 1. 新規環境（legacy 未作成）では XDG_DATA_HOME を参照する
+    ::unsetenv("MOKZ_USER_DATA_DIR");
+    ::setenv("HOME", fakeHome.c_str(), 1);
+    ::setenv("XDG_DATA_HOME", fakeXdg.c_str(), 1);
+    EXPECT_EQ(mokz::platform::defaultUserDataDir(), xdgDir);
+    EXPECT_EQ(mokz::resolveDefaultUserDictPath(), xdgDir / "user_dict.tsv");
+
+    // 2. 既存ユーザーの ~/.local/share/fcitx5/mokz があり XDG 側未作成なら既存パスを維持
+    fs::create_directories(legacyDir, ec);
+    EXPECT_EQ(mokz::platform::defaultUserDataDir(), legacyDir);
+    EXPECT_EQ(mokz::resolveDefaultUserDictPath(), legacyDir / "user_dict.tsv");
+
+    // 3. XDG 側ディレクトリも既に存在すれば XDG_DATA_HOME を採用
+    fs::create_directories(xdgDir, ec);
+    EXPECT_EQ(mokz::platform::defaultUserDataDir(), xdgDir);
+    EXPECT_EQ(mokz::resolveDefaultUserDictPath(), xdgDir / "user_dict.tsv");
+
+    // 4. MOKZ_USER_DATA_DIR は最優先
+    ::setenv("MOKZ_USER_DATA_DIR", fakeOverride.c_str(), 1);
+    EXPECT_EQ(mokz::platform::defaultUserDataDir(), fakeOverride);
+    EXPECT_EQ(mokz::resolveDefaultUserDictPath(), fakeOverride / "user_dict.tsv");
+
+    restoreEnv();
+    fs::remove_all(tmpRoot, ec);
+#else
+    // #60 (AUD-15): Windows で MOKZ_CONFIG_PATH 設定時の resolveDefaultUserDictPath() 統一検証
+    const wchar_t* prevCfgRaw = ::_wgetenv(L"MOKZ_CONFIG_PATH");
+    const bool hadCfg = (prevCfgRaw != nullptr);
+    const std::wstring prevCfg = hadCfg ? std::wstring(prevCfgRaw) : std::wstring();
+    const fs::path tmpRoot = makeTempDir("win_user_dict_path");
+    const fs::path customCfg = tmpRoot / L"config.ini";
+    ::_wputenv_s(L"MOKZ_CONFIG_PATH", customCfg.c_str());
+    EXPECT_EQ(mokz::resolveDefaultUserDictPath(), tmpRoot / L"user_dict.tsv");
+    if (hadCfg) {
+        ::_wputenv_s(L"MOKZ_CONFIG_PATH", prevCfg.c_str());
+    } else {
+        ::_wputenv_s(L"MOKZ_CONFIG_PATH", L"");
+    }
+    std::error_code ec;
+    fs::remove_all(tmpRoot, ec);
 #endif
 }
 

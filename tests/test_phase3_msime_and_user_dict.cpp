@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -1346,6 +1347,117 @@ MOKZ_TEST(V222CtrlBackSpaceUndoAndInvalidation) {
         EXPECT_EQ(partial.committedText, std::string("今日は"));
         EXPECT_FALSE(partial.canUndoLastCommit);
         EXPECT_FALSE(session.canUndoLastCommit());
+    }
+
+    std::filesystem::remove_all(synthDir, ec);
+}
+
+// #62 (AUD-19 / AUD-20): JIS 変換/無変換・F9/F10 サイクル・Ctrl+H/M/G/U/I/O/P/T・mozc 限定 z 記号
+MOKZ_TEST(Issue62_JisKeysFnCycleCtrlEmacsAndProfileZSymbols) {
+    const auto synthDir = std::filesystem::temp_directory_path() / "mokz_test_issue62";
+    std::error_code ec;
+    std::filesystem::remove_all(synthDir, ec);
+    EXPECT_TRUE(buildPhase3SyntheticModels(synthDir));
+
+    mokz::EngineRuntime rt;
+    EXPECT_TRUE(rt.init(synthDir, synthDir / "user"));
+
+    auto makeSession = [&](mokz::KeymapProfile profile) {
+        auto s = std::make_unique<mokz::MokzSession>(rt);
+        s->setProfile(profile);
+        return s;
+    };
+    auto typeRaw = [](mokz::MokzSession& s, std::string_view text) {
+        mokz::SessionOutput out;
+        for (char c : text) {
+            out = s.handleKeyEvent(asciiKey(c));
+        }
+        return out;
+    };
+    auto ctrlChar = [](char c) {
+        return mokz::KeyEvent{mokz::KeyCode::PrintableAscii, mokz::KeyMod_Ctrl, c};
+    };
+
+    // 1. IDLE では Convert / NonConvert / Ctrl+H/M/G/U/I/O/P/T すべて PassThrough
+    for (mokz::KeymapProfile prof : {mokz::KeymapProfile::Mozc, mokz::KeymapProfile::MsIme}) {
+        auto s = makeSession(prof);
+        EXPECT_FALSE(s->wouldConsume(specialKey(mokz::KeyCode::Convert)));
+        EXPECT_FALSE(s->wouldConsume(specialKey(mokz::KeyCode::NonConvert)));
+        for (char c : std::string("hmguiopt")) {
+            EXPECT_FALSE(s->wouldConsume(ctrlChar(c)));
+        }
+    }
+
+    // 2. JIS 無変換サイクル (ひらがな -> 全角カナ -> 半角カナ -> ひらがな) と 変換キー
+    {
+        auto s = makeSession(mokz::KeymapProfile::Mozc);
+        typeRaw(*s, "aiu");
+        auto n1 = s->handleKeyEvent(specialKey(mokz::KeyCode::NonConvert));
+        EXPECT_EQ(n1.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_EQ(joinPreedit(n1), std::string("あいう"));
+        auto n2 = s->handleKeyEvent(specialKey(mokz::KeyCode::NonConvert));
+        EXPECT_EQ(joinPreedit(n2), std::string("アイウ"));
+        auto n3 = s->handleKeyEvent(specialKey(mokz::KeyCode::NonConvert));
+        EXPECT_EQ(joinPreedit(n3), std::string("ｱｲｳ"));
+        auto n4 = s->handleKeyEvent(specialKey(mokz::KeyCode::NonConvert));
+        EXPECT_EQ(joinPreedit(n4), std::string("あいう"));
+
+        s->reset();
+        typeRaw(*s, "aiu");
+        auto cv = s->handleKeyEvent(specialKey(mokz::KeyCode::Convert));
+        EXPECT_EQ(cv.mode, mokz::ImeMode::CONVERT_STAGE2);
+    }
+
+    // 3. F9 / F10 連打サイクル（Ctrl+P / Ctrl+T も同一経路でサイクル）
+    {
+        auto s = makeSession(mokz::KeymapProfile::Mozc);
+        typeRaw(*s, "abc");
+        EXPECT_EQ(joinPreedit(s->handleKeyEvent(specialKey(mokz::KeyCode::F9))), std::string("ａｂｃ"));
+        EXPECT_EQ(joinPreedit(s->handleKeyEvent(specialKey(mokz::KeyCode::F9))), std::string("ＡＢＣ"));
+        EXPECT_EQ(joinPreedit(s->handleKeyEvent(ctrlChar('p'))),                  std::string("Ａｂｃ"));
+        EXPECT_EQ(joinPreedit(s->handleKeyEvent(specialKey(mokz::KeyCode::F9))), std::string("ａｂｃ"));
+
+        s->reset();
+        typeRaw(*s, "abc");
+        EXPECT_EQ(joinPreedit(s->handleKeyEvent(specialKey(mokz::KeyCode::F10))), std::string("abc"));
+        EXPECT_EQ(joinPreedit(s->handleKeyEvent(specialKey(mokz::KeyCode::F10))), std::string("ABC"));
+        EXPECT_EQ(joinPreedit(s->handleKeyEvent(ctrlChar('t'))),                   std::string("Abc"));
+        EXPECT_EQ(joinPreedit(s->handleKeyEvent(specialKey(mokz::KeyCode::F10))), std::string("abc"));
+    }
+
+    // 4. Ctrl+U/I/O = F6/F7/F8 および Ctrl+H/M/G (mozc vs msime)
+    {
+        auto mozc = makeSession(mokz::KeymapProfile::Mozc);
+        typeRaw(*mozc, "aiu");
+        EXPECT_EQ(joinPreedit(mozc->handleKeyEvent(ctrlChar('i'))), std::string("アイウ"));
+        EXPECT_EQ(joinPreedit(mozc->handleKeyEvent(ctrlChar('o'))), std::string("ｱｲｳ"));
+        EXPECT_EQ(joinPreedit(mozc->handleKeyEvent(ctrlChar('u'))), std::string("あいう"));
+        // mozc BETA + Ctrl+H / Ctrl+G -> ALPHA
+        EXPECT_EQ(mozc->handleKeyEvent(ctrlChar('h')).mode, mokz::ImeMode::INPUTTING);
+        mozc->handleKeyEvent(specialKey(mokz::KeyCode::Space));
+        EXPECT_EQ(mozc->handleKeyEvent(ctrlChar('g')).mode, mokz::ImeMode::INPUTTING);
+        // mozc ALPHA + Ctrl+M -> Commit
+        auto c = mozc->handleKeyEvent(ctrlChar('m'));
+        EXPECT_EQ(c.committedText, std::string("あいう"));
+        EXPECT_FALSE(c.hasComposition);
+
+        // msime BETA + Ctrl+G -> EPSILON / ALPHA+Ctrl+H -> BackSpace
+        auto ms = makeSession(mokz::KeymapProfile::MsIme);
+        typeRaw(*ms, "aiu");
+        EXPECT_EQ(joinPreedit(ms->handleKeyEvent(ctrlChar('h'))), std::string("あい"));
+        ms->handleKeyEvent(specialKey(mokz::KeyCode::Space));
+        EXPECT_EQ(ms->handleKeyEvent(ctrlChar('g')).mode, mokz::ImeMode::SEGMENT_EDITING);
+        EXPECT_EQ(ms->handleKeyEvent(ctrlChar('g')).mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_EQ(ms->handleKeyEvent(ctrlChar('m')).committedText, std::string("あい"));
+    }
+
+    // 5. z 記号のプロファイル分離 (mozc: "…", msime: "z。")
+    {
+        auto mozc = makeSession(mokz::KeymapProfile::Mozc);
+        EXPECT_EQ(joinPreedit(typeRaw(*mozc, "z.")), std::string("…"));
+
+        auto ms = makeSession(mokz::KeymapProfile::MsIme);
+        EXPECT_EQ(joinPreedit(typeRaw(*ms, "z.")), std::string("z。"));
     }
 
     std::filesystem::remove_all(synthDir, ec);

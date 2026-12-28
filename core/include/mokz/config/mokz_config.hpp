@@ -68,6 +68,11 @@ std::optional<bool>          parseCliToggleValue(std::string_view raw) noexcept;
 // ※ 環境変数 MOKZ_CONFIG_PATH が非空で設定されている場合は最優先（テスト・診断用）。
 std::filesystem::path resolveDefaultConfigPath();
 
+// 既定の user_dict.tsv パス解決（フロントエンド・CLI 共通）
+// Windows: resolveDefaultConfigPath() の親ディレクトリ直下（MOKZ_CONFIG_PATH 指定時は同ディレクトリへ統一）
+// Linux:   platform::defaultUserDataDir() / "user_dict.tsv"（MOKZ_USER_DATA_DIR / XDG_DATA_HOME / 既存パス互換）
+std::filesystem::path resolveDefaultUserDictPath();
+
 // 既定テンプレート生成（docs/IME_SPEC_NEXT.md §1.2 準拠）
 std::string formatDefaultConfigFile(const MokzConfig& config = MokzConfig{});
 

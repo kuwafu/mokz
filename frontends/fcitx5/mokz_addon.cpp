@@ -175,6 +175,12 @@ mokz::KeyEvent translateFcitxKey(const fcitx::Key& rawKey, bool tabHeld) noexcep
     case FcitxKey_F10:
         ev.code = mokz::KeyCode::F10;
         return ev;
+    case FcitxKey_Henkan:
+        ev.code = mokz::KeyCode::Convert;
+        return ev;
+    case FcitxKey_Muhenkan:
+        ev.code = mokz::KeyCode::NonConvert;
+        return ev;
     case FcitxKey_KP_Subtract:
         ev.code  = mokz::KeyCode::PrintableAscii;
         ev.ascii = '-';
@@ -298,14 +304,19 @@ public:
             if (runtime_->userDictEnabled() && !userDataDir.empty()) {
                 userDictWarnings = runtime_->loadUserDictFile(userDataDir / "user_dict.tsv");
             }
+            const auto historyWarnings = runtime_->history().lastLoadWarnings();
             syncUiConfigFromMokz(runtime_->config());
             FCITX_INFO() << "[MokzAddon] config loaded: " << runtime_->formatConfigSummary()
-                         << " warnings=" << (configWarnings.size() + userDictWarnings.size());
+                         << " warnings="
+                         << (configWarnings.size() + userDictWarnings.size() + historyWarnings.size());
             for (const auto& w : configWarnings) {
                 FCITX_WARN() << "[MokzAddon] " << w;
             }
             for (const auto& w : userDictWarnings) {
                 FCITX_WARN() << "[MokzAddon] " << w;
+            }
+            for (const auto& w : historyWarnings) {
+                FCITX_WARN() << "[MokzAddon] [history] " << w;
             }
         } catch (const std::exception& e) {
             FCITX_ERROR() << "[MokzAddon] Exception during EngineRuntime init: " << e.what();
@@ -463,7 +474,7 @@ public:
         std::vector<fcitx::InputMethodEntry> entries;
         entries.emplace_back("mokz", "Mokz", "ja", "mokz")
                .setLabel("あ")
-               .setIcon("input-keyboard");
+               .setIcon("mokz");
         return entries;
     }
 
@@ -532,21 +543,30 @@ public:
         auto* state = stateFor(ic);
         if (!state) return;
 
-        const auto rawSym = event.rawKey().sym();
+        const auto rawKey = event.rawKey();
+        const auto rawSym = rawKey.sym();
+        const auto rawStates = static_cast<unsigned long long>(rawKey.states());
+        constexpr unsigned long long kTabBlockingMask =
+            static_cast<unsigned long long>(fcitx::KeyState::SimpleMask) |
+            static_cast<unsigned long long>(fcitx::KeyState::Hyper2);
+        const bool isTabSym = (rawSym == FcitxKey_Tab || rawSym == FcitxKey_KP_Tab ||
+                               rawSym == FcitxKey_ISO_Left_Tab);
+        const bool isDigit1To9 = (rawSym >= '1' && rawSym <= '9') ||
+                                 (rawSym >= FcitxKey_KP_1 && rawSym <= FcitxKey_KP_9);
+        state->tabHeld = mokz::nextTabHeldState(state->tabHeld, {
+            event.isRelease(),
+            isTabSym,
+            rawSym == FcitxKey_ISO_Left_Tab,
+            rawKey.isModifier(),
+            isDigit1To9,
+            (rawStates & kTabBlockingMask) != 0,
+        });
         if (event.isRelease()) {
-            if (rawSym == FcitxKey_Tab || rawSym == FcitxKey_KP_Tab ||
-                rawSym == FcitxKey_ISO_Left_Tab) {
-                state->tabHeld = false;
-            }
             return;
         }
 
-        if (rawSym == FcitxKey_Tab || rawSym == FcitxKey_KP_Tab) {
-            state->tabHeld = true;
-        }
-
         // rawKey を参照し、Shift+英字を正規化前に確実に捕捉する
-        const mokz::KeyEvent coreEv = translateFcitxKey(event.rawKey(), state->tabHeld);
+        const mokz::KeyEvent coreEv = translateFcitxKey(rawKey, state->tabHeld);
         if (coreEv.code == mokz::KeyCode::Unknown) {
             // #47: Super+* / F1..F5 等の非修飾未対応キーでも IDLE の単発 Undo をクリア（Windows TSF と統一）
             if (!state->session().hasComposition() && !event.rawKey().isModifier()) {
@@ -681,8 +701,15 @@ private:
             return;
         }
         const bool prevUserDict = runtime_->userDictEnabled();
+        const bool prevLearning = runtime_->learningEnabled();
         const auto configPath   = mokz::resolveDefaultConfigPath();
         auto warnings           = runtime_->loadAndApplyConfigFile(configPath);
+        if (!prevLearning && runtime_->learningEnabled()) {
+            auto histWarnings = runtime_->history().lastLoadWarnings();
+            warnings.insert(warnings.end(),
+                            std::make_move_iterator(histWarnings.begin()),
+                            std::make_move_iterator(histWarnings.end()));
+        }
         if (runtime_->userDictEnabled() && (reloadUserDictAlways || !prevUserDict)) {
             auto udWarnings = runtime_->loadUserDictFile();
             warnings.insert(warnings.end(),

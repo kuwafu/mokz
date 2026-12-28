@@ -104,6 +104,27 @@ RpcError mapIoStatus(detail::PipeIoStatus st) noexcept {
     return RpcError::TransportError;
 }
 
+bool isStopSignaled(HANDLE stopEvent) noexcept {
+    return stopEvent != nullptr && ::WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0;
+}
+
+DWORD waitForSingleOrStop(HANDLE hWait, DWORD timeoutMs, HANDLE stopEvent) noexcept {
+    if (stopEvent == nullptr) {
+        return ::WaitForSingleObject(hWait, timeoutMs);
+    }
+    HANDLE handles[2] = {hWait, stopEvent};
+    return ::WaitForMultipleObjects(2, handles, FALSE, timeoutMs);
+}
+
+// キャンセル時は true を返す
+bool sleepCancelable(DWORD ms, HANDLE stopEvent) noexcept {
+    if (stopEvent == nullptr) {
+        ::Sleep(ms);
+        return false;
+    }
+    return ::WaitForSingleObject(stopEvent, ms) == WAIT_OBJECT_0;
+}
+
 } // namespace
 
 std::string_view rpcErrorName(RpcError err) noexcept {
@@ -119,6 +140,8 @@ std::string_view rpcErrorName(RpcError err) noexcept {
     case RpcError::CircuitOpen:    return "CIRCUIT_OPEN";
     case RpcError::EncodeError:    return "ENCODE_ERROR";
     case RpcError::TransportError: return "TRANSPORT_ERROR";
+    case RpcError::Busy:           return "BUSY";
+    case RpcError::Cancelled:      return "CANCELLED";
     }
     return "UNKNOWN";
 }
@@ -229,7 +252,7 @@ std::wstring PipeClient::resolveTrustedServerExePathLocked() const {
 }
 
 PipeClient::AutoStartResult PipeClient::waitForServerReadyEventLocked(
-    bool requireExisting, SteadyClock::time_point waitEnd) const {
+    bool requireExisting, SteadyClock::time_point waitEnd, HANDLE stopEvent) const {
     if (config_.autoStartReadyWaitMs == 0) {
         return AutoStartResult::NotAttempted;
     }
@@ -239,6 +262,9 @@ PipeClient::AutoStartResult PipeClient::waitForServerReadyEventLocked(
     }
 
     for (;;) {
+        if (isStopSignaled(stopEvent)) {
+            return AutoStartResult::Cancelled;
+        }
         HANDLE hReady = ::OpenEventW(READ_CONTROL | SYNCHRONIZE, FALSE, readyName.c_str());
         if (hReady != nullptr) {
             std::uint32_t evIl  = 0;
@@ -251,8 +277,11 @@ PipeClient::AutoStartResult PipeClient::waitForServerReadyEventLocked(
                 return AutoStartResult::EventUntrusted;
             }
             const DWORD rem = detail::remainingTimeoutMs(waitEnd);
-            const DWORD res = ::WaitForSingleObject(hReady, rem);
+            const DWORD res = waitForSingleOrStop(hReady, rem, stopEvent);
             ::CloseHandle(hReady);
+            if (isStopSignaled(stopEvent) || (stopEvent != nullptr && res == WAIT_OBJECT_0 + 1)) {
+                return AutoStartResult::Cancelled;
+            }
             return (res == WAIT_OBJECT_0) ? AutoStartResult::Ready : AutoStartResult::TimedOut;
         }
         const DWORD openErr = ::GetLastError();
@@ -267,14 +296,20 @@ PipeClient::AutoStartResult PipeClient::waitForServerReadyEventLocked(
         if (rem == 0) {
             return AutoStartResult::TimedOut;
         }
-        ::Sleep((std::min<DWORD>)(rem, 10));
+        if (sleepCancelable((std::min<DWORD>)(rem, 10), stopEvent)) {
+            return AutoStartResult::Cancelled;
+        }
     }
 }
 
 PipeClient::AutoStartResult PipeClient::tryAutoStartServerLocked(const std::wstring& pipeName,
                                                                  std::uint32_t* outWinError,
-                                                                 RpcError* outPollError) {
+                                                                 RpcError* outPollError,
+                                                                 HANDLE stopEvent) {
     if (outPollError) *outPollError = RpcError::PipeNotFound;
+    if (isStopSignaled(stopEvent)) {
+        return AutoStartResult::Cancelled;
+    }
     if (!identityReady_ || identity_.isAppContainer) {
         return AutoStartResult::NotAttempted;
     }
@@ -285,12 +320,17 @@ PipeClient::AutoStartResult PipeClient::tryAutoStartServerLocked(const std::wstr
     // 検証済みの Ready Event が存在する場合は、重複起動せず完了待機のみ行う（High IL でも安全）。
     // イベントが未信頼（EventUntrusted）の場合は待機・中断せず起動／パイプ接続へフォールバックする。
     if (config_.autoStartReadyWaitMs > 0 && identity_.isMediumOrHigherNonAppContainer()) {
-        const AutoStartResult existing = waitForServerReadyEventLocked(true, waitEnd);
-        if (existing == AutoStartResult::Ready || existing == AutoStartResult::TimedOut) {
+        const AutoStartResult existing = waitForServerReadyEventLocked(true, waitEnd, stopEvent);
+        if (existing == AutoStartResult::Ready ||
+            existing == AutoStartResult::TimedOut ||
+            existing == AutoStartResult::Cancelled) {
             return existing;
         }
     }
 
+    if (isStopSignaled(stopEvent)) {
+        return AutoStartResult::Cancelled;
+    }
     if (!canAutoStartLocked()) return AutoStartResult::NotAttempted;
 
     const auto now = SteadyClock::now();
@@ -338,8 +378,11 @@ PipeClient::AutoStartResult PipeClient::tryAutoStartServerLocked(const std::wstr
     if (config_.autoStartReadyWaitMs == 0) {
         return AutoStartResult::Ready;
     }
+    if (isStopSignaled(stopEvent)) {
+        return AutoStartResult::Cancelled;
+    }
     const auto postLaunchEnd = SteadyClock::now() + std::chrono::milliseconds(config_.autoStartReadyWaitMs);
-    const AutoStartResult waitRes = waitForServerReadyEventLocked(false, postLaunchEnd);
+    const AutoStartResult waitRes = waitForServerReadyEventLocked(false, postLaunchEnd, stopEvent);
     if (waitRes != AutoStartResult::EventUntrusted) {
         return waitRes;
     }
@@ -347,9 +390,15 @@ PipeClient::AutoStartResult PipeClient::tryAutoStartServerLocked(const std::wstr
     // 2-1: readyEvent がスクワッティング等で検証失敗した場合はイベントを信用せず、
     // 実パイプの出現を上限 postLaunchEnd までポーリングして verifyConnectedPipeServer() で認証する。
     for (;;) {
-        const RpcError pollErr = openPipeOnceLocked(pipeName, postLaunchEnd, outWinError);
+        if (isStopSignaled(stopEvent)) {
+            return AutoStartResult::Cancelled;
+        }
+        const RpcError pollErr = openPipeOnceLocked(pipeName, postLaunchEnd, outWinError, stopEvent);
         if (pollErr == RpcError::Ok) {
             return AutoStartResult::Ready;
+        }
+        if (pollErr == RpcError::Cancelled) {
+            return AutoStartResult::Cancelled;
         }
         if (pollErr != RpcError::PipeNotFound) {
             if (outPollError) *outPollError = pollErr;
@@ -359,16 +408,23 @@ PipeClient::AutoStartResult PipeClient::tryAutoStartServerLocked(const std::wstr
         if (rem == 0) {
             return AutoStartResult::TimedOut;
         }
-        ::Sleep((std::min<DWORD>)(rem, 25));
+        if (sleepCancelable((std::min<DWORD>)(rem, 25), stopEvent)) {
+            return AutoStartResult::Cancelled;
+        }
     }
 }
 
 RpcError PipeClient::openPipeOnceLocked(const std::wstring& pipeName,
                                         SteadyClock::time_point deadline,
-                                        std::uint32_t* outWinError) {
+                                        std::uint32_t* outWinError,
+                                        HANDLE stopEvent) {
     if (outWinError) *outWinError = ERROR_SUCCESS;
 
     for (;;) {
+        if (isStopSignaled(stopEvent)) {
+            if (outWinError) *outWinError = ERROR_OPERATION_ABORTED;
+            return RpcError::Cancelled;
+        }
         // 重要: AppContainer DACL (0x0012019B) は FILE_CREATE_PIPE_INSTANCE (0x0004) を除外しているため、
         // GENERIC_WRITE を含む指定は AppContainer 側で ACCESS_DENIED になる。
         // 必ず kPipeAppContainerAccessMask (0x0012019B) + SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION を使う。
@@ -390,6 +446,11 @@ RpcError PipeClient::openPipeOnceLocked(const std::wstring& pipeName,
                 if (outWinError) *outWinError = verifyErr != ERROR_SUCCESS ? verifyErr : ERROR_ACCESS_DENIED;
                 return RpcError::AccessDenied;
             }
+            if (isStopSignaled(stopEvent)) {
+                ::CloseHandle(h);
+                if (outWinError) *outWinError = ERROR_OPERATION_ABORTED;
+                return RpcError::Cancelled;
+            }
             pipe_ = h;
             return RpcError::Ok;
         }
@@ -408,6 +469,14 @@ RpcError PipeClient::openPipeOnceLocked(const std::wstring& pipeName,
             if (rem == 0) {
                 if (outWinError) *outWinError = ERROR_TIMEOUT;
                 return RpcError::Timeout;
+            }
+            if (stopEvent != nullptr) {
+                // WaitNamedPipeW は外部 stopEvent で中断できないため短周期スリープで再試行する
+                if (sleepCancelable((std::min<DWORD>)(rem, 25), stopEvent)) {
+                    if (outWinError) *outWinError = ERROR_OPERATION_ABORTED;
+                    return RpcError::Cancelled;
+                }
+                continue;
             }
             if (!::WaitNamedPipeW(pipeName.c_str(), rem)) {
                 const DWORD waitErr = ::GetLastError();
@@ -432,12 +501,25 @@ RpcError PipeClient::openPipeOnceLocked(const std::wstring& pipeName,
 
 RpcError PipeClient::connect(std::uint32_t* outWinError) {
     std::lock_guard lock(mutex_);
-    return connectLocked(outWinError);
+    return connectLocked(outWinError, nullptr);
 }
 
-RpcError PipeClient::connectLocked(std::uint32_t* outWinError) {
+RpcError PipeClient::tryConnect(std::uint32_t* outWinError) {
+    std::unique_lock lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        if (outWinError) *outWinError = ERROR_BUSY;
+        return RpcError::Busy;
+    }
+    return connectLocked(outWinError, nullptr);
+}
+
+RpcError PipeClient::connectLocked(std::uint32_t* outWinError, HANDLE stopEvent) {
     if (outWinError) *outWinError = ERROR_SUCCESS;
 
+    if (isStopSignaled(stopEvent)) {
+        if (outWinError) *outWinError = ERROR_OPERATION_ABORTED;
+        return RpcError::Cancelled;
+    }
     if (pipe_ != INVALID_HANDLE_VALUE && state_.load(std::memory_order_acquire) == ClientState::Connected) {
         return RpcError::Ok;
     }
@@ -465,11 +547,16 @@ RpcError PipeClient::connectLocked(std::uint32_t* outWinError) {
     }
 
     const auto deadline = SteadyClock::now() + std::chrono::milliseconds(config_.connectTimeoutMs);
-    RpcError err = openPipeOnceLocked(pipeName, deadline, outWinError);
+    RpcError err = openPipeOnceLocked(pipeName, deadline, outWinError, stopEvent);
 
     if (err == RpcError::PipeNotFound) {
         RpcError pollErr = RpcError::PipeNotFound;
-        const AutoStartResult startRes = tryAutoStartServerLocked(pipeName, outWinError, &pollErr);
+        const AutoStartResult startRes = tryAutoStartServerLocked(pipeName, outWinError, &pollErr, stopEvent);
+        if (startRes == AutoStartResult::Cancelled) {
+            closePipeLocked();
+            if (outWinError) *outWinError = ERROR_OPERATION_ABORTED;
+            return RpcError::Cancelled;
+        }
         if (pipe_ != INVALID_HANDLE_VALUE) {
             err = RpcError::Ok;
         } else if (pollErr != RpcError::PipeNotFound) {
@@ -477,7 +564,7 @@ RpcError PipeClient::connectLocked(std::uint32_t* outWinError) {
             err = pollErr;
         } else if (startRes == AutoStartResult::Ready || startRes == AutoStartResult::TimedOut) {
             const auto retryDeadline = SteadyClock::now() + std::chrono::milliseconds(config_.connectTimeoutMs);
-            err = openPipeOnceLocked(pipeName, retryDeadline, outWinError);
+            err = openPipeOnceLocked(pipeName, retryDeadline, outWinError, stopEvent);
             if (err == RpcError::PipeNotFound && startRes == AutoStartResult::TimedOut) {
                 err = RpcError::Timeout;
                 if (outWinError) *outWinError = ERROR_TIMEOUT;
@@ -485,6 +572,11 @@ RpcError PipeClient::connectLocked(std::uint32_t* outWinError) {
         }
     }
 
+    if (err == RpcError::Cancelled) {
+        // Deactivate キャンセル時はサーキットブレーカーを汚染せず切断のみ行う
+        closePipeLocked();
+        return RpcError::Cancelled;
+    }
     if (err == RpcError::Ok) {
         recordSuccessLocked();
         return RpcError::Ok;
@@ -495,14 +587,20 @@ RpcError PipeClient::connectLocked(std::uint32_t* outWinError) {
 }
 
 template <class Req, class Resp>
-RpcResult<Resp> PipeClient::callRpcLocked(MsgType reqType, const Req& req) {
+RpcResult<Resp> PipeClient::callRpcLocked(MsgType reqType, const Req& req, HANDLE stopEvent) {
     RpcResult<Resp> result;
 
     std::uint32_t winErr = 0;
-    const RpcError connErr = connectLocked(&winErr);
+    const RpcError connErr = connectLocked(&winErr, stopEvent);
     if (connErr != RpcError::Ok) {
         result.error    = connErr;
         result.winError = winErr;
+        return result;
+    }
+    if (isStopSignaled(stopEvent)) {
+        closePipeLocked();
+        result.error    = RpcError::Cancelled;
+        result.winError = ERROR_OPERATION_ABORTED;
         return result;
     }
 
@@ -518,8 +616,14 @@ RpcResult<Resp> PipeClient::callRpcLocked(MsgType reqType, const Req& req) {
     DWORD ioWinErr         = 0;
 
     const detail::PipeIoStatus wSt = detail::overlappedWriteAll(
-        pipe_, ioEvent_, nullptr, frame.data(), frame.size(), writeMs, &ioWinErr);
+        pipe_, ioEvent_, stopEvent, frame.data(), frame.size(), writeMs, &ioWinErr);
     if (wSt != detail::PipeIoStatus::Ok) {
+        if (wSt == detail::PipeIoStatus::Cancelled && stopEvent != nullptr) {
+            closePipeLocked();
+            result.error    = RpcError::Cancelled;
+            result.winError = ERROR_OPERATION_ABORTED;
+            return result;
+        }
         recordFailureLocked();
         result.error    = mapIoStatus(wSt);
         result.winError = ioWinErr;
@@ -539,8 +643,14 @@ RpcResult<Resp> PipeClient::callRpcLocked(MsgType reqType, const Req& req) {
     HeaderError               hdrErr = HeaderError::None;
 
     const detail::PipeIoStatus rSt = detail::readFrame(
-        pipe_, ioEvent_, nullptr, readMs, readMs, respHdr, respPayload, &hdrErr, &ioWinErr);
+        pipe_, ioEvent_, stopEvent, readMs, readMs, respHdr, respPayload, &hdrErr, &ioWinErr);
     if (rSt != detail::PipeIoStatus::Ok) {
+        if (rSt == detail::PipeIoStatus::Cancelled && stopEvent != nullptr) {
+            closePipeLocked();
+            result.error    = RpcError::Cancelled;
+            result.winError = ERROR_OPERATION_ABORTED;
+            return result;
+        }
         recordFailureLocked();
         result.error    = mapIoStatus(rSt);
         result.winError = ioWinErr;
@@ -568,14 +678,25 @@ RpcResult<Resp> PipeClient::callRpcLocked(MsgType reqType, const Req& req) {
     return result;
 }
 
-RpcResult<PongResponse> PipeClient::ping(std::uint64_t token) {
+RpcResult<PongResponse> PipeClient::ping(std::uint64_t token, HANDLE stopEvent) {
     std::lock_guard lock(mutex_);
-    return callRpcLocked<PingRequest, PongResponse>(MsgType::Ping, PingRequest{token});
+    return callRpcLocked<PingRequest, PongResponse>(MsgType::Ping, PingRequest{token}, stopEvent);
 }
 
 RpcResult<SessionStateResponse> PipeClient::createSession(const CreateSessionRequest& req) {
     std::lock_guard lock(mutex_);
-    return callRpcLocked<CreateSessionRequest, SessionStateResponse>(MsgType::CreateSession, req);
+    return callRpcLocked<CreateSessionRequest, SessionStateResponse>(MsgType::CreateSession, req, nullptr);
+}
+
+RpcResult<SessionStateResponse> PipeClient::tryCreateSession(const CreateSessionRequest& req) {
+    std::unique_lock lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        RpcResult<SessionStateResponse> res;
+        res.error    = RpcError::Busy;
+        res.winError = ERROR_BUSY;
+        return res;
+    }
+    return callRpcLocked<CreateSessionRequest, SessionStateResponse>(MsgType::CreateSession, req, nullptr);
 }
 
 RpcResult<SessionStateResponse> PipeClient::destroySession(std::uint64_t sessionId) {

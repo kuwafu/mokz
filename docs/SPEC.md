@@ -15,7 +15,7 @@
 | `cli/` | 依存最小の設定・ユーザー辞書管理 CLI（`mokz` / `mokz.exe`、`mokz_core` 非依存） |
 | `frontends/fcitx5/` | Linux Fcitx5 アドオン（`libmokz.so`、インプロセス動作、`fcitx5-configtool` 統合） |
 | `frontends/ibus/` | Linux IBus エンジン（`ibus-engine-mokz`、別プロセス動作、`mokz.xml` 登録） |
-| `frontends/windows/ipc/` | Named Pipe IPC プロトコル v4＋Win32 セキュリティ/トランスポート（`mokz_ipc`、`mokz_core` 非依存で x86/x64 共用） |
+| `frontends/windows/ipc/` | Named Pipe IPC プロトコル v5＋Win32 セキュリティ/トランスポート（`mokz_ipc`、`mokz_core` 非依存で x86/x64 共用） |
 | `frontends/windows/server/` | OS 非依存サーバーコア（`mokz_server_core`）＋Windows x64 常駐変換サーバー・トレイアイコン（`mokz_server.exe`） |
 | `frontends/windows/tsf/` | OS 非依存キー変換・ミラーキャッシュ・キュー（`mokz_tsf_logic`）＋薄い TSF TIP DLL（`mokz_tsf_x64.dll` / `mokz_tsf_x86.dll`、`mokz_core` 非依存） |
 | `frontends/windows/settings/` | Windows Win32 設定 GUI（`mokz_settings.exe`、`mokz_core` 非依存） |
@@ -83,37 +83,30 @@
 | `bio_tagger.bin` | `55,744 B` (`dict_tools/bio_tagger.bin`) | `BioTaggerHeader` (`"MOKZBIO1"`, v1, 64B, INT8 1D-CNN 3 層 `53,700` params, `max_len=64`, 4 クラス) | **任意**。欠落時は `stage1_.hasBioTagger() == false` で OOV BIO 注入のみ無効化 |
 | `reranker_v2.bin` | `178,560 B` (`dict_tools/reranker_v2.bin`) | `RerankerV2Header` (`"MYRNKV2\0"`, v1, 64B, `vocab=2917`, `num_trees=87`, `gbdt_feature_dim=69`, `total_nodes=2505`) | **任意（既定メイン）**。欠落・検証失敗時は `EngineRuntime::activeRerankerBackend` が自動的に `RerankerBackend::GruV1`（`reranker.bin`）へフォールバック |
 
-### 2.2 ユーザー辞書（`user_dict.tsv` / `user_dict.g<gen>.p<pid>.bin`）
+### 2.2 ユーザー辞書（`user_dict.tsv` / `UserDictSnapshot`）
 
 - **正本 TSV (`core/include/mokz/storage/user_dict.hpp::UserDict`, `core/src/storage/user_dict.cpp`)**:
   - 形式: UTF-8（BOM 任意）、`読み\t表記\t品詞`（2〜3 列）、空行・`#` 行無視（インポート時のみ `!` 行コメント扱い・4 列目以降無視）。
   - 品詞マップ（`core/src/storage/user_dict_import.cpp::mapUserDictPosCategoryToId`）: 一般名詞/空欄 `1851` (`UserDict::kDefaultPosId`)、サ変名詞 `1841`、固有名詞 `1920`、人名 `1921`、名 `1922`、姓 `1923`、地名 `1924`、接尾人名 `1999`、数詞 `2044`（既定コスト `UserDict::kDefaultCost = 1500`）。未知カテゴリはロード時 `1851`＋警告、インポート時 `"名詞"` 正規化。
   - 上限: `UserDict::kMaxFileBytes = 2 MiB`、`UserDict::kMaxEntries = 20000u`、`UserDict::kMaxWarnings = 64u`。
-- **RO mmap バイナリキャッシュ (`core/include/mokz/storage/user_dict_bin.hpp::MappedUserDict`, `core/src/storage/user_dict_bin.cpp`)**:
-  - ヘッダ: `UserDictBinHeader` (64B, magic `"MKZUDIC1"`, v1, 64B アライン済みテーブル、末尾までの `payload_crc32c`)。上限 `MappedUserDict::kMaxFileBytes = 16 MiB`。
-  - `MappedUserDict::open` と `probeGeneration` は共通ヘルパ `validateUserDictHeaderAndPayload` でサイズ上限・テーブル境界・CRC32C を検証する。
-  - 世代管理: `<stem>.g<gen>.p<pid>.bin` 命名（旧 `<stem>.g<gen>.bin` も `pid=0` として認識）で Win32 NTFS 上の `MapViewOfFile` 中上書き拒否を回避。退避済みマップは `UserDict::retiredBins_`（`weak_ptr`）で解放確認後に削除し、他プロセス世代は `isPidDefinitelyDead`（POSIX `kill(pid,0)==-1 && errno==ESRCH` / Win32 `OpenProcess` `ERROR_INVALID_PARAMETER` または `GetExitCodeProcess != STILL_ACTIVE`、`ERROR_ACCESS_DENIED` は生存扱い）で安全掃討。
+- **インメモリ単一スナップショット (`core/include/mokz/storage/user_dict.hpp::UserDictSnapshot`)**:
+  - 旧 `MappedUserDict` / `user_dict.g*.bin` 二重構成は廃止し、不変の `UserDictSnapshot`（`std::shared_ptr<const UserDictSnapshot>` で atomic 差替）に一本化。Stage 1 候補注入（`makeStage1View()`）と Stage 2 後段の $\Delta_{\text{user}}$ 計算が同一スナップショットを参照する。
 - **インポート / エクスポート (`core/src/storage/user_dict_import.cpp`)**:
   - `importUserDictFile`: 元ファイル上限 `kUserDictImportMaxFileBytes = 10 MiB`、先頭 `4096 B` NUL 検査、1 フィールド上限 `kUserDictImportMaxFieldChars = 128` 文字、制御文字拒否、UTF-8 優先＋非 UTF-8 時 CP932 デコード（POSIX `iconv` 出力上限 `kMaxOutputBytes = 32 MiB`、オーバーフローガード付き）、不正行率 90% 超（対象 10 行以上）で中止。`targetDictPath.parent_path() / "user_dict.lock"` に `platform::ScopedFileLock` を取得して Read-Modify-Write を直列化し、重複スキップ＋2 MiB 以内確認後にアトミック置換（0 件追加・失敗時は非破壊）。
-  - `exportUserDictFile`: 同一 `user_dict.lock` 下で 2 MiB 以内・UTF-8 検証済みの BOM 除去 TSV をアトミック書出。
-- **破損・失敗時復旧**: TSV 読込失敗時は直前の有効 `activeSnapshot_` / `mappedDict_` を保持＋警告。`.bin` コンパイル/mmap 失敗時は警告を出して `mappedDict_` をリセットし、**インメモリ `activeSnapshot_` のみ（Stage 1 注入有効、`Δ_user = 0.0f`）へフォールバック**して継続する。
+  - `exportUserDictFile`: 同一 `user_dict.lock` 下で 2 MiB 以内・UTF-8 検証済みの BOM 除去 TSV を `AtomicWriteParentPolicy::PreserveExistingParent` でアトミック書出（既存親ディレクトリの DACL / 権限を一切変更しない）。`entryCount` は空行・`#`/`!` コメント行・不正行・重複を除外した実エントリ件数を返す。
+- **破損・失敗時復旧**: TSV 読込失敗時は直前の有効 `activeSnapshot_` を保持＋警告。
 
-### 2.3 学習履歴（`history.bin` / `user_history.dat` / `user_history.dat.decay`）
+### 2.3 学習履歴（`history.bin` 単一正本・移行読込互換）
 
 - **`history.bin` (`core/include/mokz/storage/history_bin.hpp::HistoryBin`, `core/src/storage/history_bin.cpp`)**:
-  - RW mmap オープンアドレス表（案 A）。`HistoryBinHeader` (64B, magic `"MKZHIST1"`, v1, 先頭 56B CRC32C) + `HistoryBinSlot` (128B, FNV-1a `key_hash`, seqlock `seq`, `state`, `commit_count`, `undo_count`, `last_tick`, `last_undo_tick`, `score_ema`, `yomi[48]`, `surface[48]`)。
+  - RW mmap オープンアドレス表（単一正本）。`HistoryBinHeader` (64B, magic `"MKZHIST1"`, v1, `flags` の `kHeaderFlagRetired = 1u`, 先頭 56B CRC32C) + `HistoryBinSlot` (128B, FNV-1a `key_hash`, seqlock `seq`, `state`, `commit_count`, `undo_count`, `last_tick`, `last_undo_tick`, `score_ema`, `yomi[48]`, `surface[48]`)。
   - 容量: `kDefaultCapacity = 16384u`（約 2 MiB: `2,097,216 B`）〜 `kMaxCapacity = 65536u`（約 8 MiB: `8,388,672 B`）。キー上限 `kMaxKeyFieldBytes = 47u` B。
-  - ロック: プロセス内 `std::shared_mutex` ＋ プロセス間 `platform::ScopedFileLock`（`user_history.lock`、スレッドローカル再入カウンタ対応）。`recordCommit` / `recordUndo` / `removeBySurface` / `seedEntries` / `compactNow` すべて `ScopedFileLock` 保護下。
-  - 破損時退避: シンボリックリンクは即拒否、通常ファイルの不整合時は `<path>.corrupt.<unix_ts>` へ退避して新規作成し、`HistoryManager` がレガシー履歴から自動再シード＋警告記録（`lastLoadWarnings_`）。
-  - GC・リサイズ (`compactOrResizeLocked`): 一時ファイル `<path>.gc.tmp.*` 書出＋`fsync`/`FlushFileBuffers` → `file_.close()` → `platform::atomicReplaceFile` → 再オープン＋ヘッダ検証。再オープン失敗時は警告フラグ（`lastWarning_`）を立て、以後の操作は安全に no-op 化。
-- **`user_history.dat` & `user_history.dat.decay` (`core/include/mokz/storage/history_manager.hpp`, `decay_history.hpp`)**:
-  - `user_history.dat`: 追記ログ（`type == 1` unigram のみ書出、`type == 2` 旧 bigram は読込時スキップで後方互換）。`MAX_UNI_HISTORY = 1000`, `MAX_LOAD_HISTORY_SIZE = 200`, `MAX_HISTORY_FILE_BYTES = 512 KiB` でコンパクション、`MAX_LOAD_HISTORY_FILE_BYTES = 4 MiB`。
-  - `user_history.dat.decay`: `DecayHistory::FILE_MAGIC = 0x44434132`, `HistoryRecord` (262B), `MAX_CAPACITY = 256`, `MAX_WORD_YOMI_BYTES = 24` B（読み約 8 文字）。`DECAY_FLUSH_EVERY_COMMITS = 16u` または `DECAY_FLUSH_INTERVAL = 10s` で原子的バッチ保存。破損時は読込スキップ＋警告。
-- **三者整合と再シード (`HistoryManager::loadFromCurrentPathsLocked` / `recordCommit` / `recordUndo` / `purgeWord`)**:
-  - `recordCommit`: 読み 25〜47B は `HistoryBin::isStorableKey` のみ満たし `history.bin` 単独学習（`DecayHistory` の 24B 契約を壊さない）。24B 以下は三者すべて更新。
-  - `recordUndo`: `historyBin_.recordUndo` と `decayHistory_.recordUndo` の両方を更新し、`DecayHistory::UndoOutcome::Removed` または `historyBin_` 実効スコア `<= 0` なら `commitHistory_` / `user_history.dat` からも削除して再シード時の復活を防止。
-  - 再シード: `history.bin` 新規作成/破損再作成時、`decayHistory_` の減衰済み実スコア（0 減衰済みキーも `seenKeys` 登録して復活抑止）を優先し、残余のみ `commitHistory_`（`kInitialScoreEma = 1.0f`）でシード。
-  - `learning = false`: ディスク上の 3 ファイルを削除せず、メモリ解放・読込/書込/参照を全遮断。
+  - ロック・ホットパス最適化: プロセス内 `std::shared_mutex` ＋ プロセス間 `platform::ScopedFileLock`（`user_history.lock`、スレッドローカル再入カウンタ対応）。`collectExact` / `collectPrefix` / `collectSnapshot` は `seqlockSpinBackoff()`（syscall 0 回 pause/backoff）で競合読取し、読取側の `RwMappedFile::probeFileIdentity()` は `kReadIdentityProbeIntervalMs = 1000` ms に間引く。
+  - 破損時退避: シンボリックリンクは即拒否、通常ファイルの不整合時は `<path>.corrupt.<unix_ts>` へ退避して新規作成し、`HistoryManager` が初回移行時のみレガシー履歴（`user_history.dat` / `user_history.dat.decay`）から再シード＋警告記録（`lastLoadWarnings_`）。`kHeaderFlagRetired` が立った旧 unlinked inode は再マップ対象として非 quarantine で安全に再オープンする。
+  - GC・リサイズ (`compactOrResizeLocked`): 一時ファイル `<path>.gc.tmp.*` 書出＋`fsync`/`FlushFileBuffers` → `file_.close()` → `platform::atomicReplaceFile` → 置換成功後に旧ヘッダへ `kHeaderFlagRetired` を立てて再オープン＋ヘッダ検証。再オープン失敗時は警告フラグ（`lastWarning_`）を立て、以後の操作は安全に no-op 化。
+- **レガシー移行・互換 (`core/include/mokz/storage/history_manager.hpp`, `decay_history.hpp`)**:
+  - 現行の書出正本は `history.bin` のみ（`user_history.dat` / `user_history.dat.decay` は新規書出せず、既存ファイルからの初回再シード互換読込のみ残置）。
+  - `learning = false`: ディスク上の既存ファイルを削除せず、メモリ解放・読込/書込/参照を全遮断。
 
 ### 2.4 `config.ini` とパス・原子的書出
 
@@ -148,7 +141,7 @@
   - **$S_{\text{base}}$**:
     - `CnnGbdtV2`: `RerankerV2` 出力から、読み文字数 `<= reranker_v2_guard_max_yomi_chars (3)` のときのみ `cand_node_penalties[i] * reranker_v2_penalty_scale (0.0012f)` を減算（4 文字以上は `0.0f`）。
     - `GruV1`: `-saturateCombineGruCost(stage1Cost, gruScore, gru_v1_lm_weight=600.0f) * unified_rescore_cost_scale (0.0012f)`。
-  - **$\Delta_{\text{user}}$ (`computeUserDictDeltaLogOdds`)**: `effectiveUserDictRescore()` かつ `MappedUserDict` 有効時、全体一致または `kBeamFlagUserDict` セグメント合算で `clamp(Σ(0.85f + score_boost_q8 / 256.0f), -4.0f, 4.0f)`（`kUserDictBaseBoostLogOdds = 0.85f`, `kUserDictMaxBoostLogOdds = 4.0f`）。
+  - **$\Delta_{\text{user}}$ (`computeUserDictDeltaLogOdds`)**: `effectiveUserDictRescore()` かつ `UserDictSnapshot` 有効時、全体一致または `kBeamFlagUserDict` セグメント合算で `clamp(Σ(0.85f + score_boost_q8 / 256.0f), -4.0f, 4.0f)`（`kUserDictBaseBoostLogOdds = 0.85f`, `kUserDictMaxBoostLogOdds = 4.0f`）。
   - **$\Delta_{\text{hist}}$ (`computeHistoryDeltaLogOdds`)**: `effectiveLearningRescore()` 時、`clamp(0.85f * log1p(effectiveScore), 0.0f, 2.4f)`（`kHistLogOddsWeight = 0.85f`, `kHistMaxBoostLogOdds = 2.4f`）。
   - **`S1F_HISTORY_*` 二重計上防止**: `ViterbiEngine::attachHistoryFeatures` が `S1F_HISTORY_DECAY_EXACT` / `S1F_HISTORY_COMMIT_EXACT` を常に `0.0f` 固定とする。
   - **強制先頭差し込み禁止**: `enginesReady() == true` の通常経路では `CandidateBuilder` 側での履歴・ユーザー辞書先頭強制挿入を行わず、統一対数オッズ式へ一本化。
@@ -162,9 +155,10 @@
 ### 3.3 学習・推論間の既知制約（現行モデル `mokz-models-v2.3.0` 互換境界）
 
 1. **`gbdt_feature_dim == 69`・CNN 構造の厳格固定**: `RerankerV2Engine::initFromMemory` が `kStage1FeatureDim(46) + kLeftContextFeatureDim(8) + CNN(8) + 交互作用(7) == 69` と全層チャネル数をアサート検証。次元変更には `reranker_v2.bin` 再学習またはバージョンゲートが必須（Issue `#41`）。
-2. **`user_dict` の `reranker_v2` 特徴量非包含**: `Stage1FeatIdx` にユーザー辞書フラグが無く、`dict_tools/collect_stage1_candidates.cpp` も `user_dict = nullptr` で収集（Issue `#41`）。また `MappedUserDict` の `compileToFileAtomically` 失敗時は Stage 1 注入のみ動き `Δ_user = 0.0f` となる。
+2. **`user_dict` の `reranker_v2` 特徴量非包含**: `Stage1FeatIdx` にユーザー辞書フラグが無く、`dict_tools/collect_stage1_candidates.cpp` も `user_dict = nullptr` で収集（Issue `#41`）。
 3. **`cand_node_penalties` の後段外付け**: 学習データには含まれず推論時の読み 3 文字以下のみ外付け減算（Issue `#41`）。
 4. **`alignPtr` 適用条件の不均一**: `CandidateBuilder::buildConversionCandidatesDynamic` の文節 N-best 再採点および未確定ローマ字あり時の `updateInputtingSuggestions` は `dualView = nullptr` を渡すため `en_dict.bin` / `bio_tagger.bin` が発動しない（Issue `#41`）。
+5. **長文・スクラッチ安全性**: `FallbackScratch::kBufCap` を `kMaxPreeditBytes * 2u + 64u`（8,256 B）へ拡張し、120 文字超入力のチャンク分割と `restoreGammaBackup` 配線を適用済み（`#56`, `#51`）。
 
 ---
 
@@ -172,7 +166,7 @@
 
 > 注: 以下は実コードの契約定義であり、Windows 実機（AppContainer・Explorer・スリープ復帰）での動作自体は **この環境では確認不可**（Windows CI のユニットテスト通過と実機確認は別扱い）。
 
-### 4.1 Named Pipe セキュリティ・認証・プロトコル v4
+### 4.1 Named Pipe セキュリティ・認証・プロトコル v5
 
 - **オブジェクト命名 (`frontends/windows/ipc/src/pipe_names.cpp`)**:
   - パイプ: `\\.\pipe\mokz-ipc-v1-<SessionId>-<UserSidHash16>`（`UserSidHash16` は検証済み SID の SHA-256 先頭 16 桁）
@@ -188,7 +182,8 @@
   - サーバー→クライアント二段認証 (`pipe_server_win32.cpp::PipeServer::workerLoop` + `verifyConnectedPipeClient`): 固定 24B ヘッダ読取完了直後に `ImpersonateNamedPipeClient` → `OpenThreadToken(..., OpenAsSelf=TRUE)` → 即 `RevertToSelf()`（失敗時 `std::terminate()`）で `TokenUser`・`TokenSessionId` 一致を検証し、未特権クォータへ昇格。
   - `readyEvent` スクワッティング対策: サーバー側は `ERROR_ALREADY_EXISTS` 時の所有者/IL 検証失敗または作成失敗でイベント無効化しつつ起動継続。クライアント側 (`PipeClient::waitForServerReadyEventLocked`) は検証失敗/`ERROR_ACCESS_DENIED` で `EventUntrusted` を返し、25ms 間隔で実パイプ出現をポーリングして `verifyConnectedPipeServer` で認証する。
 - **プロトコル定数 (`frontends/windows/ipc/include/mokz/ipc/protocol.hpp`, `messages.hpp`)**:
-  - `kMagic = 0x5A4B4F4Du` (`"MOKZ"`), `kProtocolVersion = 4`, `kFrameHeaderSize = 24`, `kMaxPayloadSize = 256 KiB`, `kMaxCandidates = 1024`, `kMaxCandidateGridCols = 16`。
+  - `kMagic = 0x5A4B4F4Du` (`"MOKZ"`), `kProtocolVersion = 5`（`kProtocolVersionV4 = 4` 等旧版は `VersionMismatch` で安全切断）, `kFrameHeaderSize = 24`, `kMaxPayloadSize = 256 KiB`, `kMaxCandidates = 1024`, `kMaxCandidateGridCols = 16`。
+  - v5 変更点: 未使用の `SessionSnapshot::pendingRomaji` を削除し、`KeyCode::Convert (21)` / `KeyCode::NonConvert (22)` を追加。
   - `MsgType` 全 10 種: `Ping`, `Pong`, `CreateSession`, `DestroySession`, `TestKeyEvent`, `KeyEvent`, `SelectCandidate`, `CommitAction` (`Commit`, `Cancel`, `QueryState`, `SetImeOpen`, `SetImeClose`), `SessionStateResp`, `ShutdownServer`（`VerifiedClientInfo::canShutdownServer()` = 非 AppContainer かつ Medium IL 以上のみ許可）。
 
 ### 4.2 タイムアウト・上限・TTL・サーキットブレーカー定数一覧
@@ -205,9 +200,11 @@
 
 ### 4.3 TSF 状態機械と復旧パス (`frontends/windows/tsf/src/text_service.cpp`, `edit_session_queue.hpp`)
 
-- **`ping(0)` ウォームアップ (`CTextService::scheduleWarmup` / `warmupThreadpoolCallback`)**:
-  - `Disconnected` 時のみスレッドプールへ投入し、`ctx->client->ping(0)` でサーバー Step 1/2 認証を即完了させて `pipe_initial_auth_timeout` (5s) と `maxPendingConnections` 枠消費を解消。
-  - 通常完了後は UI スレッドの `createSession()` との競合および `OnSetFocus` ごとの再接続チャーンを防ぐため切断せず、`Deactivate()` キャンセル時（`ctx->cancelled == true`）のみ `disconnect()`。
+- **`ping(0)` ウォームアップ・中断・非ブロッキング競合回避 (`CTextService::scheduleWarmup` / `warmupThreadpoolCallback` / `WarmupLifecycle`)**:
+  - `Disconnected` 時のみスレッドプールへ投入し、`ctx->client->ping(0, ctx->stopEvent.get())` でサーバー Step 1/2 認証を即完了させて `pipe_initial_auth_timeout` (5s) と `maxPendingConnections` 枠消費を解消。
+  - `WarmupContext` は手動リセット `HANDLE stopEvent`（RAII 管理）と `WarmupLifecycle`（`std::memory_order_seq_cst` の Dekker パターン）を保持し、`Deactivate()` で `SetEvent` して待機・自動起動ポーリング・Overlapped I/O を即時中断する（キャンセル時は `RpcError::Cancelled` を返しサーキットブレーカー非汚染）。
+  - UI スレッドの `OnTestKeyDown` / `ensureRemoteSession` は `PipeClient::tryConnect()` / `tryCreateSession()`（`std::try_to_lock`）を使い、バックグラウンド `ping(0)` と競合中は即 `RpcError::Busy` で `*pfEaten = FALSE` へ逃がす（`handleServerFailure` 非呼出）。
+  - 通常完了後は UI スレッドの `createSession()` との競合および `OnSetFocus` ごとの再接続チャーンを防ぐため切断せず、`Deactivate()` キャンセル時のみ `disconnect()`。
 - **スリープ復帰・再接続後の英語素通り対策 (`ensureRemoteSession` / `flushPendingServerImeOpenSync` / `sendKeyWithRecovery` / `sendTestKeyWithRecovery`)**:
   - `syncStateFromCompartments(false)` で OFF→ON 遷移かつ既存 `sessionId_ != 0` のとき `pendingServerImeOpenSync_ = true` を立て、次回 RPC 前に `SetImeOpen` を送出。
   - `!mirror_.hasComposition` の初回キー（`sendKeyWithRecovery`）に限り、非 `CircuitOpen` 時に `RpcError::Timeout` の再接続リトライ予算を全体で最大 1 回共有（`shouldRetryInitialKeyRpc`）。
@@ -236,17 +233,17 @@
   - `frontends/windows/tsf/src/lang_bar_item.cpp::CLangBarItemButton`: プロファイルアイコンとは独立に、`SystemUsesLightTheme` とハイコントラスト連動の動的 32bpp HICON で「あ / A」を描画・維持。
 - **Windows Server / Settings のテーマ連動**:
   - `frontends/windows/server/mokz_server.rc`（`tray_icon.cpp::loadTrayIconHandle`）および `frontends/windows/settings/mokz_settings.rc`（`settings/src/main.cpp::loadAppIcon`）が `HKCU\...\Personalize\SystemUsesLightTheme` に応じて `IDI_MOKZ_LIGHT` / `IDI_MOKZ_DARK`（取得不可時は `IDI_MOKZ_KELP`）を選択。
-  - `mokz_settings.exe` は `Local\MokzSettingsWindowMutexV1-<userSidHash>` を `buildOwnerOnlySddl` で保護し、Low IL 先取り・先行ハングに耐える単一インスタンス制御と、D&D モーダル（`MokzDictImportDialogV1`, `DictImportDropTarget` + `WM_DROPFILES` フォールバック）および `MOKZ_VERSION` 表示を持つ。
+  - `mokz_settings.exe` は `Local\MokzSettingsWindowMutexV1-<userSidHash>` を `buildOwnerOnlySddl` で保護し、Low IL 先取り・先行ハングに耐える単一インスタンス制御、D&D 取り込みモーダル（`MokzDictImportDialogV1`, `DictImportDropTarget` + `WM_DROPFILES` フォールバック）、「辞書を書き出す…」ボタン（`GetSaveFileNameW` → `exportUserDictFile()` 経由で `PreserveExistingParent` 契約維持、2×2 レイアウト）、および `MOKZ_VERSION` 表示を持つ。
 - **Linux アイコン配置**:
   - `hicolor` テーマ（`mokz-kelp` を `mokz` 名で配置）: `/usr/share/icons/hicolor/scalable/apps/mokz.svg` および `16..256` px の `mokz.png`（`CMakeLists.txt`, `packaging/install.sh`, `build_and_install.sh`, `deb/build-deb.sh`, `arch/PKGBUILD`）。
   - 4 カラー同梱先: `/usr/share/fcitx5/mokz/icons/`（SVG + `png/`）。
-  - 既知のコード側不整合: `packaging/conf/inputmethod/mokz.conf` と `frontends/ibus/mokz.xml.in` は `mokz` を参照する一方、`frontends/fcitx5/mokz_addon.cpp::MokzAddon::listInputMethods` および `frontends/ibus/main.cpp` の非 `--ibus` 登録分岐に旧 `"input-keyboard"` が残存。
+  - 参照アイコン名は `packaging/conf/inputmethod/mokz.conf`・`frontends/ibus/mokz.xml.in`・`frontends/fcitx5/mokz_addon.cpp::MokzAddon::listInputMethods`・`frontends/ibus/main.cpp` 非 `--ibus` 登録分岐のすべてで `"mokz"` へ統一済み。
 
 ### 5.2 自動起動と更新時ユーザーデータ非破壊
 
 - **Windows 自動起動 (`packaging/windows/mokz_deploy_helpers.ps1`, `install.ps1`)**:
   - 既定はタスクスケジューラ `\MokzServer`（`Register-MokzServerLogonTask`: `AtLogOn`, `BUILTIN\Users` `S-1-5-32-545`, `RunLevel Limited`, `ExecutionTimeLimit = 0`, **`MultipleInstances Parallel`**, `RestartCount 3`）。
-  - 登録前に `Test-MokzSafeAutoStartTarget` / `Assert-MokzNoAncestorReparsePoints` / `Test-MokzTrustedWriteSid` で、対象と親階層のリパースポイント不在および非管理者書込 ACE 不在（SYSTEM / Administrators / TrustedInstaller / `NT SERVICE\*` / Domain・Enterprise Admins のみ許可）を検証。満たさないカスタム `-InstallDir` ではタスク・`Run` キーとも登録拒否。
+  - 登録前に `Test-MokzSafeAutoStartTarget` / `Assert-MokzNoAncestorReparsePoints` / `Test-MokzTrustedWriteSid` で、対象と親階層のリパースポイント不在および非管理者書込 ACE 不在（SYSTEM / Administrators / TrustedInstaller / `NT SERVICE\*` / Domain・Enterprise Admins のみ許可）を検証。満たさないカスタム `-InstallDir` は `install.ps1` がファイル配置前に即時中断し、タスク・`Run` キーとも登録拒否する。
   - タスク登録成功時は旧 `HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run\MokzServer` を削除。タスク登録失敗時のみ `Run` キーへフォールバック。
 - **ユーザーデータ保護（全 OS 共通契約）**:
   - Windows `install.ps1` / `uninstall.ps1`（`Assert-MokzSafeInstallDir` 保護付き）、Linux `install.sh` / `uninstall.sh` / `build_and_install.sh` / `.deb` / `PKGBUILD` のいずれも、ユーザーデータ領域（Windows `%LOCALAPPDATA%\Mokz`、Linux `~/.config/mokz/config.ini`・`~/.local/share/fcitx5/mokz/`）を上書き・削除しない。
@@ -266,10 +263,11 @@
 | `learning_rescore` | `bool` | `true` | `true`, `false` | `--learning-rescore <on\|off>` | UI 公開。親 `learning=false` 時は非破壊無効化 |
 | `commit_on_segment_move` | `bool` | `false` | `true`, `false` | なし（手編集のみ） | 上級者向け非公開。GUI/CLI 保存時は既存値温存 |
 
-- **パス・環境変数**:
-  - `MOKZ_CONFIG_PATH`: `config.ini` 最優先パス（未設定時は Windows `%LOCALAPPDATA%\Mokz\config.ini`、Linux `$XDG_CONFIG_HOME/mokz/config.ini` または `~/.config/mokz/config.ini`）。
-  - `MOKZ_USER_DICT_PATH`: `mokz dict` CLI 対象の `user_dict.tsv` 上書きパス。
-  - `MOKZ_DATA_DIR` / `MOKZ_USER_DATA_DIR` / `XDG_DATA_HOME` / `XDG_DATA_DIRS`: モデル・ユーザーデータ探索上書き（Fcitx5/IBus/Server 間で一部参照差あり）。
+- **パス・環境変数（`mokz::platform::defaultUserDataDir()` / `mokz::resolveDefaultUserDictPath()` で統一）**:
+  - `MOKZ_CONFIG_PATH`: `config.ini` 最優先パス（未設定時は Windows `%LOCALAPPDATA%\Mokz\config.ini`、Linux `$XDG_CONFIG_HOME/mokz/config.ini` または `~/.config/mokz/config.ini`）。Windows で `MOKZ_CONFIG_PATH` 設定時は CLI / `mokz_settings.exe` / `mokz_server.exe`（`--user-data-dir` 未指定時）の `user_dict.tsv` が同ディレクトリへ統一される。
+  - `MOKZ_USER_DICT_PATH`: `mokz dict` CLI 対象の `user_dict.tsv` 最優先上書きパス。
+  - `MOKZ_USER_DATA_DIR` / `XDG_DATA_HOME`: Linux で Fcitx5 / IBus / CLI 共通参照。優先順は `MOKZ_USER_DATA_DIR` > 既存 `$HOME/.local/share/fcitx5/mokz` 保護（`XDG_DATA_HOME` 側未作成かつ既存パスがある場合）> 絶対パス `$XDG_DATA_HOME/fcitx5/mokz` > `$HOME/.local/share/fcitx5/mokz`。
+  - `MOKZ_DATA_DIR` / `XDG_DATA_DIRS`: システム辞書・モデル探索上書き。
 
 ### 6.2 CLI サブコマンド一覧
 
@@ -303,16 +301,24 @@ Select-String -Path "$env:LOCALAPPDATA\Mokz\logs\mokz_server.log" -Pattern "powe
 
 ---
 
-## 7. キー処理と `Ctrl + 他キー` の現状棚卸し（Issue `#44`）
+## 7. キー処理・互換キー・`Ctrl + 他キー` の現行仕様（Issue `#44` / `#62`）
 
 > 追跡 Issue: [#44](https://github.com/kuwafu/mokz/issues/44)（`Ctrl + 他キーの組み合わせ挙動の棚卸し・クロスOS整理`）
 
 ### 7.1 Core 側（`core/src/session/mokz_session.cpp::MokzSession::classifyKeyId`）の確定仕様
 
 - 先頭ガード `if (hasAlt || (hasCtrl && hasShift)) return KeyId::Unknown;` および `hasTab` 側の `!hasCtrl && !hasShift` により、**`Ctrl+Alt+*` / `Ctrl+Shift+*` / `Tab+Ctrl+*` は全状態・全プロファイルで無条件 `PassThrough`**。
-- 単独 `Ctrl` で認識されるのは以下の **9 種のみ**（`MokzSession::KeyId`）:
-  `CtrlBackSpace`, `CtrlEnter`, `CtrlZ`, `CtrlD`, `CtrlDelete`, `CtrlLeft`, `CtrlRight`, `CtrlDown`, `CtrlN`。
-- **上記以外の全 `Ctrl+*` は未定義（常に `PassThrough`）**: `Ctrl+U/I/O/P/T/G/H/M/J/K/L/B/F/A/E/C/V/X/S/W/Y/Q/R`, `Ctrl+Space`, `Ctrl+数字`, `Ctrl+記号`, `Ctrl+Up`, `Ctrl+Tab`, `Ctrl+Escape`, `Ctrl+Home/End/PageUp/PageDown`, `Ctrl+F6..F10` すべて Core では消費しない。
+- `CapsLock` ON 由来（`!hasShift` の `'A'..'Z'`）は `handleKeyEvent` 入口で小文字へ正規化し、通常ローマ字入力とする（`#55`）。
+- 単独 `Ctrl` で認識されるのは **17 種**（既存 9 種 + `#62` 追加 8 種）:
+  - 既存 9 種: `CtrlBackSpace`, `CtrlEnter`, `CtrlZ`, `CtrlD`, `CtrlDelete`, `CtrlLeft`, `CtrlRight`, `CtrlDown`, `CtrlN`
+  - `#62` 追加 8 種（変換系状態のみ、`IDLE` は `PassThrough`）: `CtrlH`（BS 相当）, `CtrlM`（Enter 相当）, `CtrlG`（Cancel 相当）, `CtrlU/I/O/P/T`（`FnKey::F6..F10` 相当）
+- **上記以外の全 `Ctrl+*` は未定義（常に `PassThrough`）**: `Ctrl+J/K/L/B/F/A/E/C/V/X/S/W/Y/Q/R`, `Ctrl+Space`, `Ctrl+数字`, `Ctrl+記号`, `Ctrl+Up`, `Ctrl+Tab`, `Ctrl+Escape`, `Ctrl+Home/End/PageUp/PageDown`, `Ctrl+F6..F10`。
+- **JIS 専用キー・`F9`/`F10` サイクル・ローマ字互換（`#62`）**:
+  - `KeyCode::Convert`（Windows `VK_CONVERT` / Fcitx5 `FcitxKey_Henkan` / IBus `IBUS_KEY_Henkan`）: `IDLE` は `PassThrough`、`ALPHA`/`ETA` で変換開始、`BETA`/`GAMMA` で次候補、`EPSILON` で再変換。
+  - `KeyCode::NonConvert`（`VK_NONCONVERT` / `FcitxKey_Muhenkan` / `IBUS_KEY_Muhenkan`）: `IDLE` は `PassThrough`、変換系状態でひらがな（`F6`）→ 全角カナ（`F7`）→ 半角カナ（`F8`）サイクル。
+  - `F9` / `F10` 連打サイクル（`Ctrl+P` / `Ctrl+T` 共有）: `F9` = 全角小 → 全角大 → 全角先頭大、`F10` = 生文字列 → 半角大 → 半角先頭大。
+  - `RomajiConverter`: `xka/lka`=`ヵ`, `xke/lke`=`ヶ`, `ye`=`いぇ`。`mozc` プロファイル選択時のみ代表 `z` 記号（`z-`→`〜`, `z.`→`…`, `z,`→`‥`, `z/`→`・`, `z[`→`『`, `z]`→`』`, `zh/zj/zk/zl`→`←↓↑→`）を有効化し、`msime` では無効化。`KanaUtils::kanaToRomaji` に `ゔ` 系・`くぁ` 系・`ぐぁ` 系・`つぁ〜つぉ`・`てゃ/でゃ` 系・`いぇ`・`ヵ/ヶ` を追加。
+  - フォーカス喪失・無効化（`MokzSession::commitOnDeactivate`）: `ALPHA` かつ非 `tempAsciiMode_`・非英語プレビュー（`LikelyEnglish` / `MixedEnJaPreview`）時は `flushPendingAtCursor()` で末尾 `'n'` を `"ん"` へ確定して返す。
 
 ### 7.2 入力状態別・プロファイル別 Eat / Pass-Through 一覧（Core 確定分）
 
@@ -320,29 +326,32 @@ Select-String -Path "$env:LOCALAPPDATA\Mokz\logs\mokz_server.log" -Pattern "powe
 
 | `Ctrl` キー | `IDLE` (`!canUndo`) | `IDLE` (`canUndo`) | `ALPHA` 通常 / `tempAscii` | `BETA`（変換・窓閉） | `GAMMA`（変換・窓開） | `EPSILON`（`msime` 文節編集） | `ETA`（予測選択） |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `Ctrl+BackSpace` | Pass | **Eat** (`Undo`+`recordUndo`) | **Eat** (`BackspaceChar`) | `mozc`: **Eat** (`→ALPHA`) / `msime`: **Eat** (`→EPSILON`) | `mozc`: **Eat** (`→ALPHA`) / `msime`: **Eat** (`→EPSILON`) | **Eat** (`SegmentEditBackspace`) | **Pass**（※未割当） |
-| `Ctrl+Enter` | Pass | Pass (`lastCommit_` 消去) | **Eat** (`Commit`) | **Eat** (`Commit`) | `mozc`: **Eat** (`CommitOrAction`) / `msime`: **Eat** (`MsImeEnterInGamma`→`BETA`) | **Eat** (`SegmentEditEnter`) | **Pass**（※未割当） |
-| `Ctrl+Z` | Pass | Pass (`lastCommit_` 消去) | `mozc`: **Eat** (`Clear→IDLE`) / `msime`: **Pass** | `mozc`: **Eat** (`→ALPHA`) / `msime`: **Pass** | `mozc`: **Eat** (`→ALPHA`) / `msime`: **Pass** | **Pass** | **Pass** |
+| `Ctrl+BackSpace` | Pass | **Eat** (`Undo`, 周囲削除成功後 `recordUndo`) | **Eat** (`BackspaceChar`) | `mozc`: **Eat** (`→ALPHA`) / `msime`: **Eat** (`→EPSILON`) | `mozc`: **Eat** (`→ALPHA`) / `msime`: **Eat** (`→EPSILON`) | **Eat** (`SegmentEditBackspace`) | **Eat** (`PredictEscape`) |
+| `Ctrl+Enter` | Pass | Pass (`lastCommit_` 消去) | **Eat** (`Commit`) | **Eat** (`Commit`) | `mozc`: **Eat** (`CommitOrAction`) / `msime`: **Eat** (`MsImeEnterInGamma`→`BETA`) | **Eat** (`SegmentEditEnter`) | **Eat** (`PredictEnterCommit`) |
+| `Ctrl+Z` | Pass | Pass (`lastCommit_` 消去) | `mozc`: **Eat** (`Clear→IDLE`) / `msime`: **Pass** | `mozc`: **Eat** (`→ALPHA`) / `msime`: **Pass** | `mozc`: **Eat** (`→ALPHA`) / `msime`: **Pass** | **Pass** | `mozc`: **Eat** (`PredictEscape`) / `msime`: **Pass** |
+| `Ctrl+H` | Pass | Pass (`lastCommit_` 消去) | **Eat** (`BackspaceChar`) | `mozc`: **Eat** (`→ALPHA`) / `msime`: **Eat** (`EnterFlatEditBackspace`) | `mozc`: **Eat** (`→ALPHA`) / `msime`: **Eat** (`ClosePopup`) | **Eat** (`SegmentEditBackspace`) | **Eat** (`PredictEscape`) |
+| `Ctrl+M` | Pass | Pass (`lastCommit_` 消去) | **Eat** (`Commit`) | **Eat** (`Commit`) | `mozc`: **Eat** (`CommitOrAction`) / `msime`: **Eat** (`MsImeEnterInGamma`→`BETA`) | **Eat** (`SegmentEditEnter`) | **Eat** (`PredictEnterCommit`) |
+| `Ctrl+G` | Pass | Pass (`lastCommit_` 消去) | **Eat** (`Clear→IDLE`) | `mozc`: **Eat** (`→ALPHA`) / `msime`: **Eat** (`→EPSILON`) | `mozc`: **Eat** (`→ALPHA`) / `msime`: **Eat** (`ClosePopup`) | **Eat** (`SegmentEditRollback`) | **Eat** (`PredictEscape`) |
+| `Ctrl+U/I/O/P/T` | Pass | Pass (`lastCommit_` 消去) | **Eat** (`F6..F10` 相当→`BETA`) | **Eat** (`F6..F10` 相当) | **Eat** (`F6..F10` 相当) | **Eat** (`F6..F10` 相当) | **Eat** (`F6..F10` 相当) |
 | `Ctrl+D` / `Ctrl+Delete` | Pass | Pass (`lastCommit_` 消去) | **Pass** | **Pass** | **Eat** (`PurgeCandidate`, 候補空なら Pass) | **Pass** | **Eat** (`PurgeCandidate`, 候補空なら Pass) |
-| `Ctrl+Left` | Pass | Pass (`lastCommit_` 消去) | **Eat** (`MoveCursorHome`) | **Eat** (`SegmentFocusFirst`) | `mozc`: **Eat** (`SegmentFocusFirst`) / `msime`: **Eat** (`CandidateFirst`) | **Eat** (`SegmentEditCursorHome`) | **Pass**（※未割当） |
-| `Ctrl+Right` | Pass | Pass (`lastCommit_` 消去) | **Eat** (`MoveCursorEnd`) | **Eat** (`SegmentFocusLast`) | `mozc`: **Eat** (`SegmentFocusLast`) / `msime`: **Eat** (`CandidateLast`) | **Eat** (`SegmentEditCursorEnd`) | **Pass**（※未割当） |
-| `Ctrl+Down` / `Ctrl+N` | Pass | Pass (`lastCommit_` 消去) | **Eat** (`MoveCursorEnd`) | **Eat** (`CommitOnlyFirstSegment`) | **Eat** (`CommitOnlyFirstSegment`) | **Eat** (`SegmentEditCommitFirst`) | **Pass**（※未割当） |
-| その他全 `Ctrl+*` | Pass | Pass（※Core 単体では `lastCommit_` 保持） | Pass | Pass | Pass | Pass | Pass |
+| `Ctrl+Left` | Pass | Pass (`lastCommit_` 消去) | **Eat** (`MoveCursorHome`) | **Eat** (`SegmentFocusFirst`) | `mozc`: **Eat** (`SegmentFocusFirst`) / `msime`: **Eat** (`CandidateFirst`) | **Eat** (`SegmentEditCursorHome`) | **Eat** (`CandidateFirst`) |
+| `Ctrl+Right` | Pass | Pass (`lastCommit_` 消去) | **Eat** (`MoveCursorEnd`) | **Eat** (`SegmentFocusLast`) | `mozc`: **Eat** (`SegmentFocusLast`) / `msime`: **Eat** (`CandidateLast`) | **Eat** (`SegmentEditCursorEnd`) | **Eat** (`CandidateLast`) |
+| `Ctrl+Down` / `Ctrl+N` | Pass | Pass (`lastCommit_` 消去) | **Eat** (`MoveCursorEnd`) | **Eat** (`CommitOnlyFirstSegment`) | **Eat** (`CommitOnlyFirstSegment`) | **Eat** (`SegmentEditCommitFirst`) | **Eat** (`PredictNext`) |
+| その他全 `Ctrl+*` | Pass | Pass (`lastCommit_` 消去) | Pass | Pass | Pass | Pass | Pass |
 
-### 7.3 フロントエンド別の `Ctrl` 扱いとコード確定済み差分・疑わしい点
+### 7.3 フロントエンド別の `Ctrl` 扱いと解消済み／残存差分
 
 - **Windows TSF (`key_translator.cpp::translateRawKeyToIpc` / `classifyKeyEvent`)**:
   - `Ctrl` 付き `PreservedKey` なし（`isImeToggleKey` も `raw.ctrlDown` 除外）。
-  - ホワイトリスト制: IDLE は `canUndoLastCommit && Ctrl+BackSpace` のみ、未確定あり時は上記 Core 9 種のみ `QueryServerTestKey` とし、他の `Ctrl+C/V/S/A/Space` 等は IPC 0 回で即 `PassThrough`。
+  - ホワイトリスト制: IDLE は `canUndoLastCommit && Ctrl+BackSpace` のみ、未確定あり時は上記 Core 17 種のみ `QueryServerTestKey` とし、他の `Ctrl+C/V/S/A/Space` 等は IPC 0 回で即 `PassThrough`。
 - **Linux Fcitx5 (`mokz_addon.cpp::translateFcitxKey`) / Linux IBus (`frontends/ibus/key_translator.cpp::translateIBusKey`)**:
   - フロント側 `Ctrl` ホワイトリストなし（Super/Hyper 除外後、`Ctrl` 修飾ごと `MokzSession::handleKeyEvent` へ直渡し）。IME トグル（`Ctrl+Space` 等）はフレームワーク側グローバルショートカットへ委任。
-- **コードから確認された OS 間差分・要検討箇所**:
-  1. **全 OS 共通 (`ETA` 状態での `Ctrl` 未割当)**: `ETA` で `Ctrl+D`/`Ctrl+Delete` 以外の 7 種が未登録のため、予測候補選択中の `Ctrl+Enter`/`Ctrl+Z`/`Ctrl+BackSpace` がホストアプリへ漏洩する。
-  2. **全 OS 共通（Undo 周囲削除失敗時の副作用）**: `MokzSession::performUndoLastCommit` が周囲削除より先に `recordUndo` を実行し、削除失敗時もフロント側がキー消費を返すため、見かけ上無反応のまま負フィードバックだけ記録される。
-  3. **Windows vs Linux 差分（IDLE の `canUndo` クリア条件）**: Windows TSF は `PassThrough` となる全非修飾キー（`Ctrl+C/A/V` 等）で `mirror_.canUndoLastCommit = false` にするが、Linux 2 種は `action.keyId != KeyId::Unknown` のみクリアするため、`Ctrl+C` 後でも `Ctrl+BackSpace` が Undo 判定へ進む。
-  4. **Windows Server のみ（Undo 時 `.decay` フラッシュ漏れ）**: `ServerDispatcher::handleMessage` が `out.undoCommit.active` で `markHistoryDirty()` を呼ばない（`history.bin` 自体は RW mmap へ即時書込済み）。
-  5. **Windows のみ（`pausedPreedit` 中の全 `Ctrl+*` 漏洩）**: IME OFF 未確定保持中は `wouldConsumePausedKey` が全 `Ctrl` を素通しする。
-  6. **Linux 軽微事項**: `Ctrl+Tab` 押下で `tabHeld` が立つ（release 取りこぼしリスク）、IBus `translateIBusKey` の除外マスクに `kMetaMask` 未含有。
+  - `tabHeld` / `tab_held` 状態遷移は共通の `mokz::nextTabHeldState()` を使用し、`Ctrl+Tab` / `Alt+Tab` / `Super+Tab` / `Meta+Tab` / `ISO_Left_Tab` での誤点灯および離上取りこぼし固着を防止。
+- **解消済み事項（Session 4〜7）**:
+  - `ETA` 状態の `Ctrl+*` / `BackSpace` 誤確定廃止（`#45` / `#62`）、Undo 周囲削除成功後の遅延 `recordUndo` 確定（`#46` / `tryApplyUndoSnapshotSync` 同期限定）、IDLE Undo クリア条件の全 OS 統一（`#47`）、`history.bin` 単一正本＋Linux 警告ログ出力（`#49`）、`nextTabHeldState()`（`#60`）。
+- **残存事項**:
+  - Windows のみ（`pausedPreedit` 中の全 `Ctrl+*` 漏洩）: IME OFF 未確定保持中は `wouldConsumePausedKey` が全 `Ctrl` を素通しする。
+  - IBus `translateIBusKey` の除外マスクに `kMetaMask` 未含有（`nextTabHeldState` 側は含み済み）。
 - **この環境では確認不可（実機検証必須）**:
   - Windows 各アプリ（Chromium / Electron / Office / ターミナル / UWP）による `OnTestKeyDown` 到達前のアクセラレータ横取り、および `SetSelection`/`ShiftStart` 周囲削除の実動作。
   - Linux デスクトップ（GNOME / KDE / Wayland `text-input-v3` / XIM / GTK / Qt / Electron）による `Ctrl+Space`・`Ctrl+BackSpace`・`Ctrl+D`・`Ctrl+N` 横取りと `SurroundingText` 対応状況。
@@ -357,15 +366,15 @@ Select-String -Path "$env:LOCALAPPDATA\Mokz\logs\mokz_server.log" -Pattern "powe
 | 基本変換・文節伸縮 | 同等（3 種下線、`EPSILON` 編集中文節を点線区別） | 同等（2 種属性、`EPSILON` 視覚区別なし） | 同等（2 種属性、`EPSILON` 視覚区別なし） | コアロジック共通。視覚属性のみ TSF が細分化 |
 | 候補選択（キーボード/クリック） | 同等（`Tab+1..9` + クリック） | 同等（`Tab+1..9` + クリック） | 同等（`Tab+1..9` + クリック + パネルボタン） | 3 環境とも実装済み |
 | 複数列グリッド候補 | **対応**（`windowsTsfGrid()` 最大 4 列×9 行） | **非対応**（`singleColumnList()` 1 列固定） | **非対応**（`singleColumnList()` 1 列固定） | Linux は `GAMMA` 左右=常に文節移動、`ETA` 左=NoOp/右=確定 |
-| Undo (`Ctrl+BackSpace`) | 対応（TSF 範囲検証＋削除、IDLE 破棄条件広め） | 対応（`SurroundingText` 検証＋削除） | 対応（`SurroundingText` 検証＋削除） | 失敗時 `recordUndo` 先行・IDLE 破棄条件差あり。実機アプリ依存は未確認 |
+| Undo (`Ctrl+BackSpace`) | 対応（TSF 同期 `tryApplyUndoSnapshotSync`＋遅延確定） | 対応（`SurroundingText` 検証＋遅延確定） | 対応（`SurroundingText` 検証＋遅延確定） | 失敗時 `abortUndoCommit()`・IDLE 破棄条件とも全 OS 統一済み。実機アプリ依存は未確認 |
 | 一時英数（`Shift+英字`） | Core＋UI 連動（タスクバー「あ→A」、半角/全角解除） | Core のみ（UI 表示非連動） | Core のみ（UI 表示非連動） | 入力遷移は共通、UI 連動は TSF のみ |
 | IME ON/OFF・未確定保持 | 自前管理（5 種 `PreservedKey`、`pausedPreedit` で未確定保持） | フレームワーク委任（切替時 `commitOnDeactivate()` 確定） | フレームワーク委任（切替時 `commitOnDeactivate()` 確定） | 未確定保持トグルは Windows 固有 |
-| ユーザー辞書自動リロード | 1 秒 `WM_TIMER`＋`CreateSession`（フォーカス移動不要） | イベント駆動（`activate`/`getConfig`/`reloadConfig`） | イベント駆動（`init`/`focus_in`/`enable`） | 反映タイミング差・環境変数参照の微差あり |
-| ユーザー辞書 import/export | CLI 両対応＋GUI インポート（D&D モーダル）、GUI エクスポート未実装（`#42`） | CLI 両対応、GUI なし | CLI 両対応、GUI なし | CLI は全 OS 共通 |
-| 学習履歴 & 破損警告可視化 | `history.bin` 復旧＋`mokz_server.log` へ Warn 出力（GUI 通知なし） | `history.bin` 復旧のみ（`lastLoadWarnings()` 未ログ） | `history.bin` 復旧のみ（`lastLoadWarnings()` 未ログ） | 復旧機構は共通、Linux 2 種は警告ログ出力が欠落 |
-| 設定ホットリロード・GUI | 1 秒タイマー＋`mokz_settings.exe`＋`configure.ps1`＋CLI | イベント駆動＋`fcitx5-configtool`＋CLI | イベント駆動＋CLI のみ（GUI なし） | 5 項目公開スキーマ＋`commit_on_segment_move` 温存は共通 |
-| アイコン・テーマ連動 | 4 色埋込＋`Apps/SystemUsesLightTheme`・ハイコントラスト・DPI 連動 | 静的 `kelp` 配置（`listInputMethods` に `"input-keyboard"` 残存） | 静的 `kelp` 配置（非 `--ibus` 登録に `"input-keyboard"` 残存、強調色ハードコード） | 動的テーマ連動は Windows のみ |
-| フォーカス喪失時挙動 | `Commit` 送出＋未確定なしでも `LeftContextBuffer` クリア | `deactivate` で `commitOnDeactivate()` 明示確定 | `focus_out` は `PREEDIT_COMMIT` 委任、`disable` は明示確定 | IBus のみ確定経路が 2 系統（Wayland/X11 実機未確認） |
+| ユーザー辞書自動リロード | 1 秒 `WM_TIMER`＋`CreateSession`（フォーカス移動不要） | イベント駆動（`activate`/`getConfig`/`reloadConfig`） | イベント駆動（`init`/`focus_in`/`enable`） | パスは `resolveDefaultUserDictPath()` で全 OS 統一済み |
+| ユーザー辞書 import/export | CLI 両対応＋GUI インポート（D&D モーダル）＋GUI エクスポート（「辞書を書き出す…」`PreserveExistingParent`） | CLI 両対応、GUI なし | CLI 両対応、GUI なし | CLI・書き出し保護契約は全 OS 共通 |
+| 学習履歴 & 破損警告可視化 | `history.bin` 単一正本復旧＋`mokz_server.log` へ Warn 出力 | `history.bin` 単一正本復旧＋`FCITX_WARN` 出力 | `history.bin` 単一正本復旧＋`g_warning` 出力 | 3 環境とも初回／リロード時（`learning: false→true` 含む）警告ログ対応済み |
+| 設定ホットリロード・GUI | 1 秒タイマー＋`mokz_settings.exe`＋`configure.ps1`（残置）＋CLI | イベント駆動＋`fcitx5-configtool`＋CLI | イベント駆動＋CLI のみ（GUI なし） | 5 項目公開スキーマ＋`commit_on_segment_move` 温存は共通 |
+| アイコン・テーマ連動 | 4 色埋込＋`Apps/SystemUsesLightTheme`・ハイコントラスト・DPI 連動 | 静的 `kelp` 配置（`"mokz"` 統一済み） | 静的 `kelp` 配置（`"mokz"` 統一済み、強調色ハードコード） | 動的テーマ連動は Windows のみ |
+| フォーカス喪失時挙動 | `Commit` 送出（末尾 `'n'` フラッシュ）＋未確定なしでも `LeftContextBuffer` クリア | `deactivate` で `commitOnDeactivate()` 明示確定（末尾 `'n'` フラッシュ） | `IBUS_ENGINE_PREEDIT_CLEAR` + `commitOnDeactivate()` 明示確定（末尾 `'n'` フラッシュ） | 3 環境とも明示確定＋末尾 `'n'` フラッシュに統一（Wayland/X11 実機未確認） |
 | スリープ復帰・クラッシュ復旧 | `power_event` ログ＋初回 `Timeout` 1 回リトライ＋`imeOpen` 再同期＋プロセス分離＋CB＋タスク再起動 | インプロセス（C++ 例外ガードのみ、SIGSEGV は `fcitx5` 道連れ） | 別プロセス（例外ガード＋IBus 側再起動） | スリープ復帰実挙動は **この環境では確認不可** |
 
 ---
@@ -409,7 +418,6 @@ Select-String -Path "$env:LOCALAPPDATA\Mokz\logs\mokz_server.log" -Pattern "powe
 | `#43` | リリースノート / release.yml の平均レイテンシ表記ゆれ整理 | 未付与 | https://github.com/kuwafu/mokz/issues/43 |
 | `#44` | Ctrl + 他キーの組み合わせ挙動の棚卸し・クロスOS整理 | `documentation` | https://github.com/kuwafu/mokz/issues/44 |
 
-- **CI / Release 運用上の既知ギャップ（コード・ワークフロー監査より）**:
-  - `.github/workflows/release.yml::publish-release` の自動生成テンプレート `主な変更点（__TAG__）` が `v2.4.1` 内容で凍結しており、タグ `VERSION` と `CMakeLists.txt` の一致検証も未実装（現状は手動ノート反映で回避）。
-  - `.github/workflows/ci.yml::verify` の `PKG_VERSION` が `"2.0.0-exp.1"` 固定のままで、`CMakeLists.txt`/`PKGBUILD` 一致検証および `install.sh` アイコン配置検証が未導入。
-  - `README.md::ビルド` の Fedora 依存に `glibc-gconv-extra`（CP932 `iconv` テストに必須）が未記載。
+- **CI / Release 運用状況（Session 1〜7 反映済み）**:
+  - `.github/workflows/ci.yml::verify` は `PKG_VERSION` を `CMakeLists.txt` から動的検証済み。`README.md::ビルド` の Fedora 依存に `glibc-gconv-extra` を記載済み。
+  - `.github/workflows/release.yml::publish-release` の自動生成テンプレートは汎用化済みで、次回リリース向けに IPC v4→v5 非互換（更新時のアプリ再起動／再サインイン必須）の注意書きを反映済み。

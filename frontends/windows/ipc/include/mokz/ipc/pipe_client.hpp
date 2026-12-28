@@ -40,6 +40,8 @@ enum class RpcError : std::uint8_t {
     CircuitOpen,
     EncodeError,
     TransportError,
+    Busy,
+    Cancelled,
 };
 
 std::string_view rpcErrorName(RpcError err) noexcept;
@@ -85,6 +87,9 @@ public:
     // 接続確立（切断中であれば接続を試み、必要に応じ Medium IL 自動起動も実行）
     RpcError connect(std::uint32_t* outWinError = nullptr);
 
+    // UI スレッド向けノンブロッキング接続試行（バックグラウンド ping 等で mutex_ 保持中は即 Busy）
+    RpcError tryConnect(std::uint32_t* outWinError = nullptr);
+
     // 接続を安全に閉じる（DISCONNECTED 遷移）
     void disconnect() noexcept;
 
@@ -100,8 +105,11 @@ public:
     const PipeClientConfig& config() const noexcept { return config_; }
 
     // --- 型付き RPC（未接続時は自動的に connect を試みる） ---
-    RpcResult<PongResponse>         ping(std::uint64_t token);
+    // stopEvent (任意・手動リセット HANDLE) がシグナル化されると自動起動待機・接続・I/O を即時中断し Cancelled を返す
+    RpcResult<PongResponse>         ping(std::uint64_t token, HANDLE stopEvent = nullptr);
     RpcResult<SessionStateResponse> createSession(const CreateSessionRequest& req);
+    // UI スレッド向けノンブロッキング createSession（mutex_ 保持中は待機せず即 RpcError::Busy）
+    RpcResult<SessionStateResponse> tryCreateSession(const CreateSessionRequest& req);
     RpcResult<SessionStateResponse> destroySession(std::uint64_t sessionId);
     RpcResult<SessionStateResponse> testKeyEvent(std::uint64_t sessionId, const KeyEvent& key);
     RpcResult<SessionStateResponse> keyEvent(std::uint64_t sessionId, const KeyEvent& key);
@@ -127,26 +135,30 @@ private:
         Ready,
         TimedOut,
         EventUntrusted,
+        Cancelled,
     };
 
     bool     ensureIdentityLocked(std::uint32_t* outWinError);
     void     closePipeLocked() noexcept;
-    RpcError connectLocked(std::uint32_t* outWinError);
+    RpcError connectLocked(std::uint32_t* outWinError, HANDLE stopEvent = nullptr);
     RpcError openPipeOnceLocked(const std::wstring& pipeName,
                                 SteadyClock::time_point deadline,
-                                std::uint32_t* outWinError);
+                                std::uint32_t* outWinError,
+                                HANDLE stopEvent = nullptr);
     bool            canAutoStartLocked() const noexcept;
     AutoStartResult waitForServerReadyEventLocked(bool requireExisting,
-                                                  SteadyClock::time_point waitEnd) const;
+                                                  SteadyClock::time_point waitEnd,
+                                                  HANDLE stopEvent) const;
     AutoStartResult tryAutoStartServerLocked(const std::wstring& pipeName,
                                              std::uint32_t* outWinError,
-                                             RpcError* outPollError);
+                                             RpcError* outPollError,
+                                             HANDLE stopEvent);
     std::wstring resolveTrustedServerExePathLocked() const;
     void     recordSuccessLocked() noexcept;
     void     recordFailureLocked() noexcept;
 
     template <class Req, class Resp>
-    RpcResult<Resp> callRpcLocked(MsgType reqType, const Req& req);
+    RpcResult<Resp> callRpcLocked(MsgType reqType, const Req& req, HANDLE stopEvent = nullptr);
 
     PipeClientConfig        config_;
     mutable std::mutex      mutex_;

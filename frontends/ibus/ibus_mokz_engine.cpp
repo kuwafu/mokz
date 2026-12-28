@@ -91,15 +91,19 @@ bool initSharedEngineRuntime() {
             if (state.runtime.userDictEnabled() && !userDir.empty()) {
                 userDictWarnings = state.runtime.loadUserDictFile(userDir / "user_dict.tsv");
             }
+            const auto historyWarnings = state.runtime.history().lastLoadWarnings();
             const std::string summary = state.runtime.formatConfigSummary();
             g_message("[ibus-engine-mokz] config loaded: %s warnings=%zu",
                       summary.c_str(),
-                      configWarnings.size() + userDictWarnings.size());
+                      configWarnings.size() + userDictWarnings.size() + historyWarnings.size());
             for (const auto& w : configWarnings) {
                 g_warning("[ibus-engine-mokz] %s", w.c_str());
             }
             for (const auto& w : userDictWarnings) {
                 g_warning("[ibus-engine-mokz] %s", w.c_str());
+            }
+            for (const auto& w : historyWarnings) {
+                g_warning("[ibus-engine-mokz] [history] %s", w.c_str());
             }
         } catch (const std::exception& e) {
             state.enginesOk = false;
@@ -237,12 +241,14 @@ void renderSessionOutput(IBusMokzEngine* self, const mokz::SessionOutput& out) {
             }
         }
         ibus_text_set_attributes(preeditText, attrs);
+        // フォーカス喪失・無効化時は engine 側が commitOnDeactivate() で末尾 'n' 等のフラッシュ済み文字列を
+        // 明示的に ibus_engine_commit_text() するため、PREEDIT_CLEAR で二重確定と未フラッシュ確定を防ぐ。
         ibus_engine_update_preedit_text_with_mode(
             engine,
             preeditText,
             layout.showCaret ? layout.cursorChar : layout.totalChars,
             TRUE,
-            IBUS_ENGINE_PREEDIT_COMMIT);
+            IBUS_ENGINE_PREEDIT_CLEAR);
         self->preedit_visible = TRUE;
     }
 
@@ -351,16 +357,29 @@ gboolean ibus_mokz_engine_process_key_event(IBusEngine* engine,
                                             guint       state) {
     IBusMokzEngine* self = IBUS_MOKZ_ENGINE(engine);
     if (!self || !self->session) return FALSE;
-    if ((state & IBUS_RELEASE_MASK) != 0u) {
-        if (keyval == IBUS_KEY_Tab || keyval == IBUS_KEY_KP_Tab ||
-            keyval == IBUS_KEY_ISO_Left_Tab) {
-            self->tab_held = FALSE;
-        }
+    const bool isRelease = (state & IBUS_RELEASE_MASK) != 0u;
+    constexpr std::uint32_t kTabBlockingMask =
+        mokz::ibus_fe::kShiftMask |
+        mokz::ibus_fe::kControlMask |
+        mokz::ibus_fe::kMod1Mask |
+        mokz::ibus_fe::kMod4Mask |
+        mokz::ibus_fe::kSuperMask |
+        mokz::ibus_fe::kHyperMask |
+        mokz::ibus_fe::kMetaMask;
+    const bool isTabSym = (keyval == IBUS_KEY_Tab || keyval == IBUS_KEY_KP_Tab ||
+                           keyval == IBUS_KEY_ISO_Left_Tab);
+    const bool isDigit1To9 = (keyval >= '1' && keyval <= '9') ||
+                             (keyval >= IBUS_KEY_KP_1 && keyval <= IBUS_KEY_KP_9);
+    self->tab_held = mokz::nextTabHeldState(self->tab_held != FALSE, {
+        isRelease,
+        isTabSym,
+        keyval == IBUS_KEY_ISO_Left_Tab,
+        mokz::ibus_fe::isPureModifierKeyval(keyval),
+        isDigit1To9,
+        (state & kTabBlockingMask) != 0u,
+    }) ? TRUE : FALSE;
+    if (isRelease) {
         return FALSE;
-    }
-
-    if (keyval == IBUS_KEY_Tab || keyval == IBUS_KEY_KP_Tab) {
-        self->tab_held = TRUE;
     }
 
     try {
@@ -428,6 +447,7 @@ void refreshSharedConfigAndProfile(IBusMokzEngine* self) {
 void ibus_mokz_engine_focus_in(IBusEngine* engine) {
     IBusMokzEngine* self = IBUS_MOKZ_ENGINE(engine);
     if (self && self->session) {
+        self->tab_held = FALSE;
         try {
             refreshSharedConfigAndProfile(self);
             renderSessionOutput(self, self->session->snapshot(false));
@@ -447,10 +467,10 @@ void ibus_mokz_engine_focus_out(IBusEngine* engine) {
     if (self && self->session) {
         self->tab_held = FALSE;
         try {
-            // IBUS_ENGINE_PREEDIT_COMMIT によりフォーカス喪失時のプレエディット確定は
-            // IBus / クライアント側で実行されるため、二重確定を防ぎつつセッションと左文脈を安全に初期化する。
-            (void)self->session->commitOnDeactivate();
-            hideUiElements(self);
+            // IBUS_ENGINE_PREEDIT_CLEAR と対で使い、末尾 'n' 等のフラッシュ済み文字列を
+            // 二重確定なしで明示コミットしてから UI を閉じる（Fcitx5 / Windows TSF と統一）。
+            const auto out = self->session->commitOnDeactivate();
+            renderSessionOutput(self, out);
             if (!self->session->hasComposition()) {
                 auto& rt = mokz::ibus_fe::sharedEngineRuntime();
                 self->session->setProfile(rt.activeProfile());
@@ -493,6 +513,7 @@ void ibus_mokz_engine_reset(IBusEngine* engine) {
 void ibus_mokz_engine_enable(IBusEngine* engine) {
     IBusMokzEngine* self = IBUS_MOKZ_ENGINE(engine);
     if (self && self->session) {
+        self->tab_held = FALSE;
         try {
             refreshSharedConfigAndProfile(self);
         } catch (const std::exception& e) {

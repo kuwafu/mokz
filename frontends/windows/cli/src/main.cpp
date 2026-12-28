@@ -123,6 +123,8 @@ bool parseSpecialToken(std::string_view token, KeyEvent& out) noexcept {
     if (token == "f8")          { out = specialKey(KeyCode::F8); return true; }
     if (token == "f9")          { out = specialKey(KeyCode::F9); return true; }
     if (token == "f10")         { out = specialKey(KeyCode::F10); return true; }
+    if (token == "convert")     { out = specialKey(KeyCode::Convert); return true; }
+    if (token == "nonconvert")  { out = specialKey(KeyCode::NonConvert); return true; }
     if (token == "ctrl+d")      { out = asciiKey('d', kModCtrl); return true; }
     return false;
 }

@@ -81,9 +81,39 @@ std::filesystem::path pathFromUtf8(std::string_view utf8Path) {
 }
 
 std::filesystem::path defaultUserDataDir() {
+    if (const char* envUserDir = std::getenv("MOKZ_USER_DATA_DIR");
+        envUserDir && *envUserDir) {
+        return std::filesystem::path(envUserDir);
+    }
+
     const char* home = std::getenv("HOME");
-    if (!home || !*home) return {};
-    return std::filesystem::path(home) / ".local" / "share" / "fcitx5" / "mokz";
+    const std::filesystem::path legacyDir =
+        (home && *home)
+            ? (std::filesystem::path(home) / ".local" / "share" / "fcitx5" / "mokz")
+            : std::filesystem::path{};
+
+    if (const char* xdgData = std::getenv("XDG_DATA_HOME"); xdgData && *xdgData) {
+        const std::filesystem::path base(xdgData);
+        if (base.is_absolute()) {
+            const std::filesystem::path xdgDir = base / "fcitx5" / "mokz";
+            if (xdgDir == legacyDir) {
+                return xdgDir;
+            }
+            std::error_code ec;
+            const bool xdgExists = std::filesystem::exists(xdgDir, ec) && !ec;
+            ec.clear();
+            const bool legacyExists = !legacyDir.empty() &&
+                                      std::filesystem::exists(legacyDir, ec) && !ec;
+            // 既存ユーザーの ~/.local/share/fcitx5/mokz を壊さないため、
+            // XDG_DATA_HOME 側が未作成かつ既存パスがある場合は既存パスを維持する。
+            if (!xdgExists && legacyExists) {
+                return legacyDir;
+            }
+            return xdgDir;
+        }
+    }
+
+    return legacyDir;
 }
 
 std::filesystem::path defaultConfigDir() {
