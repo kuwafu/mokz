@@ -11,8 +11,8 @@ optdepends=('ibus: IBus frontend support')
 provides=('fcitx5-mokz')
 conflicts=('fcitx5-mokz')
 source=("https://github.com/kuwafu/mokz/releases/download/v${pkgver}/mokz-v${pkgver}-x86_64.tar.gz")
-# SHA-256 verified against GitHub Release v2.5.1 SHA256SUMS.txt (update from SHA256SUMS.txt after each release)
-sha256sums=('203e53cb3a63e959618545bd7aa8a391eed79122db6e0acc4e27f58b64eb4f2b')
+# SHA-256 verified against GitHub Release v2.5.2 SHA256SUMS.txt (update from SHA256SUMS.txt after each release)
+sha256sums=('3a8e25466afffe4e8c27cb092ee94fe89150f9b3a2597a657a3560e515cfb017')
 options=('!strip' '!debug')
 
 package() {
