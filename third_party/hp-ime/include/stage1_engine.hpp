@@ -571,7 +571,7 @@ private:
             return (reinterpret_cast<uintptr_t>(p) & (align - 1u)) == 0u;
         };
 
-        // 2. kenlm.binary のゼロコピーマッピング＋境界・コードブック有限値検証（P-4）
+        // 2. kenlm.binary のゼロコピーマッピング＋境界・コードブック有限値・テーブル昇順検証（P-4 / AUD-09）
         const char* l_ptr = static_cast<const char*>(lm_data);
         KenLM4Header l_hdr{};
         std::memcpy(&l_hdr, l_ptr, sizeof(l_hdr));
@@ -579,6 +579,16 @@ private:
             l_hdr.version != kKenLmFormatVersion ||
             l_hdr.max_order > kKenLmMaxOrder) {
             return false;
+        }
+        for (uint32_t i = l_hdr.max_order; i < 4u; ++i) {
+            if (l_hdr.counts[i] > 0u) return false;
+        }
+
+        constexpr uint64_t kTablesMinOffset = sizeof(KenLM4Header) + sizeof(QuantCodebook);
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            if (l_hdr.counts[i] > 0u && l_hdr.offsets[i] < kTablesMinOffset) {
+                return false;
+            }
         }
 
         uint64_t u_bytes = 0, b_bytes = 0, t_bytes = 0, f_bytes = 0;
@@ -605,13 +615,38 @@ private:
             }
         }
 
+        const auto* u_table = reinterpret_cast<const UnigramEntry*>(l_ptr + l_hdr.offsets[0]);
+        const auto* b_table = reinterpret_cast<const BigramEntry*>(l_ptr + l_hdr.offsets[1]);
+        const auto* t_table = reinterpret_cast<const TrigramEntry*>(l_ptr + l_hdr.offsets[2]);
+        const auto* f_table = reinterpret_cast<const FourgramEntry*>(l_ptr + l_hdr.offsets[3]);
+
+        // AUD-09: std::lower_bound の前提となる各 N-gram テーブルの昇順性を検証
+        for (uint32_t i = 1u; i < l_hdr.counts[0]; ++i) {
+            if (u_table[i].w1 < u_table[i - 1u].w1) return false;
+        }
+        for (uint32_t i = 1u; i < l_hdr.counts[1]; ++i) {
+            if (b_table[i].key < b_table[i - 1u].key) return false;
+        }
+        for (uint32_t i = 1u; i < l_hdr.counts[2]; ++i) {
+            if (t_table[i].key_hi < t_table[i - 1u].key_hi ||
+                (t_table[i].key_hi == t_table[i - 1u].key_hi && t_table[i].w3 < t_table[i - 1u].w3)) {
+                return false;
+            }
+        }
+        for (uint32_t i = 1u; i < l_hdr.counts[3]; ++i) {
+            if (f_table[i].key_hi < f_table[i - 1u].key_hi ||
+                (f_table[i].key_hi == f_table[i - 1u].key_hi && f_table[i].key_lo < f_table[i - 1u].key_lo)) {
+                return false;
+            }
+        }
+
         lm_hdr_storage_ = l_hdr;
         lm_hdr_         = &lm_hdr_storage_;
         codebook_prob_  = cb_floats;
-        u_table_        = reinterpret_cast<const UnigramEntry*>(l_ptr + l_hdr.offsets[0]);
-        b_table_        = reinterpret_cast<const BigramEntry*>(l_ptr + l_hdr.offsets[1]);
-        t_table_        = reinterpret_cast<const TrigramEntry*>(l_ptr + l_hdr.offsets[2]);
-        f_table_        = reinterpret_cast<const FourgramEntry*>(l_ptr + l_hdr.offsets[3]);
+        u_table_        = u_table;
+        b_table_        = b_table;
+        t_table_        = t_table;
+        f_table_        = f_table;
 
         bos_hash_ = hashWord("<s>");
         return true;

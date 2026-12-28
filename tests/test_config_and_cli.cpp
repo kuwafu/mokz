@@ -350,12 +350,13 @@ MOKZ_TEST(LearningAndUserDictHooksBlockReadWriteNonDestructively) {
         rt.history().recordCommit("てすと", "既存学習語");
         rt.saveHistory();
     }
+    const fs::path binPath   = dataDir / "history.bin";
     const fs::path histPath  = dataDir / "user_history.dat";
     const fs::path decayPath = dataDir / "user_history.dat.decay";
-    EXPECT_TRUE(fs::exists(histPath));
-    EXPECT_TRUE(fs::exists(decayPath));
-    const std::string histBefore  = readFileBytes(histPath);
-    const std::string decayBefore = readFileBytes(decayPath);
+    EXPECT_TRUE(fs::exists(binPath));
+    EXPECT_FALSE(fs::exists(histPath));
+    EXPECT_FALSE(fs::exists(decayPath));
+    const std::string binBefore = readFileBytes(binPath);
 
     // 2. config.ini で learning = false / user_dict = false を指定して起動
     writeFileBytes(cfgPath,
@@ -374,10 +375,10 @@ MOKZ_TEST(LearningAndUserDictHooksBlockReadWriteNonDestructively) {
         rt.initHistoryOnly(dataDir);
 
         // 既存学習が一切参照されない
-        EXPECT_TRUE(rt.history().getDecayExact("てすと").empty());
-        EXPECT_TRUE(rt.history().getCommitExact("てすと").empty());
-        EXPECT_TRUE(rt.history().getCommitPrefix("て").empty());
-        EXPECT_TRUE(rt.history().getCommitHistorySnapshot().empty());
+        EXPECT_TRUE(rt.history().getExact("てすと").empty());
+        EXPECT_TRUE(rt.history().getPrefix("て").empty());
+        EXPECT_TRUE(rt.history().getHistorySnapshot().empty());
+        EXPECT_FALSE(rt.history().lookupHistoryBin("てすと", "既存学習語").found);
 
         // MokzSession 経由の確定・直接 recordCommit・purgeWord・save すべてが遮断される
         mokz::MokzSession session(rt);
@@ -389,34 +390,32 @@ MOKZ_TEST(LearningAndUserDictHooksBlockReadWriteNonDestructively) {
         rt.history().purgeWord("既存学習語");
         rt.saveHistory();
 
-        EXPECT_TRUE(rt.history().getDecayExact("しんき").empty());
-        EXPECT_TRUE(rt.history().getCommitExact("しんき").empty());
+        EXPECT_TRUE(rt.history().getExact("しんき").empty());
     }
 
-    // 3. 既存学習ファイルが削除・改変されず完全温存されている
-    EXPECT_TRUE(fs::exists(histPath));
-    EXPECT_TRUE(fs::exists(decayPath));
-    EXPECT_EQ(readFileBytes(histPath), histBefore);
-    EXPECT_EQ(readFileBytes(decayPath), decayBefore);
+    // 3. 既存学習ファイル (history.bin) が削除・改変されず完全温存されている
+    EXPECT_TRUE(fs::exists(binPath));
+    EXPECT_FALSE(fs::exists(histPath));
+    EXPECT_FALSE(fs::exists(decayPath));
+    EXPECT_EQ(readFileBytes(binPath), binBefore);
 
     // 4. learning = true で再ロードすると既存学習語が復活し、新規禁止語は存在しない
     {
         mokz::EngineRuntime rt;
         rt.initHistoryOnly(dataDir);
-        const auto decay = rt.history().getDecayExact("てすと");
-        EXPECT_FALSE(decay.empty());
-        EXPECT_EQ(decay.front(), std::string("既存学習語"));
-        EXPECT_TRUE(rt.history().getDecayExact("しんき").empty());
-        EXPECT_TRUE(rt.history().getCommitExact("しんき").empty());
+        const auto exact = rt.history().getExact("てすと");
+        EXPECT_FALSE(exact.empty());
+        EXPECT_EQ(exact.front(), std::string("既存学習語"));
+        EXPECT_TRUE(rt.history().getExact("しんき").empty());
         EXPECT_TRUE(rt.userDictEnabled());
 
         // 実行時に false -> true 切替しても既存ファイルから安全に復帰する
         rt.setLearningEnabled(false);
-        EXPECT_TRUE(rt.history().getDecayExact("てすと").empty());
+        EXPECT_TRUE(rt.history().getExact("てすと").empty());
         rt.setLearningEnabled(true);
-        const auto restoredDecay = rt.history().getDecayExact("てすと");
-        EXPECT_FALSE(restoredDecay.empty());
-        EXPECT_EQ(restoredDecay.front(), std::string("既存学習語"));
+        const auto restored = rt.history().getExact("てすと");
+        EXPECT_FALSE(restored.empty());
+        EXPECT_EQ(restored.front(), std::string("既存学習語"));
     }
 
     // 5. user_dict = false でも手動 TSV ファイルを削除しない（無効化フックのみ準備）

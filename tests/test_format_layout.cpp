@@ -729,4 +729,283 @@ MOKZ_TEST(RealModelsCompatibilityAndIntMaxGuard) {
     }
 }
 
+MOKZ_TEST(Aud09SortedBinaryValidationHardening) {
+    // 1. Minimal valid dict.bin
+    marisa::Trie trie;
+    const std::vector<char> marisaBytes = buildSmallMarisaBytes({"あ"}, trie);
+    EXPECT_EQ(trie.size(), size_t{1});
+    const std::vector<uint32_t> tokOffsets = {0u, 1u};
+    const std::vector<char> strPool = {'A', '\0'};
+    hp_ime::WordToken tok{0u, 1u, 1u, 100, 0u};
+    constexpr uint32_t kPosCount = 2u;
+    std::vector<int16_t> posMat(kPosCount * kPosCount, 0);
+
+    hp_ime::DictHeader dhdr{};
+    std::memcpy(dhdr.magic, "MYIMEDIC", 8);
+    dhdr.version            = 1u;
+    dhdr.marisa_size        = static_cast<uint32_t>(marisaBytes.size());
+    dhdr.marisa_offset      = 64u;
+    const uint64_t offPos   = hp_ime::align64(dhdr.marisa_offset + dhdr.marisa_size);
+    const uint64_t offLen   = tokOffsets.size() * sizeof(uint32_t);
+    dhdr.token_table_offset = hp_ime::align64(offPos + offLen);
+    dhdr.token_count        = 1u;
+    dhdr.token_stride       = sizeof(hp_ime::WordToken);
+    dhdr.string_pool_offset = hp_ime::align64(dhdr.token_table_offset + sizeof(tok));
+    dhdr.string_pool_size   = static_cast<uint32_t>(strPool.size());
+    dhdr.pos_count          = kPosCount;
+    dhdr.pos_matrix_offset  = hp_ime::align64(dhdr.string_pool_offset + dhdr.string_pool_size);
+    const uint64_t dictSize = hp_ime::align64(dhdr.pos_matrix_offset + posMat.size() * sizeof(int16_t));
+
+    AlignedBytes validDict(static_cast<size_t>(dictSize));
+    std::memcpy(validDict.data(), &dhdr, sizeof(dhdr));
+    std::memcpy(validDict.data() + dhdr.marisa_offset, marisaBytes.data(), marisaBytes.size());
+    std::memcpy(validDict.data() + offPos, tokOffsets.data(), static_cast<size_t>(offLen));
+    std::memcpy(validDict.data() + dhdr.token_table_offset, &tok, sizeof(tok));
+    std::memcpy(validDict.data() + dhdr.string_pool_offset, strPool.data(), strPool.size());
+    std::memcpy(validDict.data() + dhdr.pos_matrix_offset, posMat.data(), posMat.size() * sizeof(int16_t));
+
+    // 2. MYKENLM4 with sorted 1/2/3/4-gram tables (2 entries each)
+    const hp_ime::UnigramEntry uSorted[2] = {
+        {10u, 0u, 0u, 0u},
+        {20u, 0u, 0u, 0u},
+    };
+    const hp_ime::BigramEntry bSorted[2] = {
+        {100ULL, 0u, 0u, 0u},
+        {200ULL, 0u, 0u, 0u},
+    };
+    const hp_ime::TrigramEntry tSorted[2] = {
+        {100ULL, 10u, 0u, 0u, 0u},
+        {100ULL, 20u, 0u, 0u, 0u},
+    };
+    const hp_ime::FourgramEntry fSorted[2] = {
+        {100ULL, 10ULL, 0u, {0}},
+        {100ULL, 20ULL, 0u, {0}},
+    };
+
+    hp_ime::KenLM4Header lhdr{};
+    std::memcpy(lhdr.magic, "MYKENLM4", 8);
+    lhdr.version    = 1u;
+    lhdr.max_order  = 4u;
+    lhdr.counts[0]  = 2u;
+    lhdr.counts[1]  = 2u;
+    lhdr.counts[2]  = 2u;
+    lhdr.counts[3]  = 2u;
+    lhdr.offsets[0] = hp_ime::align64(sizeof(hp_ime::KenLM4Header) + sizeof(hp_ime::QuantCodebook));
+    lhdr.offsets[1] = hp_ime::align64(lhdr.offsets[0] + sizeof(uSorted));
+    lhdr.offsets[2] = hp_ime::align64(lhdr.offsets[1] + sizeof(bSorted));
+    lhdr.offsets[3] = hp_ime::align64(lhdr.offsets[2] + sizeof(tSorted));
+    const uint64_t lmSize = hp_ime::align64(lhdr.offsets[3] + sizeof(fSorted));
+
+    AlignedBytes validLm(static_cast<size_t>(lmSize));
+    std::memcpy(validLm.data(), &lhdr, sizeof(lhdr));
+    std::memcpy(validLm.data() + lhdr.offsets[0], uSorted, sizeof(uSorted));
+    std::memcpy(validLm.data() + lhdr.offsets[1], bSorted, sizeof(bSorted));
+    std::memcpy(validLm.data() + lhdr.offsets[2], tSorted, sizeof(tSorted));
+    std::memcpy(validLm.data() + lhdr.offsets[3], fSorted, sizeof(fSorted));
+
+    hp_ime::Stage1Engine eng;
+    EXPECT_TRUE(eng.initFromMemory(validDict.data(), validDict.size(), validLm.data(), validLm.size()));
+
+    // Unsorted Unigram / Bigram / Trigram / Fourgram must fail safely
+    {
+        AlignedBytes bad = validLm;
+        const hp_ime::UnigramEntry rev[2] = {uSorted[1], uSorted[0]};
+        std::memcpy(bad.data() + lhdr.offsets[0], rev, sizeof(rev));
+        EXPECT_FALSE(eng.initFromMemory(validDict.data(), validDict.size(), bad.data(), bad.size()));
+    }
+    {
+        AlignedBytes bad = validLm;
+        const hp_ime::BigramEntry rev[2] = {bSorted[1], bSorted[0]};
+        std::memcpy(bad.data() + lhdr.offsets[1], rev, sizeof(rev));
+        EXPECT_FALSE(eng.initFromMemory(validDict.data(), validDict.size(), bad.data(), bad.size()));
+    }
+    {
+        AlignedBytes bad = validLm;
+        const hp_ime::TrigramEntry rev[2] = {tSorted[1], tSorted[0]};
+        std::memcpy(bad.data() + lhdr.offsets[2], rev, sizeof(rev));
+        EXPECT_FALSE(eng.initFromMemory(validDict.data(), validDict.size(), bad.data(), bad.size()));
+    }
+    {
+        AlignedBytes bad = validLm;
+        const hp_ime::TrigramEntry revHi[2] = {
+            {200ULL, 10u, 0u, 0u, 0u},
+            {100ULL, 20u, 0u, 0u, 0u},
+        };
+        std::memcpy(bad.data() + lhdr.offsets[2], revHi, sizeof(revHi));
+        EXPECT_FALSE(eng.initFromMemory(validDict.data(), validDict.size(), bad.data(), bad.size()));
+    }
+    {
+        AlignedBytes bad = validLm;
+        const hp_ime::FourgramEntry rev[2] = {fSorted[1], fSorted[0]};
+        std::memcpy(bad.data() + lhdr.offsets[3], rev, sizeof(rev));
+        EXPECT_FALSE(eng.initFromMemory(validDict.data(), validDict.size(), bad.data(), bad.size()));
+    }
+    {
+        AlignedBytes bad = validLm;
+        const hp_ime::FourgramEntry revHi[2] = {
+            {200ULL, 10ULL, 0u, {0}},
+            {100ULL, 20ULL, 0u, {0}},
+        };
+        std::memcpy(bad.data() + lhdr.offsets[3], revHi, sizeof(revHi));
+        EXPECT_FALSE(eng.initFromMemory(validDict.data(), validDict.size(), bad.data(), bad.size()));
+    }
+    // Header contract violations: max_order == 0, counts beyond max_order, table overlapping codebook
+    {
+        AlignedBytes bad = validLm;
+        hp_ime::KenLM4Header h = lhdr;
+        h.max_order = 0u;
+        std::memcpy(bad.data(), &h, sizeof(h));
+        EXPECT_FALSE(eng.initFromMemory(validDict.data(), validDict.size(), bad.data(), bad.size()));
+    }
+    {
+        AlignedBytes bad = validLm;
+        hp_ime::KenLM4Header h = lhdr;
+        h.max_order = 2u; // counts[2], counts[3] are non-zero
+        std::memcpy(bad.data(), &h, sizeof(h));
+        EXPECT_FALSE(eng.initFromMemory(validDict.data(), validDict.size(), bad.data(), bad.size()));
+    }
+    {
+        AlignedBytes bad = validLm;
+        hp_ime::KenLM4Header h = lhdr;
+        h.offsets[0] = sizeof(hp_ime::KenLM4Header); // overlaps QuantCodebook
+        std::memcpy(bad.data(), &h, sizeof(h));
+        EXPECT_FALSE(eng.initFromMemory(validDict.data(), validDict.size(), bad.data(), bad.size()));
+    }
+
+    // 3. RerankerEngine (MYGRULM1): strict ascending char_map & token_id range
+    constexpr uint32_t kVocab = 16u;
+    auto align64Sz = [](size_t v) { return (v + 63u) & ~size_t(63u); };
+    hp_ime::RerankerHeader rhdr{};
+    std::memcpy(rhdr.magic, "MYGRULM1", 8);
+    rhdr.version         = 1u;
+    rhdr.vocab_size      = kVocab;
+    rhdr.embed_dim       = 64u;
+    rhdr.hidden_dim      = 128u;
+    rhdr.num_layers      = 2u;
+    rhdr.char_map_count  = 2u;
+    rhdr.char_map_offset = 64u;
+    rhdr.weights_offset  = 128u;
+    size_t roff = rhdr.weights_offset;
+    roff = align64Sz(roff + kVocab * 64u);
+    roff = align64Sz(roff + kVocab * sizeof(float));
+    roff = align64Sz(roff + 384u * 64u);
+    roff = align64Sz(roff + 384u * sizeof(float));
+    roff = align64Sz(roff + 384u * sizeof(float));
+    roff = align64Sz(roff + 384u * 128u);
+    roff = align64Sz(roff + 384u * sizeof(float));
+    roff = align64Sz(roff + 384u * sizeof(float));
+    roff = align64Sz(roff + 384u * 128u);
+    roff = align64Sz(roff + 384u * sizeof(float));
+    roff = align64Sz(roff + 384u * sizeof(float));
+    roff = align64Sz(roff + 384u * 128u);
+    roff = align64Sz(roff + 384u * sizeof(float));
+    roff = align64Sz(roff + 384u * sizeof(float));
+    roff = align64Sz(roff + 64u * 128u);
+    roff = align64Sz(roff + 64u * sizeof(float));
+    roff = align64Sz(roff + 64u * sizeof(float));
+    roff = align64Sz(roff + kVocab * sizeof(float));
+
+    AlignedBytes validRnk(roff);
+    std::memcpy(validRnk.data(), &rhdr, sizeof(rhdr));
+    const hp_ime::CharMapEntry cmSorted[2] = {{0x3042u, 4u, 0u}, {0x3044u, 5u, 0u}};
+    std::memcpy(validRnk.data() + rhdr.char_map_offset, cmSorted, sizeof(cmSorted));
+
+    hp_ime::RerankerEngine rnk;
+    EXPECT_TRUE(rnk.initFromMemory(validRnk.data(), validRnk.size()));
+
+    {
+        AlignedBytes bad = validRnk;
+        const hp_ime::CharMapEntry rev[2] = {{0x3044u, 5u, 0u}, {0x3042u, 4u, 0u}};
+        std::memcpy(bad.data() + rhdr.char_map_offset, rev, sizeof(rev));
+        EXPECT_FALSE(rnk.initFromMemory(bad.data(), bad.size()));
+    }
+    {
+        AlignedBytes bad = validRnk;
+        const hp_ime::CharMapEntry dup[2] = {{0x3042u, 4u, 0u}, {0x3042u, 5u, 0u}};
+        std::memcpy(bad.data() + rhdr.char_map_offset, dup, sizeof(dup));
+        EXPECT_FALSE(rnk.initFromMemory(bad.data(), bad.size()));
+    }
+    {
+        AlignedBytes bad = validRnk;
+        const hp_ime::CharMapEntry oob[2] = {{0x3042u, 4u, 0u}, {0x3044u, static_cast<uint16_t>(kVocab), 0u}};
+        std::memcpy(bad.data() + rhdr.char_map_offset, oob, sizeof(oob));
+        EXPECT_FALSE(rnk.initFromMemory(bad.data(), bad.size()));
+    }
+    {
+        AlignedBytes bad = validRnk;
+        hp_ime::RerankerHeader h = rhdr;
+        h.char_map_offset = 0u; // overlaps header
+        std::memcpy(bad.data(), &h, sizeof(h));
+        EXPECT_FALSE(rnk.initFromMemory(bad.data(), bad.size()));
+    }
+
+    // 4. RerankerV2Engine (MYRNKV2): strict ascending char_map & header offset guard
+    hp_ime::RerankerV2Header v2h{};
+    std::memcpy(v2h.magic, "MYRNKV2\0", 8);
+    v2h.version          = hp_ime::kRerankerV2FormatVersion;
+    v2h.flags            = 3u;
+    v2h.vocab_size       = 8u;
+    v2h.char_map_count   = 2u;
+    v2h.emb_dim          = 32u;
+    v2h.c1a_out          = 16u;
+    v2h.c1b_out          = 16u;
+    v2h.c2_out           = 32u;
+    v2h.fc1_out          = 16u;
+    v2h.cnn_out_dim      = 5u;
+    v2h.num_trees        = 1u;
+    v2h.gbdt_feature_dim = static_cast<uint16_t>(hp_ime::kGbdtFeatureDim);
+    v2h.total_nodes      = 1u;
+    v2h.gbdt_base_score  = 0.0f;
+    v2h.char_map_offset  = 64u;
+    v2h.cnn_blob_offset  = 128u;
+    size_t v2off = v2h.cnn_blob_offset;
+    auto v2Take = [&](size_t bytes) {
+        v2off = hp_ime::align64RnkV2(v2off);
+        v2off += bytes;
+    };
+    v2Take(v2h.vocab_size * 32u);
+    v2Take(v2h.vocab_size * sizeof(float));
+    v2Take(16u * 3u * 32u); v2Take(16u * sizeof(float)); v2Take(16u * sizeof(float));
+    v2Take(16u * 5u * 32u); v2Take(16u * sizeof(float)); v2Take(16u * sizeof(float));
+    v2Take(32u * 3u * 32u); v2Take(32u * sizeof(float)); v2Take(32u * sizeof(float));
+    v2Take(16u * 64u);      v2Take(16u * sizeof(float)); v2Take(16u * sizeof(float));
+    v2Take(5u * 16u * sizeof(float));
+    v2Take(5u * sizeof(float));
+    v2h.gbdt_trees_offset = static_cast<uint32_t>(hp_ime::align64RnkV2(v2off));
+    v2h.gbdt_nodes_offset = static_cast<uint32_t>(hp_ime::align64RnkV2(v2h.gbdt_trees_offset + sizeof(hp_ime::GbdtTreeMeta)));
+    const size_t v2Total  = hp_ime::align64RnkV2(v2h.gbdt_nodes_offset + sizeof(hp_ime::GbdtNode));
+
+    AlignedBytes validV2(v2Total);
+    std::memcpy(validV2.data(), &v2h, sizeof(v2h));
+    const hp_ime::RerankerV2CharEntry v2cmSorted[2] = {{0x3042u, 3u, 0u}, {0x3044u, 4u, 0u}};
+    std::memcpy(validV2.data() + v2h.char_map_offset, v2cmSorted, sizeof(v2cmSorted));
+    hp_ime::GbdtTreeMeta tm{0u, 1u};
+    std::memcpy(validV2.data() + v2h.gbdt_trees_offset, &tm, sizeof(tm));
+    hp_ime::GbdtNode leaf{0.5f, -1, -1, 0u, 1u};
+    std::memcpy(validV2.data() + v2h.gbdt_nodes_offset, &leaf, sizeof(leaf));
+
+    hp_ime::RerankerV2Engine v2;
+    EXPECT_TRUE(v2.initFromMemory(validV2.data(), validV2.size()));
+
+    {
+        AlignedBytes bad = validV2;
+        const hp_ime::RerankerV2CharEntry rev[2] = {{0x3044u, 4u, 0u}, {0x3042u, 3u, 0u}};
+        std::memcpy(bad.data() + v2h.char_map_offset, rev, sizeof(rev));
+        EXPECT_FALSE(v2.initFromMemory(bad.data(), bad.size()));
+    }
+    {
+        AlignedBytes bad = validV2;
+        const hp_ime::RerankerV2CharEntry dup[2] = {{0x3042u, 3u, 0u}, {0x3042u, 4u, 0u}};
+        std::memcpy(bad.data() + v2h.char_map_offset, dup, sizeof(dup));
+        EXPECT_FALSE(v2.initFromMemory(bad.data(), bad.size()));
+    }
+    {
+        AlignedBytes bad = validV2;
+        hp_ime::RerankerV2Header h = v2h;
+        h.char_map_offset = 0u;
+        std::memcpy(bad.data(), &h, sizeof(h));
+        EXPECT_FALSE(v2.initFromMemory(bad.data(), bad.size()));
+    }
+}
+
 MOKZ_TEST_MAIN()

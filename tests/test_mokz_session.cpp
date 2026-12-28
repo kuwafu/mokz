@@ -1370,7 +1370,7 @@ MOKZ_TEST(Phase2MozcTableDrivenAndPurgeRegressions) {
         EXPECT_FALSE(etaProbe.candidates.items.empty());
         const std::string targetWord = etaProbe.candidates.items[0];
         rt.history().recordCommit("かんじ", targetWord);
-        EXPECT_FALSE(rt.history().getCommitExact("かんじ").empty());
+        EXPECT_FALSE(rt.history().getExact("かんじ").empty());
 
         session.reset();
         typeRaw("kanji");
@@ -1383,7 +1383,7 @@ MOKZ_TEST(Phase2MozcTableDrivenAndPurgeRegressions) {
         EXPECT_EQ(eta.candidates.items[0], targetWord);
         auto purgedEta = sendChecked(specialKey(mokz::KeyCode::Delete, mokz::KeyMod_Ctrl));
         EXPECT_TRUE(purgedEta.consumed);
-        EXPECT_TRUE(rt.history().getCommitExact("かんじ").empty());
+        EXPECT_TRUE(rt.history().getExact("かんじ").empty());
 
         // learning = false では Ctrl+D / Ctrl+Delete が学習・候補一覧を壊さない安全 no-op
         rt.setLearningEnabled(false);

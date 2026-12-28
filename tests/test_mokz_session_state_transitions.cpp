@@ -2189,7 +2189,7 @@ MOKZ_TEST(Issue35_S1ClickResegmentAndS5EnglishPreviewAndKeyGuards) {
         EXPECT_EQ(clicked.committedText, std::string("ここで履き物を脱ぐ"));
 
         // 誤学習 ("ここでは" -> "ここで") が記録されていないこと
-        const auto wrongHist = altRt.history().getCommitExact("ここでは");
+        const auto wrongHist = altRt.history().getExact("ここでは");
         EXPECT_TRUE(std::find(wrongHist.begin(), wrongHist.end(), "ここで") == wrongHist.end());
     }
 

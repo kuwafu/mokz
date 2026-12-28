@@ -88,6 +88,11 @@ public:
     static constexpr double   kGcLoadThreshold     = 0.70;
     static constexpr double   kGcTombstoneRatio    = 0.25;
     static constexpr uint64_t kDefaultSalt         = 0xA5A55A5A3C3C9696ULL;
+    static constexpr uint32_t kHeaderFlagRetired   = 1u;    // POSIX GC 置換後の旧 unlinked inode 引退通知ビット
+    static constexpr uint32_t kMaxSeqlockRetries   = 32u;   // 競合時の同一スロット再試行上限（クラッシュ奇数スロット無限ループ防止）
+    static constexpr uint32_t kMaxOpenRetiredRetries = 8u;  // 引退ヘッダ観測時の再オープン有限リトライ上限
+    static constexpr int64_t  kReadIdentityProbeIntervalMs = 1000; // 読取側の probeFileIdentity 間引き間隔 (ms)
+    static constexpr size_t   kDefaultMaxPrefixExtraBytes = 12u; // 前方一致の読み余剰バイト上限 (+4文字相当)
 
     HistoryBin() noexcept = default;
     ~HistoryBin() noexcept { close(); }
@@ -131,11 +136,22 @@ public:
     // surface 一致エントリをすべて TOMBSTONE 化（Ctrl+D / purgeWord 用）
     size_t removeBySurface(std::string_view surface) noexcept;
 
-    // ロック共有・seqlock 保護付きの O(1) 参照
+    // ロック共有・atomic seqlock 保護付きの O(1) 参照
     HistoryLookupResult lookup(std::string_view yomi, std::string_view surface) const noexcept;
+
+    // 読み完全一致・前方一致の有効エントリ列挙（effectiveScore 降順、effectiveScore <= 0 は除外）
+    std::vector<std::string> collectExact(std::string_view yomi, size_t maxResults = 32u) const;
+    std::vector<std::string> collectPrefix(std::string_view prefix,
+                                           size_t maxResults = 32u,
+                                           size_t maxExtraBytes = kDefaultMaxPrefixExtraBytes) const;
+    // 有効エントリの (yomi, surface) スナップショット（lastTick 降順・effectiveScore 降順）
+    std::vector<std::pair<std::string, std::string>> collectSnapshot(size_t maxResults = 1000u) const;
 
     // 手動/テスト用 GC & リサイズ実行（ロード率・tombstone 整理）
     bool compactNow(bool forceResizeIfHigh = true) noexcept;
+
+    // 外部・別プロセスによるファイル置換を明示検知して再オープンする（置換追従成功時 true）
+    bool refreshIfReplaced() const noexcept;
 
     // 警告状態（GC 後の再オープン失敗など）
     bool hasWarning() const noexcept;
@@ -155,20 +171,35 @@ private:
                             std::string_view surface) noexcept;
     static float decayEma(float ema, uint64_t currentTick, uint32_t lastTick) noexcept;
 
-    HistoryBinHeader* headerMut() noexcept {
+    HistoryBinHeader* headerMut() const noexcept {
         return reinterpret_cast<HistoryBinHeader*>(file_.data());
     }
     const HistoryBinHeader* headerConst() const noexcept {
         return reinterpret_cast<const HistoryBinHeader*>(file_.data());
     }
-    HistoryBinSlot* slotsMut() noexcept {
+    HistoryBinSlot* slotsMut() const noexcept {
         return reinterpret_cast<HistoryBinSlot*>(file_.data() + sizeof(HistoryBinHeader));
     }
     const HistoryBinSlot* slotsConst() const noexcept {
         return reinterpret_cast<const HistoryBinSlot*>(file_.data() + sizeof(HistoryBinHeader));
     }
 
+    enum class HeaderValidationStatus : uint8_t {
+        Valid = 0,
+        Retired,
+        Corrupt,
+    };
+
+    static HeaderValidationStatus validateHeaderStruct(const HistoryBinHeader& hdr,
+                                                       uint64_t fileSize) noexcept;
+    HeaderValidationStatus validateMappedHeaderStatusLocked() const noexcept;
     bool validateMappedHeaderLocked() const noexcept;
+    void touchReadProbeTimestamp() const noexcept;
+    bool needsRefreshForReadLocked(bool forceProbe) const noexcept;
+    bool needsRefreshUnconditionalLocked() const noexcept;
+    bool reopenExistingLocked(bool alreadyHoldingFileLock = false) const noexcept;
+    void ensureFreshMappingForReadLocked(std::shared_lock<std::shared_mutex>& readLock) const noexcept;
+    void ensureFreshMappingWriteLocked() noexcept;
     void initEmptyHeaderLocked(uint32_t capacity, uint64_t generation, uint64_t tick, uint64_t salt) noexcept;
     bool quarantineCorruptFileNoexcept(const std::filesystem::path& path) noexcept;
     bool compactOrResizeLocked(bool forceResizeIfHigh) noexcept;
@@ -180,17 +211,18 @@ private:
                          uint16_t undoCount,
                          uint32_t lastUndoTick) noexcept;
 
-    void setWarning(std::string message) noexcept;
-    void clearWarning() noexcept;
+    void setWarning(std::string message) const noexcept;
+    void clearWarning() const noexcept;
 
-    mutable std::shared_mutex mutex_;
-    platform::RwMappedFile    file_;
-    std::filesystem::path     path_;
-    std::filesystem::path     lockPath_;
-    size_t                    commitsSinceFlush_ = 0u;
-    std::atomic<bool>         hasWarning_{false};
-    mutable std::mutex        warningMutex_;
-    std::string               lastWarning_;
+    mutable std::shared_mutex      mutex_;
+    mutable platform::RwMappedFile file_;
+    std::filesystem::path          path_;
+    std::filesystem::path          lockPath_;
+    size_t                         commitsSinceFlush_ = 0u;
+    mutable std::atomic<int64_t>   lastReadProbeMs_{0};
+    mutable std::atomic<bool>      hasWarning_{false};
+    mutable std::mutex             warningMutex_;
+    mutable std::string            lastWarning_;
 };
 
 } // namespace mokz

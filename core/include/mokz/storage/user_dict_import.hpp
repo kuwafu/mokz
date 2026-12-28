@@ -42,6 +42,7 @@ struct UserDictImportResult {
 };
 
 inline constexpr size_t kUserDictMaxFileBytes        = 2u * 1024u * 1024u;  // 2 MiB (読み込み / 保存共通上限)
+inline constexpr size_t kUserDictMaxEntries          = 20000u;              // UserDict::kMaxEntries と共通上限
 inline constexpr size_t kUserDictImportMaxFileBytes  = 10u * 1024u * 1024u; // 10 MiB (取り込み入力上限)
 inline constexpr size_t kUserDictImportBinaryProbe   = 4096u;               // 先頭 4 KiB
 inline constexpr size_t kUserDictImportMaxFieldChars = 128u;                // 読み / 表記 各 128 文字

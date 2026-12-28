@@ -262,26 +262,40 @@ void testHistoryBinGcAndLegacySeed() {
         EXPECT_FALSE(hb.recordCommit(longKey, "短"));
     }
 
-    // 2. 既存 user_history.dat / .decay からの非破壊シード（元ファイル残存）
+    // 2. 既存 user_history.dat / .decay からの初回非破壊シード（元ファイル残存・新規書込なし）
     {
         const fs::path userDir = tmp.dir / "legacy_user";
         fs::create_directories(userDir);
-        {
-            mokz::HistoryManager hm;
-            hm.initFromDirectory(userDir);
-            hm.recordCommit("にほんご", "日本語");
-            hm.save();
-        }
         const fs::path datPath   = userDir / "user_history.dat";
         const fs::path decayPath = userDir / "user_history.dat.decay";
         const fs::path binPath   = userDir / "history.bin";
-        EXPECT_TRUE(fs::exists(datPath));
-        EXPECT_TRUE(fs::exists(decayPath));
-        EXPECT_TRUE(fs::exists(binPath));
 
-        // history.bin のみ消して再起動すると既存 .dat/.decay から非破壊シードされる
-        fs::remove(binPath);
-        EXPECT_FALSE(fs::exists(binPath));
+        // レガシー .decay / .dat フィクスチャを直接配置
+        {
+            mokz::DecayHistory dh;
+            dh.recordCommit("にほんご", "日本語");
+            dh.save(decayPath);
+        }
+        {
+            std::ofstream ofs(datPath, std::ios::binary | std::ios::trunc);
+            const uint8_t type = 1u;
+            const std::string y = "れがしー";
+            const std::string w = "レガシー語";
+            const uint16_t ly = static_cast<uint16_t>(y.size());
+            const uint16_t lw = static_cast<uint16_t>(w.size());
+            ofs.write(reinterpret_cast<const char*>(&type), sizeof(type));
+            ofs.write(reinterpret_cast<const char*>(&ly), sizeof(ly));
+            ofs.write(y.data(), static_cast<std::streamsize>(ly));
+            ofs.write(reinterpret_cast<const char*>(&lw), sizeof(lw));
+            ofs.write(w.data(), static_cast<std::streamsize>(lw));
+        }
+        auto readBytes = [](const fs::path& p) {
+            std::ifstream ifs(p, std::ios::binary);
+            return std::string((std::istreambuf_iterator<char>(ifs)),
+                               std::istreambuf_iterator<char>());
+        };
+        const std::string datBefore   = readBytes(datPath);
+        const std::string decayBefore = readBytes(decayPath);
 
         mokz::HistoryManager hm2;
         hm2.initFromDirectory(userDir);
@@ -291,13 +305,20 @@ void testHistoryBinGcAndLegacySeed() {
         const auto seeded = hm2.lookupHistoryBin("にほんご", "日本語");
         EXPECT_TRUE(seeded.found);
         EXPECT_TRUE(seeded.effectiveScore > 0.0f);
+        const auto seededDat = hm2.lookupHistoryBin("れがしー", "レガシー語");
+        EXPECT_TRUE(seededDat.found);
+        EXPECT_TRUE(seededDat.effectiveScore > 0.0f);
 
-        // recordUndo が HistoryManager 経由で効くこと
+        // recordCommit / recordUndo / save でも旧 .dat/.decay は一切書き換えられない
+        hm2.recordCommit("しんき", "新規語");
         hm2.recordUndo("にほんご", "日本語");
+        hm2.save();
         const auto afterUndo = hm2.lookupHistoryBin("にほんご", "日本語");
         EXPECT_TRUE(afterUndo.found);
         EXPECT_EQ(afterUndo.undoCount, uint16_t{1u});
         EXPECT_TRUE(afterUndo.effectiveScore < seeded.effectiveScore);
+        EXPECT_EQ(readBytes(datPath), datBefore);
+        EXPECT_EQ(readBytes(decayPath), decayBefore);
     }
 }
 
@@ -754,7 +775,7 @@ void testPackAHistoryUndoGcReseedAndAtomicTmp() {
         }
     }
 
-    // 3. HistoryManager::recordUndo() と再シード時の三者整合（decayHistory_ 優先・誤学習非復活）
+    // 3. HistoryManager::recordUndo() の history.bin 永続化および初回レガシー移行優先順位
     {
         const fs::path userDir = tmp.dir / "reseed_user";
         fs::create_directories(userDir);
@@ -764,27 +785,56 @@ void testPackAHistoryUndoGcReseedAndAtomicTmp() {
             hm.recordCommit("にほんご", "日本語");
             hm.recordCommit("ごがくしゅう", "誤学習");
 
-            // 単発 undo -> decayHistory_ に 150 (0.15f) として残る
+            // 単発 undo -> score_ema ~0.15f として残る
             hm.recordUndo("にほんご", "日本語");
-            // 2 回 undo -> 0 以下になり decayHistory_ / commitHistory_ / user_history.dat から削除
+            // 2 回 undo -> effectiveScore == 0.0f になり getExact 候補から除外される
             hm.recordUndo("ごがくしゅう", "誤学習");
             hm.recordUndo("ごがくしゅう", "誤学習");
             hm.save();
         }
-        EXPECT_TRUE(fs::remove(userDir / "history.bin"));
+        EXPECT_TRUE(fs::exists(userDir / "history.bin"));
+        EXPECT_FALSE(fs::exists(userDir / "user_history.dat"));
+        EXPECT_FALSE(fs::exists(userDir / "user_history.dat.decay"));
 
         mokz::HistoryManager reloaded;
         reloaded.initFromDirectory(userDir);
 
         const auto kept = reloaded.lookupHistoryBin("にほんご", "日本語");
         EXPECT_TRUE(kept.found);
-        // commitHistory_ の 1.0f で上書きされず、decayHistory_ の実スコア (~0.15f) を維持すること
         EXPECT_TRUE(kept.effectiveScore > 0.0f && kept.effectiveScore < 0.25f);
+        EXPECT_EQ(reloaded.getExact("にほんご").size(), size_t{1u});
 
-        // 2 回 undo された誤学習は再シードでも復活しないこと
-        EXPECT_FALSE(reloaded.lookupHistoryBin("ごがくしゅう", "誤学習").found);
-        EXPECT_TRUE(reloaded.getCommitExact("ごがくしゅう").empty());
-        EXPECT_TRUE(reloaded.getDecayExact("ごがくしゅう").empty());
+        const auto zeroed = reloaded.lookupHistoryBin("ごがくしゅう", "誤学習");
+        EXPECT_TRUE(zeroed.found);
+        EXPECT_EQ(zeroed.effectiveScore, 0.0f);
+        EXPECT_TRUE(reloaded.getExact("ごがくしゅう").empty());
+
+        // 初回移行時: .decay の実スコア (~0.15f) が .dat の 1.0f より優先されること
+        const fs::path migDir = tmp.dir / "legacy_priority";
+        fs::create_directories(migDir);
+        {
+            mokz::DecayHistory dh;
+            dh.recordCommit("にほんご", "日本語");
+            dh.recordUndo("にほんご", "日本語"); // score 150 (0.15f)
+            dh.save(migDir / "user_history.dat.decay");
+
+            std::ofstream ofs(migDir / "user_history.dat", std::ios::binary | std::ios::trunc);
+            const uint8_t type = 1u;
+            const std::string y = "にほんご";
+            const std::string w = "日本語";
+            const uint16_t ly = static_cast<uint16_t>(y.size());
+            const uint16_t lw = static_cast<uint16_t>(w.size());
+            ofs.write(reinterpret_cast<const char*>(&type), sizeof(type));
+            ofs.write(reinterpret_cast<const char*>(&ly), sizeof(ly));
+            ofs.write(y.data(), static_cast<std::streamsize>(ly));
+            ofs.write(reinterpret_cast<const char*>(&lw), sizeof(lw));
+            ofs.write(w.data(), static_cast<std::streamsize>(lw));
+        }
+        mokz::HistoryManager migrated;
+        migrated.initFromDirectory(migDir);
+        const auto migKept = migrated.lookupHistoryBin("にほんご", "日本語");
+        EXPECT_TRUE(migKept.found);
+        EXPECT_TRUE(migKept.effectiveScore > 0.0f && migKept.effectiveScore < 0.25f);
     }
 
     // 4. UserDict の非 ASCII パスロード（.bin キャッシュ非生成）
@@ -866,8 +916,9 @@ void testSession4Regressions() {
         const auto h1 = hm.lookupHistoryBin(longYomi, longWord);
         EXPECT_TRUE(h1.found);
         EXPECT_TRUE(h1.effectiveScore > 0.0f);
-        EXPECT_TRUE(hm.getDecayExact(longYomi).empty());
-        EXPECT_TRUE(hm.getCommitExact(longYomi).empty());
+        const auto longExact = hm.getExact(longYomi);
+        EXPECT_EQ(longExact.size(), size_t{1u});
+        EXPECT_EQ(longExact[0], longWord);
 
         hm.recordUndo(longYomi, longWord);
         const auto h2 = hm.lookupHistoryBin(longYomi, longWord);
@@ -960,6 +1011,255 @@ void testSession4Regressions() {
     }
 }
 
+void testSession5Aud10AndAud18Regressions() {
+    TempDirGuard tmp("session5_aud10_18");
+
+    // 1. AUD-10: seqlock 競合模擬（奇数化→偶数化の一時的競合中に同一スロットを再試行し、誤 found=false を出さない）
+    {
+        const fs::path histPath = tmp.dir / "seqlock_retry.bin";
+        const fs::path lockPath = tmp.dir / "seqlock_retry.lock";
+
+        mokz::HistoryBin hb;
+        bool created = false;
+        EXPECT_TRUE(hb.openOrCreate(histPath, lockPath, created));
+        EXPECT_TRUE(hb.recordCommit("きょうごう", "競合テスト"));
+
+        mokz::platform::RwMappedFile raw;
+        bool rawCreated = true;
+        EXPECT_TRUE(raw.openOrCreateFixed(
+            histPath,
+            mokz::HistoryBin::fileSizeForCapacity(mokz::HistoryBin::kDefaultCapacity),
+            rawCreated));
+        auto* slots = reinterpret_cast<mokz::HistoryBinSlot*>(
+            raw.data() + sizeof(mokz::HistoryBinHeader));
+
+        mokz::HistoryBinSlot* liveSlot = nullptr;
+        for (uint32_t i = 0u; i < mokz::HistoryBin::kDefaultCapacity; ++i) {
+            if (slots[i].state == mokz::HistoryBin::kSlotLive) {
+                liveSlot = &slots[i];
+                break;
+            }
+        }
+        EXPECT_TRUE(liveSlot != nullptr);
+
+        std::atomic<bool> stop{false};
+        std::thread contender([&]() {
+            uint32_t seq = std::atomic_ref<uint32_t>(liveSlot->seq).load(std::memory_order_relaxed);
+            while (!stop.load(std::memory_order_acquire)) {
+                const uint32_t odd = (seq & ~1u) + 1u;
+                std::atomic_ref<uint32_t>(liveSlot->seq).store(odd, std::memory_order_relaxed);
+                std::atomic_thread_fence(std::memory_order_release);
+                // 短い書込中ウィンドウを模擬して即座に偶数へ戻す
+                std::this_thread::yield();
+                seq = odd + 1u;
+                std::atomic_ref<uint32_t>(liveSlot->seq).store(seq, std::memory_order_release);
+                std::this_thread::yield();
+            }
+        });
+
+        int lookupMisses = 0;
+        int collectMisses = 0;
+        for (int i = 0; i < 120; ++i) {
+            if (!hb.lookup("きょうごう", "競合テスト").found) {
+                ++lookupMisses;
+            }
+            const auto ex = hb.collectExact("きょうごう");
+            if (ex.empty() || ex[0] != "競合テスト") {
+                ++collectMisses;
+            }
+        }
+        stop.store(true, std::memory_order_release);
+        contender.join();
+        raw.close();
+
+        EXPECT_EQ(lookupMisses, 0);
+        EXPECT_EQ(collectMisses, 0);
+    }
+
+#if !defined(_WIN32)
+    // 2. AUD-10: 別インスタンスによる GC 置換（inode 変更）後に旧マッピングを掴み続けず自動再追従すること
+    {
+        const fs::path histPath = tmp.dir / "gc_retrack.bin";
+        const fs::path lockPath = tmp.dir / "gc_retrack.lock";
+
+        mokz::HistoryBin hb1;
+        mokz::HistoryBin hb2;
+        bool created1 = false;
+        bool created2 = true;
+        EXPECT_TRUE(hb1.openOrCreate(histPath, lockPath, created1));
+        EXPECT_TRUE(hb2.openOrCreate(histPath, lockPath, created2));
+        EXPECT_TRUE(created1);
+        EXPECT_FALSE(created2);
+
+        EXPECT_TRUE(hb1.recordCommit("まえ", "前"));
+        EXPECT_TRUE(hb2.lookup("まえ", "前").found);
+        const uint64_t genBefore = hb2.generation();
+
+        // hb1 が GC でファイルを atomicReplaceFile 置換（新 inode & generation+1）
+        EXPECT_TRUE(hb1.compactNow(true));
+        EXPECT_TRUE(hb1.generation() > genBefore);
+        EXPECT_TRUE(hb1.recordCommit("あと", "後"));
+
+        // hb2 が旧 unlinked inode を掴み続けず、新ファイルへ自動再追従して参照・書込できること
+        EXPECT_EQ(hb2.generation(), hb1.generation());
+        EXPECT_TRUE(hb2.lookup("あと", "後").found);
+        const auto exAfter = hb2.collectExact("あと");
+        EXPECT_EQ(exAfter.size(), size_t{1u});
+        EXPECT_EQ(exAfter[0], std::string("後"));
+
+        // hb2 からの書込も新 inode 側へ反映され、hb1 から即座に見えること
+        EXPECT_TRUE(hb2.recordCommit("にばんめ", "二番目"));
+        EXPECT_TRUE(hb1.lookup("にばんめ", "二番目").found);
+
+        // 2-b. 引退ビット (kHeaderFlagRetired) 付きの外部置換なしファイルは .corrupt.* 退避せず安全失敗すること
+        const fs::path retiredDir = tmp.dir / "retired_no_quarantine";
+        fs::create_directories(retiredDir);
+        const fs::path retiredPath = retiredDir / "history.bin";
+        const fs::path retiredLock = retiredDir / "history.lock";
+        {
+            mokz::HistoryBin seedBin;
+            bool seedCreated = false;
+            EXPECT_TRUE(seedBin.openOrCreate(retiredPath, retiredLock, seedCreated));
+            EXPECT_TRUE(seedBin.recordCommit("いんたい", "引退前"));
+            seedBin.close();
+        }
+        {
+            mokz::platform::RwMappedFile raw;
+            bool rawCreated = true;
+            EXPECT_TRUE(raw.openOrCreateFixed(
+                retiredPath,
+                mokz::HistoryBin::fileSizeForCapacity(mokz::HistoryBin::kDefaultCapacity),
+                rawCreated));
+            auto* hdr = reinterpret_cast<mokz::HistoryBinHeader*>(raw.data());
+            hdr->flags |= mokz::HistoryBin::kHeaderFlagRetired;
+            EXPECT_TRUE(raw.flush(true));
+            raw.close();
+        }
+        {
+            mokz::HistoryBin probeBin;
+            bool c = true;
+            bool recovered = true;
+            EXPECT_FALSE(probeBin.openOrCreate(retiredPath, retiredLock, c, &recovered));
+            EXPECT_FALSE(recovered);
+            EXPECT_TRUE(probeBin.hasWarning());
+            bool foundCorrupt = false;
+            for (const auto& ent : fs::directory_iterator(retiredDir)) {
+                if (ent.path().filename().string().find(".corrupt.") != std::string::npos) {
+                    foundCorrupt = true;
+                }
+            }
+            EXPECT_FALSE(foundCorrupt);
+        }
+
+        // 2-c. 引退ビットなしの外部ファイル置換でも明示 refreshIfReplaced() で 1000ms 待たずに即追従すること
+        const fs::path extDir = tmp.dir / "ext_replace_dir";
+        fs::create_directories(extDir);
+        const fs::path extPath = extDir / "history.bin";
+        const fs::path extLock = extDir / "history.lock";
+        const fs::path extAlt  = extDir / "history_new.bin";
+        const fs::path extAltLock = extDir / "history_new.lock";
+        {
+            mokz::HistoryBin hbExt;
+            bool c = false;
+            EXPECT_TRUE(hbExt.openOrCreate(extPath, extLock, c));
+            EXPECT_TRUE(hbExt.recordCommit("もと", "元データ"));
+            EXPECT_FALSE(hbExt.refreshIfReplaced()); // 未置換なので false
+
+            {
+                mokz::HistoryBin altBin;
+                bool ac = false;
+                EXPECT_TRUE(altBin.openOrCreate(extAlt, extAltLock, ac));
+                EXPECT_TRUE(altBin.recordCommit("がいぶ", "外部置換"));
+                altBin.close();
+            }
+            EXPECT_TRUE(mokz::platform::atomicReplaceFile(extAlt, extPath));
+
+            // 1000ms 未満のホットパスでは syscall 間引きされ、明示 refreshIfReplaced() で即追従
+            EXPECT_TRUE(hbExt.refreshIfReplaced());
+            EXPECT_TRUE(hbExt.lookup("がいぶ", "外部置換").found);
+            EXPECT_FALSE(hbExt.lookup("もと", "元データ").found);
+        }
+    }
+#endif
+
+    // 3. AUD-18: 旧 .decay の tick = 0xFFFFFFFF 折返し保護・read-only 非書換・破損 count 拒否
+    {
+        const fs::path wrapDir = tmp.dir / "decay_tick_wrap";
+        fs::create_directories(wrapDir);
+        const fs::path decayPath = wrapDir / "user_history.dat.decay";
+
+        // currentTick = 0xFFFFFFFF、正常レコード 1 件 + 不正レコード 1 件（旧 load は書き戻していた）を配置
+        std::vector<char> raw(12u + 2u * sizeof(mokz::HistoryRecord), 0);
+        const uint32_t magic = mokz::DecayHistory::FILE_MAGIC;
+        const uint32_t maxTick = 0xFFFFFFFFu;
+        const uint32_t count = 2u;
+        std::memcpy(raw.data() + 0u, &magic, sizeof(magic));
+        std::memcpy(raw.data() + 4u, &maxTick, sizeof(maxTick));
+        std::memcpy(raw.data() + 8u, &count, sizeof(count));
+
+        mokz::HistoryRecord rValid{};
+        std::memcpy(rValid.yomi, "てすと", std::strlen("てすと"));
+        std::memcpy(rValid.word, "折返保護", std::strlen("折返保護"));
+        rValid.lastCommitTick = maxTick;
+        rValid.score          = mokz::DecayHistory::INITIAL_SCORE;
+        std::memcpy(raw.data() + 12u, &rValid, sizeof(rValid));
+
+        mokz::HistoryRecord rBad{};
+        std::memcpy(rBad.yomi, "だめ", std::strlen("だめ"));
+        std::memcpy(rBad.word, "句点、入り", std::strlen("句点、入り")); // unlearnable
+        rBad.lastCommitTick = maxTick;
+        rBad.score          = mokz::DecayHistory::INITIAL_SCORE;
+        std::memcpy(raw.data() + 12u + sizeof(rValid), &rBad, sizeof(rBad));
+
+        {
+            std::ofstream ofs(decayPath, std::ios::binary | std::ios::trunc);
+            ofs.write(raw.data(), static_cast<std::streamsize>(raw.size()));
+        }
+
+        mokz::HistoryManager hm;
+        hm.initFromDirectory(wrapDir);
+
+        // read-only 維持: 不正レコードが含まれていても .decay 自体は一切書き換えられない
+        {
+            std::ifstream ifs(decayPath, std::ios::binary);
+            std::vector<char> after((std::istreambuf_iterator<char>(ifs)),
+                                    std::istreambuf_iterator<char>());
+            EXPECT_EQ(after.size(), raw.size());
+            EXPECT_EQ(std::memcmp(after.data(), raw.data(), raw.size()), 0);
+        }
+
+        // logicalTick は正規化されており 0xFFFFFFFF 飽和を起こさないこと
+        EXPECT_TRUE(hm.historyBin().logicalTick() < 1000u);
+        const auto imported = hm.lookupHistoryBin("てすと", "折返保護");
+        EXPECT_TRUE(imported.found);
+        EXPECT_TRUE(std::fabs(imported.effectiveScore - 1.0f) < 1e-4f);
+
+        // 後続 commit も 0xFFFFFFFF 飽和による即時減衰を起こさず 1.0f で記録されること
+        hm.recordCommit("つぎ", "次語");
+        const auto nextRec = hm.lookupHistoryBin("つぎ", "次語");
+        EXPECT_TRUE(nextRec.found);
+        EXPECT_TRUE(std::fabs(nextRec.effectiveScore - 1.0f) < 1e-4f);
+
+        // count > MAX_CAPACITY の破損 .decay は警告・破損検知されること
+        const fs::path badCountDir = tmp.dir / "decay_bad_count";
+        fs::create_directories(badCountDir);
+        {
+            std::ofstream ofs(badCountDir / "user_history.dat.decay", std::ios::binary | std::ios::trunc);
+            const uint32_t badCnt = static_cast<uint32_t>(mokz::DecayHistory::MAX_CAPACITY + 1u);
+            ofs.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
+            ofs.write(reinterpret_cast<const char*>(&maxTick), sizeof(maxTick));
+            ofs.write(reinterpret_cast<const char*>(&badCnt), sizeof(badCnt));
+        }
+        mokz::HistoryManager hmBadCnt;
+        hmBadCnt.initFromDirectory(badCountDir);
+        bool warned = false;
+        for (const auto& w : hmBadCnt.lastLoadWarnings()) {
+            if (w.find("user_history.dat.decay") != std::string::npos) warned = true;
+        }
+        EXPECT_TRUE(warned);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -971,6 +1271,7 @@ int main() {
     testUnifiedRescoreRankingUndoAndToggles();
     testPackAHistoryUndoGcReseedAndAtomicTmp();
     testSession4Regressions();
+    testSession5Aud10AndAud18Regressions();
 
     if (gFailures != 0) {
         std::cerr << "FAILURES=" << gFailures << "\n";

@@ -8,10 +8,15 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <random>
 #include <string>
+#include <thread>
+#include <type_traits>
+#include <unordered_set>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -192,12 +197,232 @@ uint16_t satAddU16(uint16_t a, uint16_t b) noexcept {
     return (sum > 65535u) ? uint16_t{65535u} : static_cast<uint16_t>(sum);
 }
 
-void writeSlotSeq(uint32_t& seq, uint32_t value) noexcept {
-    std::atomic_ref<uint32_t>(seq).store(value, std::memory_order_release);
+static_assert(std::atomic_ref<uint64_t>::is_always_lock_free,
+              "atomic_ref<uint64_t> must be lock-free for cross-process mmap");
+static_assert(std::atomic_ref<uint32_t>::is_always_lock_free,
+              "atomic_ref<uint32_t> must be lock-free for cross-process mmap");
+static_assert(std::atomic_ref<uint16_t>::is_always_lock_free,
+              "atomic_ref<uint16_t> must be lock-free for cross-process mmap");
+static_assert(std::atomic_ref<float>::is_always_lock_free,
+              "atomic_ref<float> must be lock-free for cross-process mmap");
+static_assert(std::atomic_ref<char>::is_always_lock_free,
+              "atomic_ref<char> must be lock-free for cross-process mmap");
+
+static_assert(alignof(HistoryBinHeader) >= 64u && (sizeof(HistoryBinHeader) % 64u) == 0u,
+              "HistoryBinHeader must remain 64B-aligned so slot array starts 64B-aligned");
+static_assert(alignof(HistoryBinSlot) >= 64u && (sizeof(HistoryBinSlot) % 64u) == 0u,
+              "HistoryBinSlot must remain 64B-aligned for atomic_ref field offsets");
+
+#define MOKZ_ASSERT_ATOMIC_FIELD_ALIGN(StructType, FieldName)                                                \
+    static_assert(                                                                                           \
+        (offsetof(StructType, FieldName) %                                                                   \
+         std::atomic_ref<std::remove_extent_t<decltype(StructType::FieldName)>>::required_alignment) == 0u,  \
+        #StructType "::" #FieldName " must satisfy std::atomic_ref::required_alignment")
+
+MOKZ_ASSERT_ATOMIC_FIELD_ALIGN(HistoryBinHeader, magic);
+MOKZ_ASSERT_ATOMIC_FIELD_ALIGN(HistoryBinHeader, version);
+MOKZ_ASSERT_ATOMIC_FIELD_ALIGN(HistoryBinHeader, capacity);
+MOKZ_ASSERT_ATOMIC_FIELD_ALIGN(HistoryBinHeader, live_count);
+MOKZ_ASSERT_ATOMIC_FIELD_ALIGN(HistoryBinHeader, tombstone_count);
+MOKZ_ASSERT_ATOMIC_FIELD_ALIGN(HistoryBinHeader, logical_tick);
+MOKZ_ASSERT_ATOMIC_FIELD_ALIGN(HistoryBinHeader, generation);
+MOKZ_ASSERT_ATOMIC_FIELD_ALIGN(HistoryBinHeader, flags);
+MOKZ_ASSERT_ATOMIC_FIELD_ALIGN(HistoryBinHeader, reserved);
+MOKZ_ASSERT_ATOMIC_FIELD_ALIGN(HistoryBinHeader, salt);
+MOKZ_ASSERT_ATOMIC_FIELD_ALIGN(HistoryBinHeader, header_crc_and_pad);
+
+MOKZ_ASSERT_ATOMIC_FIELD_ALIGN(HistoryBinSlot, key_hash);
+MOKZ_ASSERT_ATOMIC_FIELD_ALIGN(HistoryBinSlot, seq);
+MOKZ_ASSERT_ATOMIC_FIELD_ALIGN(HistoryBinSlot, state);
+MOKZ_ASSERT_ATOMIC_FIELD_ALIGN(HistoryBinSlot, commit_count);
+MOKZ_ASSERT_ATOMIC_FIELD_ALIGN(HistoryBinSlot, undo_count);
+MOKZ_ASSERT_ATOMIC_FIELD_ALIGN(HistoryBinSlot, flags);
+MOKZ_ASSERT_ATOMIC_FIELD_ALIGN(HistoryBinSlot, last_tick);
+MOKZ_ASSERT_ATOMIC_FIELD_ALIGN(HistoryBinSlot, last_undo_tick);
+MOKZ_ASSERT_ATOMIC_FIELD_ALIGN(HistoryBinSlot, score_ema);
+MOKZ_ASSERT_ATOMIC_FIELD_ALIGN(HistoryBinSlot, yomi);
+MOKZ_ASSERT_ATOMIC_FIELD_ALIGN(HistoryBinSlot, surface);
+
+#undef MOKZ_ASSERT_ATOMIC_FIELD_ALIGN
+
+int64_t nowSteadyMs() noexcept {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-uint32_t readSlotSeq(const uint32_t& seq) noexcept {
-    return std::atomic_ref<const uint32_t>(seq).load(std::memory_order_acquire);
+template <typename T>
+T atomicLoadRelaxed(T& field) noexcept {
+    return std::atomic_ref<T>(field).load(std::memory_order_relaxed);
+}
+
+template <typename T>
+T atomicLoadAcquire(T& field) noexcept {
+    return std::atomic_ref<T>(field).load(std::memory_order_acquire);
+}
+
+template <typename T>
+void atomicStoreRelaxed(T& field, T value) noexcept {
+    std::atomic_ref<T>(field).store(value, std::memory_order_relaxed);
+}
+
+template <typename T>
+void atomicStoreRelease(T& field, T value) noexcept {
+    std::atomic_ref<T>(field).store(value, std::memory_order_release);
+}
+
+void atomicCopyFromCharArray(char* dst, char* src, size_t n) noexcept {
+    for (size_t i = 0u; i < n; ++i) {
+        dst[i] = atomicLoadRelaxed(src[i]);
+    }
+}
+
+void atomicWriteCharArray(char* dst, std::string_view src, size_t cap) noexcept {
+    const size_t n = std::min(src.size(), cap - 1u);
+    for (size_t i = 0u; i < n; ++i) {
+        atomicStoreRelaxed(dst[i], src[i]);
+    }
+    for (size_t i = n; i < cap; ++i) {
+        atomicStoreRelaxed(dst[i], '\0');
+    }
+}
+
+uint32_t beginSlotWrite(HistoryBinSlot& slot) noexcept {
+    const uint32_t cur = atomicLoadRelaxed(slot.seq);
+    const uint32_t odd = (cur & ~1u) + 1u;
+    atomicStoreRelaxed(slot.seq, odd);
+    std::atomic_thread_fence(std::memory_order_release);
+    return odd;
+}
+
+void endSlotWrite(HistoryBinSlot& slot, uint32_t oddSeq) noexcept {
+    atomicStoreRelease(slot.seq, oddSeq + 1u);
+}
+
+HistoryBinHeader readHeaderSnapshotAtomic(HistoryBinHeader& hdr) noexcept {
+    HistoryBinHeader snap{};
+    atomicCopyFromCharArray(snap.magic, hdr.magic, sizeof(snap.magic));
+    snap.version            = atomicLoadRelaxed(hdr.version);
+    snap.capacity           = atomicLoadRelaxed(hdr.capacity);
+    snap.live_count         = atomicLoadAcquire(hdr.live_count);
+    snap.tombstone_count    = atomicLoadAcquire(hdr.tombstone_count);
+    snap.logical_tick       = atomicLoadAcquire(hdr.logical_tick);
+    snap.generation         = atomicLoadAcquire(hdr.generation);
+    snap.flags              = atomicLoadAcquire(hdr.flags);
+    snap.reserved           = atomicLoadRelaxed(hdr.reserved);
+    snap.salt               = atomicLoadRelaxed(hdr.salt);
+    snap.header_crc_and_pad = atomicLoadAcquire(hdr.header_crc_and_pad);
+    return snap;
+}
+
+void stampHeaderCrcAtomic(HistoryBinHeader& hdr) noexcept {
+    const HistoryBinHeader snap = readHeaderSnapshotAtomic(hdr);
+    const uint32_t crc = storage::computeCrc32c(
+        &snap, offsetof(HistoryBinHeader, header_crc_and_pad));
+    atomicStoreRelease(hdr.header_crc_and_pad, static_cast<uint64_t>(crc));
+}
+
+void readSlotPayloadAtomic(HistoryBinSlot& s, HistoryBinSlot& out) noexcept {
+    out.key_hash       = atomicLoadRelaxed(s.key_hash);
+    out.state          = atomicLoadRelaxed(s.state);
+    out.commit_count   = atomicLoadRelaxed(s.commit_count);
+    out.undo_count     = atomicLoadRelaxed(s.undo_count);
+    out.flags          = atomicLoadRelaxed(s.flags);
+    out.last_tick      = atomicLoadRelaxed(s.last_tick);
+    out.last_undo_tick = atomicLoadRelaxed(s.last_undo_tick);
+    out.score_ema      = atomicLoadRelaxed(s.score_ema);
+    atomicCopyFromCharArray(out.yomi, s.yomi, sizeof(out.yomi));
+    atomicCopyFromCharArray(out.surface, s.surface, sizeof(out.surface));
+}
+
+enum class SlotProbeOutcome : uint8_t {
+    Empty = 0,
+    Skip,
+    MatchedHash,
+};
+
+SlotProbeOutcome probeSlotForHashAtomic(HistoryBinSlot& s,
+                                        uint64_t expectedHash,
+                                        HistoryBinSlot& outSnap) noexcept {
+    for (uint32_t retry = 0u; retry < HistoryBin::kMaxSeqlockRetries; ++retry) {
+        const uint32_t seq1 = atomicLoadAcquire(s.seq);
+        if ((seq1 & 1u) != 0u) {
+            if (retry >= 4u) std::this_thread::yield();
+            continue;
+        }
+        const uint16_t state = atomicLoadRelaxed(s.state);
+        if (state == HistoryBin::kSlotEmpty) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (atomicLoadRelaxed(s.seq) != seq1) {
+                if (retry >= 4u) std::this_thread::yield();
+                continue;
+            }
+            return SlotProbeOutcome::Empty;
+        }
+        if (state != HistoryBin::kSlotLive) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (atomicLoadRelaxed(s.seq) != seq1) {
+                if (retry >= 4u) std::this_thread::yield();
+                continue;
+            }
+            return SlotProbeOutcome::Skip;
+        }
+        const uint64_t kh = atomicLoadRelaxed(s.key_hash);
+        if (kh != expectedHash) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (atomicLoadRelaxed(s.seq) != seq1) {
+                if (retry >= 4u) std::this_thread::yield();
+                continue;
+            }
+            return SlotProbeOutcome::Skip;
+        }
+        outSnap.key_hash       = kh;
+        outSnap.seq            = seq1;
+        outSnap.state          = state;
+        outSnap.commit_count   = atomicLoadRelaxed(s.commit_count);
+        outSnap.undo_count     = atomicLoadRelaxed(s.undo_count);
+        outSnap.flags          = atomicLoadRelaxed(s.flags);
+        outSnap.last_tick      = atomicLoadRelaxed(s.last_tick);
+        outSnap.last_undo_tick = atomicLoadRelaxed(s.last_undo_tick);
+        outSnap.score_ema      = atomicLoadRelaxed(s.score_ema);
+        atomicCopyFromCharArray(outSnap.yomi, s.yomi, sizeof(outSnap.yomi));
+        atomicCopyFromCharArray(outSnap.surface, s.surface, sizeof(outSnap.surface));
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (atomicLoadRelaxed(s.seq) != seq1) {
+            if (retry >= 4u) std::this_thread::yield();
+            continue;
+        }
+        return SlotProbeOutcome::MatchedHash;
+    }
+    // 有限リトライ上限超過（書込中クラッシュによる恒久奇数スロット等）は安全にスキップ
+    return SlotProbeOutcome::Skip;
+}
+
+bool tryReadLiveSlotAtomic(HistoryBinSlot& s, HistoryBinSlot& outSnap) noexcept {
+    for (uint32_t retry = 0u; retry < HistoryBin::kMaxSeqlockRetries; ++retry) {
+        const uint32_t seq1 = atomicLoadAcquire(s.seq);
+        if ((seq1 & 1u) != 0u) {
+            if (retry >= 4u) std::this_thread::yield();
+            continue;
+        }
+        const uint16_t state = atomicLoadRelaxed(s.state);
+        if (state != HistoryBin::kSlotLive) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (atomicLoadRelaxed(s.seq) != seq1) {
+                if (retry >= 4u) std::this_thread::yield();
+                continue;
+            }
+            return false;
+        }
+        outSnap.seq = seq1;
+        readSlotPayloadAtomic(s, outSnap);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (atomicLoadRelaxed(s.seq) != seq1) {
+            if (retry >= 4u) std::this_thread::yield();
+            continue;
+        }
+        return outSnap.state == HistoryBin::kSlotLive;
+    }
+    return false;
 }
 
 bool readFileHeaderOnly(const std::filesystem::path& path,
@@ -345,25 +570,192 @@ float HistoryBin::computeEffectiveScore(const HistoryBinSlot& slot, uint64_t cur
     return std::isfinite(decayed) && decayed > 0.0f ? decayed : 0.0f;
 }
 
-bool HistoryBin::validateMappedHeaderLocked() const noexcept {
+HistoryBin::HeaderValidationStatus HistoryBin::validateHeaderStruct(
+    const HistoryBinHeader& hdr,
+    uint64_t fileSize) noexcept {
+    if (std::memcmp(hdr.magic, kMagic, sizeof(kMagic)) != 0 ||
+        hdr.version != kFormatVer ||
+        !isPowerOfTwo(hdr.capacity) ||
+        hdr.capacity < kDefaultCapacity ||
+        hdr.capacity > kMaxCapacity) {
+        return HeaderValidationStatus::Corrupt;
+    }
+    if (fileSize != static_cast<uint64_t>(fileSizeForCapacity(hdr.capacity))) {
+        return HeaderValidationStatus::Corrupt;
+    }
+    const uint32_t storedCrc = static_cast<uint32_t>(hdr.header_crc_and_pad & 0xFFFFFFFFULL);
+    if ((hdr.flags & kHeaderFlagRetired) != 0u) {
+        // 引退通知ビットのみ付与された正当な旧ヘッダは破損 (.corrupt.*) 扱いしない
+        HistoryBinHeader unretired = hdr;
+        unretired.flags &= ~kHeaderFlagRetired;
+        if (storedCrc == computeHeaderCrc(unretired) || storedCrc == computeHeaderCrc(hdr)) {
+            return HeaderValidationStatus::Retired;
+        }
+        return HeaderValidationStatus::Corrupt;
+    }
+    if (storedCrc != computeHeaderCrc(hdr)) {
+        return HeaderValidationStatus::Corrupt;
+    }
+    return HeaderValidationStatus::Valid;
+}
+
+HistoryBin::HeaderValidationStatus HistoryBin::validateMappedHeaderStatusLocked() const noexcept {
     if (!file_.isOpen() || file_.size() < sizeof(HistoryBinHeader)) {
+        return HeaderValidationStatus::Corrupt;
+    }
+    const HistoryBinHeader hdr = readHeaderSnapshotAtomic(*headerMut());
+    return validateHeaderStruct(hdr, static_cast<uint64_t>(file_.size()));
+}
+
+bool HistoryBin::validateMappedHeaderLocked() const noexcept {
+    return validateMappedHeaderStatusLocked() == HeaderValidationStatus::Valid;
+}
+
+void HistoryBin::touchReadProbeTimestamp() const noexcept {
+    lastReadProbeMs_.store(nowSteadyMs(), std::memory_order_relaxed);
+}
+
+bool HistoryBin::needsRefreshForReadLocked(bool forceProbe) const noexcept {
+    if (path_.empty() || !file_.isOpen()) {
         return false;
     }
-    const HistoryBinHeader* hdr = headerConst();
-    if (std::memcmp(hdr->magic, kMagic, sizeof(kMagic)) != 0 ||
-        hdr->version != kFormatVer ||
-        !isPowerOfTwo(hdr->capacity) ||
-        hdr->capacity < kDefaultCapacity ||
-        hdr->capacity > kMaxCapacity) {
+    // 1. ホットパス 0 syscall チェック: POSIX GC 置換済み旧 inode の引退ビットを単一 atomic ロードで即時検知
+    if ((atomicLoadAcquire(headerMut()->flags) & kHeaderFlagRetired) != 0u) {
+        return true;
+    }
+    // 2. Win32 / 外部ファイル置換向けフォールバック: 明示呼出または 1000ms 経過時のみ probeFileIdentity()
+    const int64_t nowMs = nowSteadyMs();
+    if (!forceProbe) {
+        int64_t prevMs = lastReadProbeMs_.load(std::memory_order_relaxed);
+        if (nowMs - prevMs < kReadIdentityProbeIntervalMs) {
+            return false;
+        }
+        // 競合スレッドの同時連打を防ぎ、プローブ成否に関わらず時刻を更新する
+        if (!lastReadProbeMs_.compare_exchange_strong(prevMs, nowMs, std::memory_order_relaxed)) {
+            return false;
+        }
+    } else {
+        lastReadProbeMs_.store(nowMs, std::memory_order_relaxed);
+    }
+    const auto diskId = platform::RwMappedFile::probeFileIdentity(path_);
+    return diskId.valid && diskId != file_.fileIdentity();
+}
+
+bool HistoryBin::needsRefreshUnconditionalLocked() const noexcept {
+    if (path_.empty() || !file_.isOpen()) {
         return false;
     }
-    if (file_.size() != fileSizeForCapacity(hdr->capacity)) {
+    if ((atomicLoadAcquire(headerMut()->flags) & kHeaderFlagRetired) != 0u) {
+        return true;
+    }
+    touchReadProbeTimestamp();
+    const auto diskId = platform::RwMappedFile::probeFileIdentity(path_);
+    return diskId.valid && diskId != file_.fileIdentity();
+}
+
+bool HistoryBin::reopenExistingLocked(bool alreadyHoldingFileLock) const noexcept {
+    if (path_.empty()) {
         return false;
     }
-    if (static_cast<uint32_t>(hdr->header_crc_and_pad & 0xFFFFFFFFULL) != computeHeaderCrc(*hdr)) {
+    try {
+        std::optional<platform::ScopedFileLock> scopedLock;
+        if (!alreadyHoldingFileLock && !lockPath_.empty()) {
+            scopedLock.emplace(lockPath_);
+            if (!scopedLock->isLocked()) {
+                return false;
+            }
+        }
+        if (file_.isOpen() && !needsRefreshUnconditionalLocked()) {
+            return true;
+        }
+
+        for (uint32_t attempt = 0u; attempt < kMaxOpenRetiredRetries; ++attempt) {
+            HistoryBinHeader probeHdr{};
+            uint64_t existingSize = 0u;
+            bool exists = false;
+            if (!readFileHeaderBytes(path_, probeHdr, existingSize, exists) ||
+                !exists || existingSize == 0u) {
+                return false;
+            }
+            const HeaderValidationStatus probeStatus = validateHeaderStruct(probeHdr, existingSize);
+            if (probeStatus == HeaderValidationStatus::Retired) {
+                std::this_thread::yield();
+                continue;
+            }
+            if (probeStatus != HeaderValidationStatus::Valid) {
+                return false;
+            }
+
+            platform::RwMappedFile nextFile;
+            bool created = false;
+            if (!nextFile.openOrCreateFixed(path_, static_cast<size_t>(existingSize), created)) {
+                return false;
+            }
+            if (created) {
+                nextFile.close();
+                return false;
+            }
+            const HistoryBinHeader nextHdr = readHeaderSnapshotAtomic(
+                *reinterpret_cast<HistoryBinHeader*>(nextFile.data()));
+            const HeaderValidationStatus mapStatus =
+                validateHeaderStruct(nextHdr, static_cast<uint64_t>(nextFile.size()));
+            if (mapStatus == HeaderValidationStatus::Retired) {
+                nextFile.close();
+                std::this_thread::yield();
+                continue;
+            }
+            if (mapStatus != HeaderValidationStatus::Valid) {
+                nextFile.close();
+                setWarning("history.bin: reopened file after GC failed header validation");
+                return false;
+            }
+
+            file_ = std::move(nextFile);
+            touchReadProbeTimestamp();
+            clearWarning();
+            return true;
+        }
+        return false;
+    } catch (...) {
         return false;
     }
-    return true;
+}
+
+void HistoryBin::ensureFreshMappingForReadLocked(
+    std::shared_lock<std::shared_mutex>& readLock) const noexcept {
+    if (!needsRefreshForReadLocked(false)) {
+        return;
+    }
+    readLock.unlock();
+    {
+        std::unique_lock writeLock(mutex_);
+        if (needsRefreshUnconditionalLocked()) {
+            (void)reopenExistingLocked(false);
+        }
+    }
+    readLock.lock();
+}
+
+void HistoryBin::ensureFreshMappingWriteLocked() noexcept {
+    if (needsRefreshUnconditionalLocked()) {
+        (void)reopenExistingLocked(true);
+    }
+}
+
+bool HistoryBin::refreshIfReplaced() const noexcept {
+    std::shared_lock lock(mutex_);
+    if (path_.empty() || !file_.isOpen()) {
+        return false;
+    }
+    if (!needsRefreshForReadLocked(true)) {
+        return false;
+    }
+    lock.unlock();
+    std::unique_lock writeLock(mutex_);
+    if (!needsRefreshUnconditionalLocked()) {
+        return false;
+    }
+    return reopenExistingLocked(false);
 }
 
 void HistoryBin::initEmptyHeaderLocked(uint32_t capacity,
@@ -432,15 +824,10 @@ bool HistoryBin::openOrCreate(const std::filesystem::path& path,
     std::error_code ec;
     const auto parent = path.parent_path();
     if (!parent.empty()) {
-#if defined(_WIN32)
         if (!platform::ensurePrivateDirectory(parent)) {
             setWarning("history.bin: failed to prepare private directory");
             return false;
         }
-#else
-        std::filesystem::create_directories(parent, ec);
-        ec.clear();
-#endif
     }
 
     platform::ScopedFileLock fileLock(lockPath);
@@ -449,73 +836,84 @@ bool HistoryBin::openOrCreate(const std::filesystem::path& path,
         return false;
     }
 
-    HistoryBinHeader probeHdr{};
-    uint64_t existingSize = 0u;
-    bool exists = false;
-    const bool headerReadable = readFileHeaderBytes(path, probeHdr, existingSize, exists);
+    for (uint32_t retiredAttempt = 0u; retiredAttempt < kMaxOpenRetiredRetries; ++retiredAttempt) {
+        HistoryBinHeader probeHdr{};
+        uint64_t existingSize = 0u;
+        bool exists = false;
+        const bool headerReadable = readFileHeaderBytes(path, probeHdr, existingSize, exists);
 
-    uint32_t targetCap = initialCapacity;
-    bool needQuarantine = false;
-    if (exists && existingSize > 0u) {
-        const bool probeValid =
-            headerReadable &&
-            std::memcmp(probeHdr.magic, kMagic, sizeof(kMagic)) == 0 &&
-            probeHdr.version == kFormatVer &&
-            isPowerOfTwo(probeHdr.capacity) &&
-            probeHdr.capacity >= kDefaultCapacity &&
-            probeHdr.capacity <= kMaxCapacity &&
-            existingSize == static_cast<uint64_t>(fileSizeForCapacity(probeHdr.capacity)) &&
-            static_cast<uint32_t>(probeHdr.header_crc_and_pad & 0xFFFFFFFFULL) == computeHeaderCrc(probeHdr);
+        uint32_t targetCap = initialCapacity;
+        bool needQuarantine = false;
+        if (exists && existingSize > 0u) {
+            const HeaderValidationStatus probeStatus =
+                headerReadable ? validateHeaderStruct(probeHdr, existingSize)
+                               : HeaderValidationStatus::Corrupt;
+            if (probeStatus == HeaderValidationStatus::Valid) {
+                targetCap = probeHdr.capacity;
+            } else if (probeStatus == HeaderValidationStatus::Retired) {
+                // GC 置換中／引退ビット付与済みの旧ヘッダは .corrupt.* 退避せず有限リトライで開き直す
+                std::this_thread::yield();
+                continue;
+            } else {
+                // シンボリックリンクは退避せず即拒否（セキュリティ境界維持）
+                const auto st = std::filesystem::symlink_status(path, ec);
+                if (!ec && std::filesystem::is_symlink(st)) {
+                    return false;
+                }
+                needQuarantine = true;
+            }
+        }
 
-        if (probeValid) {
-            targetCap = probeHdr.capacity;
-        } else {
-            // シンボリックリンクは退避せず即拒否（セキュリティ境界維持）
-            const auto st = std::filesystem::symlink_status(path, ec);
-            if (!ec && std::filesystem::is_symlink(st)) {
+        if (needQuarantine) {
+            if (!quarantineCorruptFileNoexcept(path)) {
+                setWarning("history.bin: failed to quarantine corrupt or incompatible file");
                 return false;
             }
-            needQuarantine = true;
+            setWarning("history.bin: corrupt or incompatible header quarantined and recreated");
+            if (outRecoveredFromCorruption) *outRecoveredFromCorruption = true;
+            targetCap = initialCapacity;
         }
-    }
 
-    if (needQuarantine) {
-        if (!quarantineCorruptFileNoexcept(path)) {
-            setWarning("history.bin: failed to quarantine corrupt or incompatible file");
+        bool created = false;
+        if (!file_.openOrCreateFixed(path, fileSizeForCapacity(targetCap), created)) {
             return false;
         }
-        setWarning("history.bin: corrupt or incompatible header quarantined and recreated");
-        if (outRecoveredFromCorruption) *outRecoveredFromCorruption = true;
-        targetCap = initialCapacity;
-    }
 
-    bool created = false;
-    if (!file_.openOrCreateFixed(path, fileSizeForCapacity(targetCap), created)) {
-        return false;
-    }
-
-    if (created) {
-        initEmptyHeaderLocked(targetCap, 1u, 0u, kDefaultSalt);
-        (void)file_.flush(true);
-    } else if (!validateMappedHeaderLocked()) {
-        file_.close();
-        if (!quarantineCorruptFileNoexcept(path)) {
-            return false;
+        if (created) {
+            initEmptyHeaderLocked(targetCap, 1u, 0u, kDefaultSalt);
+            (void)file_.flush(true);
+        } else {
+            const HeaderValidationStatus mapStatus = validateMappedHeaderStatusLocked();
+            if (mapStatus == HeaderValidationStatus::Retired) {
+                file_.close();
+                std::this_thread::yield();
+                continue;
+            }
+            if (mapStatus != HeaderValidationStatus::Valid) {
+                file_.close();
+                if (!quarantineCorruptFileNoexcept(path)) {
+                    return false;
+                }
+                if (outRecoveredFromCorruption) *outRecoveredFromCorruption = true;
+                if (!file_.openOrCreateFixed(path, fileSizeForCapacity(initialCapacity), created)) {
+                    return false;
+                }
+                initEmptyHeaderLocked(initialCapacity, 1u, 0u, kDefaultSalt);
+                (void)file_.flush(true);
+                created = true;
+            }
         }
-        if (outRecoveredFromCorruption) *outRecoveredFromCorruption = true;
-        if (!file_.openOrCreateFixed(path, fileSizeForCapacity(initialCapacity), created)) {
-            return false;
-        }
-        initEmptyHeaderLocked(initialCapacity, 1u, 0u, kDefaultSalt);
-        (void)file_.flush(true);
-        created = true;
+
+        path_      = path;
+        lockPath_  = lockPath;
+        outCreated = created;
+        touchReadProbeTimestamp();
+        clearWarning();
+        return true;
     }
 
-    path_      = path;
-    lockPath_  = lockPath;
-    outCreated = created;
-    clearWarning();
-    return true;
+    setWarning("history.bin: file header remained retired after reopen retries");
+    return false;
 }
 
 void HistoryBin::close() noexcept {
@@ -524,7 +922,10 @@ void HistoryBin::close() noexcept {
         (void)file_.flush(true);
     }
     file_.close();
+    path_.clear();
+    lockPath_.clear();
     commitsSinceFlush_ = 0u;
+    lastReadProbeMs_.store(0, std::memory_order_relaxed);
 }
 
 bool HistoryBin::flush(bool sync) noexcept {
@@ -540,27 +941,32 @@ bool HistoryBin::isOpen() const noexcept {
 
 uint32_t HistoryBin::capacity() const noexcept {
     std::shared_lock lock(mutex_);
-    return file_.isOpen() ? headerConst()->capacity : 0u;
+    ensureFreshMappingForReadLocked(lock);
+    return file_.isOpen() ? atomicLoadAcquire(headerMut()->capacity) : 0u;
 }
 
 uint32_t HistoryBin::liveCount() const noexcept {
     std::shared_lock lock(mutex_);
-    return file_.isOpen() ? headerConst()->live_count : 0u;
+    ensureFreshMappingForReadLocked(lock);
+    return file_.isOpen() ? atomicLoadAcquire(headerMut()->live_count) : 0u;
 }
 
 uint32_t HistoryBin::tombstoneCount() const noexcept {
     std::shared_lock lock(mutex_);
-    return file_.isOpen() ? headerConst()->tombstone_count : 0u;
+    ensureFreshMappingForReadLocked(lock);
+    return file_.isOpen() ? atomicLoadAcquire(headerMut()->tombstone_count) : 0u;
 }
 
 uint64_t HistoryBin::logicalTick() const noexcept {
     std::shared_lock lock(mutex_);
-    return file_.isOpen() ? headerConst()->logical_tick : 0u;
+    ensureFreshMappingForReadLocked(lock);
+    return file_.isOpen() ? atomicLoadAcquire(headerMut()->logical_tick) : 0u;
 }
 
 uint64_t HistoryBin::generation() const noexcept {
     std::shared_lock lock(mutex_);
-    return file_.isOpen() ? headerConst()->generation : 0u;
+    ensureFreshMappingForReadLocked(lock);
+    return file_.isOpen() ? atomicLoadAcquire(headerMut()->generation) : 0u;
 }
 
 void HistoryBin::upsertRawLocked(std::string_view yomi,
@@ -572,59 +978,62 @@ void HistoryBin::upsertRawLocked(std::string_view yomi,
                                  uint32_t lastUndoTick) noexcept {
     HistoryBinHeader* hdr = headerMut();
     HistoryBinSlot* slots = slotsMut();
-    const uint32_t mask = hdr->capacity - 1u;
-    const uint64_t hash = computeKeyHash(yomi, surface, hdr->salt);
+    const uint32_t cap  = atomicLoadRelaxed(hdr->capacity);
+    const uint64_t salt = atomicLoadRelaxed(hdr->salt);
+    const uint32_t mask = cap - 1u;
+    const uint64_t hash = computeKeyHash(yomi, surface, salt);
     const uint32_t start = static_cast<uint32_t>(hash) & mask;
+    const float clampedEma = std::clamp(std::isfinite(scoreEma) ? scoreEma : kInitialScoreEma,
+                                        0.0f, kMaxScoreEma);
 
-    uint32_t firstTomb = hdr->capacity;
-    for (uint32_t step = 0u; step < hdr->capacity; ++step) {
+    uint32_t firstTomb = cap;
+    for (uint32_t step = 0u; step < cap; ++step) {
         const uint32_t idx = (start + step) & mask;
         HistoryBinSlot& s = slots[idx];
-        const uint32_t seqVal = readSlotSeq(s.seq);
+        const uint32_t seqVal = atomicLoadAcquire(s.seq);
         if ((seqVal & 1u) != 0u) {
             continue;
         }
-        if (s.state == kSlotEmpty) {
-            const uint32_t targetIdx = (firstTomb < hdr->capacity) ? firstTomb : idx;
+        const uint16_t state = atomicLoadRelaxed(s.state);
+        if (state == kSlotEmpty) {
+            const uint32_t targetIdx = (firstTomb < cap) ? firstTomb : idx;
             HistoryBinSlot& dst = slots[targetIdx];
-            const bool reusedTomb = (dst.state == kSlotTombstone);
-            const uint32_t curSeq = readSlotSeq(dst.seq);
-            writeSlotSeq(dst.seq, (curSeq & ~1u) + 1u);
-            dst.key_hash       = hash;
-            dst.state          = kSlotLive;
-            dst.commit_count   = commitCount;
-            dst.undo_count     = undoCount;
-            dst.flags          = 0u;
-            dst.last_tick      = lastTick;
-            dst.last_undo_tick = lastUndoTick;
-            dst.score_ema      = std::clamp(std::isfinite(scoreEma) ? scoreEma : kInitialScoreEma,
-                                            0.0f, kMaxScoreEma);
-            std::memset(dst.yomi, 0, sizeof(dst.yomi));
-            std::memset(dst.surface, 0, sizeof(dst.surface));
-            std::memcpy(dst.yomi, yomi.data(), yomi.size());
-            std::memcpy(dst.surface, surface.data(), surface.size());
-            writeSlotSeq(dst.seq, (curSeq & ~1u) + 2u);
-            hdr->live_count += 1u;
-            if (reusedTomb && hdr->tombstone_count > 0u) {
-                hdr->tombstone_count -= 1u;
+            const bool reusedTomb = (atomicLoadRelaxed(dst.state) == kSlotTombstone);
+            const uint32_t oddSeq = beginSlotWrite(dst);
+            atomicStoreRelaxed(dst.key_hash, hash);
+            atomicStoreRelaxed(dst.state, kSlotLive);
+            atomicStoreRelaxed(dst.commit_count, commitCount);
+            atomicStoreRelaxed(dst.undo_count, undoCount);
+            atomicStoreRelaxed(dst.flags, uint16_t{0u});
+            atomicStoreRelaxed(dst.last_tick, lastTick);
+            atomicStoreRelaxed(dst.last_undo_tick, lastUndoTick);
+            atomicStoreRelaxed(dst.score_ema, clampedEma);
+            atomicWriteCharArray(dst.yomi, yomi, sizeof(dst.yomi));
+            atomicWriteCharArray(dst.surface, surface, sizeof(dst.surface));
+            endSlotWrite(dst, oddSeq);
+            atomicStoreRelease(hdr->live_count, atomicLoadRelaxed(hdr->live_count) + 1u);
+            if (reusedTomb) {
+                const uint32_t tb = atomicLoadRelaxed(hdr->tombstone_count);
+                if (tb > 0u) atomicStoreRelease(hdr->tombstone_count, tb - 1u);
             }
-            stampHeaderCrc(*hdr);
+            stampHeaderCrcAtomic(*hdr);
             return;
         }
-        if (s.state == kSlotTombstone) {
-            if (firstTomb == hdr->capacity) firstTomb = idx;
+        if (state == kSlotTombstone) {
+            if (firstTomb == cap) firstTomb = idx;
             continue;
         }
-        if (slotMatches(s, hash, yomi, surface)) {
-            writeSlotSeq(s.seq, seqVal + 1u);
-            s.commit_count   = commitCount;
-            s.undo_count     = undoCount;
-            s.last_tick      = lastTick;
-            s.last_undo_tick = lastUndoTick;
-            s.score_ema      = std::clamp(std::isfinite(scoreEma) ? scoreEma : kInitialScoreEma,
-                                          0.0f, kMaxScoreEma);
-            writeSlotSeq(s.seq, seqVal + 2u);
-            stampHeaderCrc(*hdr);
+        HistoryBinSlot snap{};
+        readSlotPayloadAtomic(s, snap);
+        if (slotMatches(snap, hash, yomi, surface)) {
+            const uint32_t oddSeq = beginSlotWrite(s);
+            atomicStoreRelaxed(s.commit_count, commitCount);
+            atomicStoreRelaxed(s.undo_count, undoCount);
+            atomicStoreRelaxed(s.last_tick, lastTick);
+            atomicStoreRelaxed(s.last_undo_tick, lastUndoTick);
+            atomicStoreRelaxed(s.score_ema, clampedEma);
+            endSlotWrite(s, oddSeq);
+            stampHeaderCrcAtomic(*hdr);
             return;
         }
     }
@@ -640,31 +1049,38 @@ size_t HistoryBin::seedEntries(const std::vector<HistorySeedEntry>& entries,
     if (!lockPath_.empty() && !fileLock.isLocked()) {
         return 0u;
     }
+    ensureFreshMappingWriteLocked();
+    if (!file_.isOpen()) {
+        return 0u;
+    }
     HistoryBinHeader* hdr = headerMut();
-    if (initialTick > hdr->logical_tick) {
-        hdr->logical_tick = initialTick;
+    if (initialTick > atomicLoadRelaxed(hdr->logical_tick)) {
+        atomicStoreRelease(hdr->logical_tick, initialTick);
     }
     size_t inserted = 0u;
     for (const auto& e : entries) {
         if (!isStorableKey(e.yomi, e.surface)) {
             continue;
         }
-        const double load = static_cast<double>(hdr->live_count + hdr->tombstone_count + 1u) /
-                            static_cast<double>(hdr->capacity);
+        const uint32_t cap = atomicLoadRelaxed(hdr->capacity);
+        const uint32_t live = atomicLoadRelaxed(hdr->live_count);
+        const uint32_t tomb = atomicLoadRelaxed(hdr->tombstone_count);
+        const double load = static_cast<double>(live + tomb + 1u) / static_cast<double>(cap);
         if (load >= kGcLoadThreshold) {
             if (!compactOrResizeLocked(true)) {
                 break;
             }
             hdr = headerMut();
         }
+        const uint64_t curLogicalTick = atomicLoadRelaxed(hdr->logical_tick);
         const uint32_t tick = (e.lastTick > 0u)
                                   ? e.lastTick
-                                  : static_cast<uint32_t>(std::min<uint64_t>(hdr->logical_tick, UINT32_MAX));
+                                  : static_cast<uint32_t>(std::min<uint64_t>(curLogicalTick, UINT32_MAX));
         upsertRawLocked(e.yomi, e.surface, tick, e.scoreEma,
                         (e.commits == 0u) ? uint16_t{1u} : e.commits, 0u, 0u);
         ++inserted;
     }
-    stampHeaderCrc(*hdr);
+    stampHeaderCrcAtomic(*hdr);
     (void)file_.flush(false);
     return inserted;
 }
@@ -681,76 +1097,91 @@ bool HistoryBin::recordCommit(std::string_view yomi, std::string_view surface) n
     if (!lockPath_.empty() && !fileLock.isLocked()) {
         return false;
     }
+    ensureFreshMappingWriteLocked();
+    if (!file_.isOpen()) {
+        return false;
+    }
     HistoryBinHeader* hdr = headerMut();
-    const double load = static_cast<double>(hdr->live_count + hdr->tombstone_count + 1u) /
-                        static_cast<double>(hdr->capacity);
-    const double tomb = static_cast<double>(hdr->tombstone_count) /
-                        static_cast<double>(hdr->capacity);
+    const uint32_t cap0  = atomicLoadRelaxed(hdr->capacity);
+    const uint32_t live0 = atomicLoadRelaxed(hdr->live_count);
+    const uint32_t tomb0 = atomicLoadRelaxed(hdr->tombstone_count);
+    const double load = static_cast<double>(live0 + tomb0 + 1u) / static_cast<double>(cap0);
+    const double tomb = static_cast<double>(tomb0) / static_cast<double>(cap0);
     if (load >= kGcLoadThreshold || tomb >= kGcTombstoneRatio) {
         (void)compactOrResizeLocked(true);
+        if (!file_.isOpen()) {
+            return false;
+        }
         hdr = headerMut();
     }
 
-    hdr->logical_tick += 1u;
-    const uint32_t curTick = static_cast<uint32_t>(std::min<uint64_t>(hdr->logical_tick, UINT32_MAX));
+    const uint64_t nextTick = atomicLoadRelaxed(hdr->logical_tick) + 1u;
+    atomicStoreRelease(hdr->logical_tick, nextTick);
+    const uint32_t curTick = static_cast<uint32_t>(std::min<uint64_t>(nextTick, UINT32_MAX));
     HistoryBinSlot* slots = slotsMut();
-    const uint32_t mask = hdr->capacity - 1u;
-    const uint64_t hash = computeKeyHash(yomi, surface, hdr->salt);
+    const uint32_t cap  = atomicLoadRelaxed(hdr->capacity);
+    const uint64_t salt = atomicLoadRelaxed(hdr->salt);
+    const uint32_t mask = cap - 1u;
+    const uint64_t hash = computeKeyHash(yomi, surface, salt);
     const uint32_t start = static_cast<uint32_t>(hash) & mask;
 
-    uint32_t firstTomb = hdr->capacity;
+    uint32_t firstTomb = cap;
     bool updated = false;
-    for (uint32_t step = 0u; step < hdr->capacity; ++step) {
+    for (uint32_t step = 0u; step < cap; ++step) {
         const uint32_t idx = (start + step) & mask;
         HistoryBinSlot& s = slots[idx];
-        const uint32_t seqVal = readSlotSeq(s.seq);
+        const uint32_t seqVal = atomicLoadAcquire(s.seq);
         if ((seqVal & 1u) != 0u) {
             continue;
         }
-        if (s.state == kSlotEmpty) {
-            const uint32_t targetIdx = (firstTomb < hdr->capacity) ? firstTomb : idx;
+        const uint16_t state = atomicLoadRelaxed(s.state);
+        if (state == kSlotEmpty) {
+            const uint32_t targetIdx = (firstTomb < cap) ? firstTomb : idx;
             HistoryBinSlot& dst = slots[targetIdx];
-            const bool reusedTomb = (dst.state == kSlotTombstone);
-            const uint32_t curSeq = readSlotSeq(dst.seq);
-            writeSlotSeq(dst.seq, (curSeq & ~1u) + 1u);
-            dst.key_hash       = hash;
-            dst.state          = kSlotLive;
-            dst.commit_count   = 1u;
-            dst.undo_count     = 0u;
-            dst.flags          = 0u;
-            dst.last_tick      = curTick;
-            dst.last_undo_tick = 0u;
-            dst.score_ema      = kInitialScoreEma;
-            std::memset(dst.yomi, 0, sizeof(dst.yomi));
-            std::memset(dst.surface, 0, sizeof(dst.surface));
-            std::memcpy(dst.yomi, yomi.data(), yomi.size());
-            std::memcpy(dst.surface, surface.data(), surface.size());
-            writeSlotSeq(dst.seq, (curSeq & ~1u) + 2u);
-            hdr->live_count += 1u;
-            if (reusedTomb && hdr->tombstone_count > 0u) {
-                hdr->tombstone_count -= 1u;
+            const bool reusedTomb = (atomicLoadRelaxed(dst.state) == kSlotTombstone);
+            const uint32_t oddSeq = beginSlotWrite(dst);
+            atomicStoreRelaxed(dst.key_hash, hash);
+            atomicStoreRelaxed(dst.state, kSlotLive);
+            atomicStoreRelaxed(dst.commit_count, uint16_t{1u});
+            atomicStoreRelaxed(dst.undo_count, uint16_t{0u});
+            atomicStoreRelaxed(dst.flags, uint16_t{0u});
+            atomicStoreRelaxed(dst.last_tick, curTick);
+            atomicStoreRelaxed(dst.last_undo_tick, uint32_t{0u});
+            atomicStoreRelaxed(dst.score_ema, kInitialScoreEma);
+            atomicWriteCharArray(dst.yomi, yomi, sizeof(dst.yomi));
+            atomicWriteCharArray(dst.surface, surface, sizeof(dst.surface));
+            endSlotWrite(dst, oddSeq);
+            atomicStoreRelease(hdr->live_count, atomicLoadRelaxed(hdr->live_count) + 1u);
+            if (reusedTomb) {
+                const uint32_t tb = atomicLoadRelaxed(hdr->tombstone_count);
+                if (tb > 0u) atomicStoreRelease(hdr->tombstone_count, tb - 1u);
             }
             updated = true;
             break;
         }
-        if (s.state == kSlotTombstone) {
-            if (firstTomb == hdr->capacity) firstTomb = idx;
+        if (state == kSlotTombstone) {
+            if (firstTomb == cap) firstTomb = idx;
             continue;
         }
-        if (slotMatches(s, hash, yomi, surface)) {
-            const float decayed = decayEma(s.score_ema, hdr->logical_tick, s.last_tick);
+        if (atomicLoadRelaxed(s.key_hash) != hash) {
+            continue;
+        }
+        HistoryBinSlot snap{};
+        readSlotPayloadAtomic(s, snap);
+        if (slotMatches(snap, hash, yomi, surface)) {
+            const float decayed = decayEma(snap.score_ema, nextTick, snap.last_tick);
             const float nextEma = std::clamp(decayed + kCommitBoostEma, 0.0f, kMaxScoreEma);
-            writeSlotSeq(s.seq, seqVal + 1u);
-            s.commit_count = satAddU16(s.commit_count, 1u);
-            s.last_tick    = curTick;
-            s.score_ema    = nextEma;
-            writeSlotSeq(s.seq, seqVal + 2u);
+            const uint32_t oddSeq = beginSlotWrite(s);
+            atomicStoreRelaxed(s.commit_count, satAddU16(snap.commit_count, 1u));
+            atomicStoreRelaxed(s.last_tick, curTick);
+            atomicStoreRelaxed(s.score_ema, nextEma);
+            endSlotWrite(s, oddSeq);
             updated = true;
             break;
         }
     }
 
-    stampHeaderCrc(*hdr);
+    stampHeaderCrcAtomic(*hdr);
     ++commitsSinceFlush_;
     if (commitsSinceFlush_ >= 16u) {
         (void)file_.flush(false);
@@ -771,33 +1202,46 @@ bool HistoryBin::recordUndo(std::string_view yomi, std::string_view surface) noe
     if (!lockPath_.empty() && !fileLock.isLocked()) {
         return false;
     }
+    ensureFreshMappingWriteLocked();
+    if (!file_.isOpen()) {
+        return false;
+    }
     HistoryBinHeader* hdr = headerMut();
     HistoryBinSlot* slots = slotsMut();
-    const uint32_t mask = hdr->capacity - 1u;
-    const uint64_t hash = computeKeyHash(yomi, surface, hdr->salt);
+    const uint32_t cap  = atomicLoadRelaxed(hdr->capacity);
+    const uint64_t salt = atomicLoadRelaxed(hdr->salt);
+    const uint64_t logicalTickNow = atomicLoadRelaxed(hdr->logical_tick);
+    const uint32_t mask = cap - 1u;
+    const uint64_t hash = computeKeyHash(yomi, surface, salt);
     const uint32_t start = static_cast<uint32_t>(hash) & mask;
-    const uint32_t curTick = static_cast<uint32_t>(std::min<uint64_t>(hdr->logical_tick, UINT32_MAX));
+    const uint32_t curTick = static_cast<uint32_t>(std::min<uint64_t>(logicalTickNow, UINT32_MAX));
 
-    for (uint32_t step = 0u; step < hdr->capacity; ++step) {
+    for (uint32_t step = 0u; step < cap; ++step) {
         const uint32_t idx = (start + step) & mask;
         HistoryBinSlot& s = slots[idx];
-        const uint32_t seqVal = readSlotSeq(s.seq);
+        const uint32_t seqVal = atomicLoadAcquire(s.seq);
         if ((seqVal & 1u) != 0u) {
             continue;
         }
-        if (s.state == kSlotEmpty) {
+        const uint16_t state = atomicLoadRelaxed(s.state);
+        if (state == kSlotEmpty) {
             break;
         }
-        if (slotMatches(s, hash, yomi, surface)) {
-            const float decayed = decayEma(s.score_ema, hdr->logical_tick, s.last_tick);
+        if (state != kSlotLive || atomicLoadRelaxed(s.key_hash) != hash) {
+            continue;
+        }
+        HistoryBinSlot snap{};
+        readSlotPayloadAtomic(s, snap);
+        if (slotMatches(snap, hash, yomi, surface)) {
+            const float decayed = decayEma(snap.score_ema, logicalTickNow, snap.last_tick);
             const float penalized = std::max(0.0f, decayed * kUndoPenaltyFactor - kUndoLinearPenalty);
-            writeSlotSeq(s.seq, seqVal + 1u);
-            s.undo_count     = satAddU16(s.undo_count, 1u);
-            s.last_tick      = curTick;
-            s.last_undo_tick = curTick;
-            s.score_ema      = penalized;
-            writeSlotSeq(s.seq, seqVal + 2u);
-            stampHeaderCrc(*hdr);
+            const uint32_t oddSeq = beginSlotWrite(s);
+            atomicStoreRelaxed(s.undo_count, satAddU16(snap.undo_count, 1u));
+            atomicStoreRelaxed(s.last_tick, curTick);
+            atomicStoreRelaxed(s.last_undo_tick, curTick);
+            atomicStoreRelaxed(s.score_ema, penalized);
+            endSlotWrite(s, oddSeq);
+            stampHeaderCrcAtomic(*hdr);
             (void)file_.flush(false);
             return true;
         }
@@ -817,30 +1261,38 @@ size_t HistoryBin::removeBySurface(std::string_view surface) noexcept {
     if (!lockPath_.empty() && !fileLock.isLocked()) {
         return 0u;
     }
+    ensureFreshMappingWriteLocked();
+    if (!file_.isOpen()) {
+        return 0u;
+    }
     HistoryBinHeader* hdr = headerMut();
     HistoryBinSlot* slots = slotsMut();
+    const uint32_t cap = atomicLoadRelaxed(hdr->capacity);
     size_t removed = 0u;
-    for (uint32_t i = 0u; i < hdr->capacity; ++i) {
+    for (uint32_t i = 0u; i < cap; ++i) {
         HistoryBinSlot& s = slots[i];
-        const uint32_t seqVal = readSlotSeq(s.seq);
-        if ((seqVal & 1u) != 0u || s.state != kSlotLive) {
+        const uint32_t seqVal = atomicLoadAcquire(s.seq);
+        if ((seqVal & 1u) != 0u || atomicLoadRelaxed(s.state) != kSlotLive) {
             continue;
         }
-        const size_t sl = ::strnlen(s.surface, sizeof(s.surface));
-        if (sl == surface.size() && std::memcmp(s.surface, surface.data(), sl) == 0) {
-            writeSlotSeq(s.seq, seqVal + 1u);
-            s.state = kSlotTombstone;
-            writeSlotSeq(s.seq, seqVal + 2u);
-            if (hdr->live_count > 0u) hdr->live_count -= 1u;
-            hdr->tombstone_count += 1u;
+        char surfBuf[sizeof(s.surface)]{};
+        atomicCopyFromCharArray(surfBuf, s.surface, sizeof(surfBuf));
+        const size_t sl = ::strnlen(surfBuf, sizeof(surfBuf));
+        if (sl == surface.size() && std::memcmp(surfBuf, surface.data(), sl) == 0) {
+            const uint32_t oddSeq = beginSlotWrite(s);
+            atomicStoreRelaxed(s.state, kSlotTombstone);
+            endSlotWrite(s, oddSeq);
+            const uint32_t lc = atomicLoadRelaxed(hdr->live_count);
+            if (lc > 0u) atomicStoreRelease(hdr->live_count, lc - 1u);
+            atomicStoreRelease(hdr->tombstone_count, atomicLoadRelaxed(hdr->tombstone_count) + 1u);
             ++removed;
         }
     }
     if (removed > 0u) {
-        stampHeaderCrc(*hdr);
+        stampHeaderCrcAtomic(*hdr);
         (void)file_.flush(false);
-        const double tomb = static_cast<double>(hdr->tombstone_count) /
-                            static_cast<double>(hdr->capacity);
+        const double tomb = static_cast<double>(atomicLoadRelaxed(hdr->tombstone_count)) /
+                            static_cast<double>(cap);
         if (tomb >= kGcTombstoneRatio) {
             (void)compactOrResizeLocked(false);
         }
@@ -856,53 +1308,214 @@ HistoryLookupResult HistoryBin::lookup(std::string_view yomi,
         return res;
     }
     std::shared_lock lock(mutex_);
+    ensureFreshMappingForReadLocked(lock);
     if (!file_.isOpen()) {
         return res;
     }
-    const HistoryBinHeader* hdr = headerConst();
-    const HistoryBinSlot* slots = slotsConst();
-    const uint32_t mask = hdr->capacity - 1u;
-    const uint64_t hash = computeKeyHash(yomi, surface, hdr->salt);
+    HistoryBinHeader* hdr = headerMut();
+    HistoryBinSlot* slots = slotsMut();
+    const uint32_t cap  = atomicLoadRelaxed(hdr->capacity);
+    const uint64_t salt = atomicLoadRelaxed(hdr->salt);
+    const uint32_t mask = cap - 1u;
+    const uint64_t hash = computeKeyHash(yomi, surface, salt);
     const uint32_t start = static_cast<uint32_t>(hash) & mask;
 
-    for (uint32_t step = 0u; step < hdr->capacity; ++step) {
+    for (uint32_t step = 0u; step < cap; ++step) {
         const uint32_t idx = (start + step) & mask;
-        const HistoryBinSlot& s = slots[idx];
-        const uint32_t seq1 = readSlotSeq(s.seq);
-        if ((seq1 & 1u) != 0u) {
-            // 書込中・書込中クラッシュのスロットは安全スキップ
-            continue;
-        }
-        const uint16_t state = s.state;
-        if (state == kSlotEmpty) {
+        HistoryBinSlot snap{};
+        const SlotProbeOutcome outcome = probeSlotForHashAtomic(slots[idx], hash, snap);
+        if (outcome == SlotProbeOutcome::Empty) {
             break;
         }
-        if (state != kSlotLive) {
+        if (outcome != SlotProbeOutcome::MatchedHash) {
             continue;
         }
-        if (!slotMatches(s, hash, yomi, surface)) {
+        if (!slotMatches(snap, hash, yomi, surface)) {
             continue;
         }
-        const uint16_t cc = s.commit_count;
-        const uint16_t uc = s.undo_count;
-        const uint32_t lt = s.last_tick;
-        const uint32_t lu = s.last_undo_tick;
-        const float ema   = s.score_ema;
-        const float eff   = computeEffectiveScore(s, hdr->logical_tick);
-        const uint32_t seq2 = readSlotSeq(s.seq);
-        if (seq1 != seq2) {
-            continue;
-        }
+        const uint64_t curTick = atomicLoadAcquire(hdr->logical_tick);
         res.found          = true;
-        res.commitCount    = cc;
-        res.undoCount      = uc;
-        res.lastTick       = lt;
-        res.lastUndoTick   = lu;
-        res.scoreEma       = ema;
-        res.effectiveScore = eff;
+        res.commitCount    = snap.commit_count;
+        res.undoCount      = snap.undo_count;
+        res.lastTick       = snap.last_tick;
+        res.lastUndoTick   = snap.last_undo_tick;
+        res.scoreEma       = snap.score_ema;
+        res.effectiveScore = computeEffectiveScore(snap, curTick);
         return res;
     }
     return res;
+}
+
+std::vector<std::string> HistoryBin::collectExact(std::string_view yomi,
+                                                  size_t maxResults) const {
+    std::vector<std::string> out;
+    if (yomi.empty() || yomi.size() > kMaxKeyFieldBytes || maxResults == 0u) {
+        return out;
+    }
+    std::shared_lock lock(mutex_);
+    ensureFreshMappingForReadLocked(lock);
+    if (!file_.isOpen()) {
+        return out;
+    }
+    HistoryBinHeader* hdr = headerMut();
+    HistoryBinSlot* slots = slotsMut();
+    const uint32_t cap     = atomicLoadRelaxed(hdr->capacity);
+    const uint64_t curTick = atomicLoadAcquire(hdr->logical_tick);
+
+    struct Match {
+        float       eff;
+        uint32_t    lastTick;
+        std::string surface;
+    };
+    std::vector<Match> matches;
+    for (uint32_t i = 0u; i < cap; ++i) {
+        HistoryBinSlot snap{};
+        if (!tryReadLiveSlotAtomic(slots[i], snap)) {
+            continue;
+        }
+        const size_t yl = ::strnlen(snap.yomi, sizeof(snap.yomi));
+        if (yl != yomi.size() || std::memcmp(snap.yomi, yomi.data(), yl) != 0) {
+            continue;
+        }
+        const float eff = computeEffectiveScore(snap, curTick);
+        if (eff <= 0.0f) {
+            continue;
+        }
+        const size_t sl = ::strnlen(snap.surface, sizeof(snap.surface));
+        if (sl == 0u) continue;
+        matches.push_back(Match{eff, snap.last_tick, std::string(snap.surface, sl)});
+    }
+    std::sort(matches.begin(), matches.end(), [](const Match& a, const Match& b) {
+        if (a.eff != b.eff) return a.eff > b.eff;
+        if (a.lastTick != b.lastTick) return a.lastTick > b.lastTick;
+        return a.surface < b.surface;
+    });
+    std::unordered_set<std::string> seen;
+    seen.reserve(std::min(matches.size(), maxResults));
+    out.reserve(std::min(matches.size(), maxResults));
+    for (auto& m : matches) {
+        if (out.size() >= maxResults) break;
+        if (seen.find(m.surface) == seen.end()) {
+            seen.insert(m.surface);
+            out.push_back(std::move(m.surface));
+        }
+    }
+    return out;
+}
+
+std::vector<std::string> HistoryBin::collectPrefix(std::string_view prefix,
+                                                   size_t maxResults,
+                                                   size_t maxExtraBytes) const {
+    std::vector<std::string> out;
+    if (prefix.empty() || prefix.size() >= kMaxKeyFieldBytes || maxResults == 0u) {
+        return out;
+    }
+    std::shared_lock lock(mutex_);
+    ensureFreshMappingForReadLocked(lock);
+    if (!file_.isOpen()) {
+        return out;
+    }
+    HistoryBinHeader* hdr = headerMut();
+    HistoryBinSlot* slots = slotsMut();
+    const uint32_t cap     = atomicLoadRelaxed(hdr->capacity);
+    const uint64_t curTick = atomicLoadAcquire(hdr->logical_tick);
+    const size_t maxYomiBytes =
+        (maxExtraBytes > kMaxKeyFieldBytes - prefix.size())
+            ? kMaxKeyFieldBytes
+            : (prefix.size() + maxExtraBytes);
+
+    struct Match {
+        float       eff;
+        uint32_t    lastTick;
+        std::string surface;
+    };
+    std::vector<Match> matches;
+    for (uint32_t i = 0u; i < cap; ++i) {
+        HistoryBinSlot snap{};
+        if (!tryReadLiveSlotAtomic(slots[i], snap)) {
+            continue;
+        }
+        const size_t yl = ::strnlen(snap.yomi, sizeof(snap.yomi));
+        if (yl <= prefix.size() || yl > maxYomiBytes ||
+            std::memcmp(snap.yomi, prefix.data(), prefix.size()) != 0) {
+            continue;
+        }
+        const float eff = computeEffectiveScore(snap, curTick);
+        if (eff <= 0.0f) {
+            continue;
+        }
+        const size_t sl = ::strnlen(snap.surface, sizeof(snap.surface));
+        if (sl == 0u) continue;
+        matches.push_back(Match{eff, snap.last_tick, std::string(snap.surface, sl)});
+    }
+    std::sort(matches.begin(), matches.end(), [](const Match& a, const Match& b) {
+        if (a.eff != b.eff) return a.eff > b.eff;
+        if (a.lastTick != b.lastTick) return a.lastTick > b.lastTick;
+        return a.surface < b.surface;
+    });
+    std::unordered_set<std::string> seen;
+    seen.reserve(std::min(matches.size(), maxResults));
+    out.reserve(std::min(matches.size(), maxResults));
+    for (auto& m : matches) {
+        if (out.size() >= maxResults) break;
+        if (seen.find(m.surface) == seen.end()) {
+            seen.insert(m.surface);
+            out.push_back(std::move(m.surface));
+        }
+    }
+    return out;
+}
+
+std::vector<std::pair<std::string, std::string>> HistoryBin::collectSnapshot(
+    size_t maxResults) const {
+    std::vector<std::pair<std::string, std::string>> out;
+    if (maxResults == 0u) {
+        return out;
+    }
+    std::shared_lock lock(mutex_);
+    ensureFreshMappingForReadLocked(lock);
+    if (!file_.isOpen()) {
+        return out;
+    }
+    HistoryBinHeader* hdr = headerMut();
+    HistoryBinSlot* slots = slotsMut();
+    const uint32_t cap     = atomicLoadRelaxed(hdr->capacity);
+    const uint64_t curTick = atomicLoadAcquire(hdr->logical_tick);
+
+    struct Row {
+        uint32_t    lastTick;
+        float       eff;
+        std::string yomi;
+        std::string surface;
+    };
+    std::vector<Row> rows;
+    rows.reserve(atomicLoadAcquire(hdr->live_count));
+    for (uint32_t i = 0u; i < cap; ++i) {
+        HistoryBinSlot snap{};
+        if (!tryReadLiveSlotAtomic(slots[i], snap)) {
+            continue;
+        }
+        const float eff = computeEffectiveScore(snap, curTick);
+        if (eff <= 0.0f) {
+            continue;
+        }
+        const size_t yl = ::strnlen(snap.yomi, sizeof(snap.yomi));
+        const size_t sl = ::strnlen(snap.surface, sizeof(snap.surface));
+        if (yl == 0u || sl == 0u) continue;
+        rows.push_back(Row{snap.last_tick, eff, std::string(snap.yomi, yl), std::string(snap.surface, sl)});
+    }
+    std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+        if (a.lastTick != b.lastTick) return a.lastTick > b.lastTick;
+        if (a.eff != b.eff) return a.eff > b.eff;
+        if (a.yomi != b.yomi) return a.yomi < b.yomi;
+        return a.surface < b.surface;
+    });
+    const size_t takeCount = std::min(rows.size(), maxResults);
+    out.reserve(takeCount);
+    for (size_t i = 0u; i < takeCount; ++i) {
+        out.emplace_back(std::move(rows[i].yomi), std::move(rows[i].surface));
+    }
+    return out;
 }
 
 bool HistoryBin::compactOrResizeLocked(bool forceResizeIfHigh) noexcept {
@@ -914,12 +1527,18 @@ bool HistoryBin::compactOrResizeLocked(bool forceResizeIfHigh) noexcept {
         if (!lockPath_.empty() && !fileLock.isLocked()) {
             return false;
         }
+        ensureFreshMappingWriteLocked();
+        if (!file_.isOpen()) {
+            return false;
+        }
 
-        const HistoryBinHeader* oldHdr = headerConst();
-        const HistoryBinSlot* oldSlots = slotsConst();
-        const uint64_t tick = oldHdr->logical_tick;
-        const uint64_t nextGen = oldHdr->generation + 1u;
-        const uint64_t salt = oldHdr->salt;
+        HistoryBinHeader* oldHdr = headerMut();
+        HistoryBinSlot* oldSlots = slotsMut();
+        const uint32_t oldCap  = atomicLoadRelaxed(oldHdr->capacity);
+        const uint32_t oldLive = atomicLoadRelaxed(oldHdr->live_count);
+        const uint64_t tick    = atomicLoadRelaxed(oldHdr->logical_tick);
+        const uint64_t nextGen = atomicLoadRelaxed(oldHdr->generation) + 1u;
+        const uint64_t salt    = atomicLoadRelaxed(oldHdr->salt);
 
         // 減衰閾値を満たす有効エントリだけ抽出（ヒープ確保）
         struct Survivor {
@@ -933,38 +1552,38 @@ bool HistoryBin::compactOrResizeLocked(bool forceResizeIfHigh) noexcept {
             float       eff;
         };
         std::vector<Survivor> survivors;
-        survivors.reserve(oldHdr->live_count);
-        for (uint32_t i = 0u; i < oldHdr->capacity; ++i) {
-            const HistoryBinSlot& s = oldSlots[i];
-            if ((readSlotSeq(s.seq) & 1u) != 0u || s.state != kSlotLive) {
+        survivors.reserve(oldLive);
+        for (uint32_t i = 0u; i < oldCap; ++i) {
+            HistoryBinSlot snap{};
+            if (!tryReadLiveSlotAtomic(oldSlots[i], snap)) {
                 continue;
             }
-            const float eff = computeEffectiveScore(s, tick);
+            const float eff = computeEffectiveScore(snap, tick);
             if (eff < kGcMinEffectiveScore) {
-                if (s.undo_count == 0u) {
+                if (snap.undo_count == 0u) {
                     continue;
                 }
-                const uint64_t refTick = static_cast<uint64_t>(std::max(s.last_tick, s.last_undo_tick));
+                const uint64_t refTick = static_cast<uint64_t>(std::max(snap.last_tick, snap.last_undo_tick));
                 if (tick >= refTick && (tick - refTick) >= kGcUndoRetentionTicks) {
                     continue;
                 }
             }
-            const size_t yl = ::strnlen(s.yomi, sizeof(s.yomi));
-            const size_t sl = ::strnlen(s.surface, sizeof(s.surface));
+            const size_t yl = ::strnlen(snap.yomi, sizeof(snap.yomi));
+            const size_t sl = ::strnlen(snap.surface, sizeof(snap.surface));
             if (yl == 0u || sl == 0u) continue;
             survivors.push_back(Survivor{
-                std::string(s.yomi, yl),
-                std::string(s.surface, sl),
-                s.commit_count,
-                s.undo_count,
-                s.last_tick,
-                s.last_undo_tick,
-                s.score_ema,
+                std::string(snap.yomi, yl),
+                std::string(snap.surface, sl),
+                snap.commit_count,
+                snap.undo_count,
+                snap.last_tick,
+                snap.last_undo_tick,
+                snap.score_ema,
                 eff
             });
         }
 
-        uint32_t newCap = oldHdr->capacity;
+        uint32_t newCap = oldCap;
         if (forceResizeIfHigh &&
             static_cast<double>(survivors.size()) / static_cast<double>(newCap) >= 0.65 &&
             newCap < kMaxCapacity) {
@@ -1023,18 +1642,37 @@ bool HistoryBin::compactOrResizeLocked(bool forceResizeIfHigh) noexcept {
         }
         stampHeaderCrc(*newHdr);
 
-        // Windows では MapViewOfFile 中のファイルへの MoveFileExW 上書きが拒否されるため、
-        // 一時ファイルへ書き出し（O_EXCL/CREATE_NEW + fsync/FlushFileBuffers）-> 旧マッピングを close()
-        // -> atomicReplaceFile() -> 再オープンの順で行う。
-        const size_t oldSize = file_.size();
         std::filesystem::path tmpPath;
         if (!writeGcTempFileSynced(path_, buf.data(), buf.size(), tmpPath)) {
             setWarning("history.bin: GC failed to write temporary file");
             return false;
         }
 
+#if !defined(_WIN32)
+        // POSIX では旧マッピングを退避保持したまま atomicReplaceFile し、
+        // 置換成功後（旧 inode が unlink 済みになった後）のみ旧ヘッダへ kHeaderFlagRetired を立てて
+        // 他プロセスのホットパス読取（0 syscall）へ即時通知する。失敗時は旧ファイルに一切触れず復元する。
+        platform::RwMappedFile oldFile = std::move(file_);
+        const bool replaced = platform::atomicReplaceFile(tmpPath, path_);
+        if (!replaced) {
+            std::error_code rmEc;
+            std::filesystem::remove(tmpPath, rmEc);
+            file_ = std::move(oldFile);
+            setWarning("history.bin: GC replace failed; kept previous mapping");
+            return false;
+        }
+        if (oldFile.isOpen()) {
+            auto* oldHdrMut = reinterpret_cast<HistoryBinHeader*>(oldFile.data());
+            const uint32_t prevFlags = atomicLoadRelaxed(oldHdrMut->flags);
+            atomicStoreRelease(oldHdrMut->flags, prevFlags | kHeaderFlagRetired);
+        }
+        oldFile.close();
+#else
+        // Windows では MapViewOfFile 中のファイルへの MoveFileExW 上書きが拒否されるため、
+        // 旧マッピングを close() -> atomicReplaceFile() -> 再オープンの順で行う。
+        const size_t oldSize = file_.size();
         file_.close();
-        bool replaced = platform::atomicReplaceFile(tmpPath, path_);
+        const bool replaced = platform::atomicReplaceFile(tmpPath, path_);
         if (!replaced) {
             std::error_code rmEc;
             std::filesystem::remove(tmpPath, rmEc);
@@ -1042,10 +1680,12 @@ bool HistoryBin::compactOrResizeLocked(bool forceResizeIfHigh) noexcept {
             if (!file_.openOrCreateFixed(path_, oldSize, dummyCreated)) {
                 setWarning("history.bin: GC replace failed and reopen failed");
             } else {
+                touchReadProbeTimestamp();
                 setWarning("history.bin: GC replace failed; reopened previous file");
             }
             return false;
         }
+#endif
 
         bool created = false;
         if (!file_.openOrCreateFixed(path_, totalBytes, created)) {
@@ -1057,6 +1697,7 @@ bool HistoryBin::compactOrResizeLocked(bool forceResizeIfHigh) noexcept {
             setWarning("history.bin: GC reopened file failed header validation");
             return false;
         }
+        touchReadProbeTimestamp();
         clearWarning();
         return true;
     } catch (...) {
@@ -1079,7 +1720,7 @@ std::string HistoryBin::lastWarning() const {
     return lastWarning_;
 }
 
-void HistoryBin::setWarning(std::string message) noexcept {
+void HistoryBin::setWarning(std::string message) const noexcept {
     try {
         std::lock_guard<std::mutex> lock(warningMutex_);
         lastWarning_ = std::move(message);
@@ -1087,7 +1728,7 @@ void HistoryBin::setWarning(std::string message) noexcept {
     hasWarning_.store(true, std::memory_order_release);
 }
 
-void HistoryBin::clearWarning() noexcept {
+void HistoryBin::clearWarning() const noexcept {
     hasWarning_.store(false, std::memory_order_release);
     std::lock_guard<std::mutex> lock(warningMutex_);
     lastWarning_.clear();

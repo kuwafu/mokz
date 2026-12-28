@@ -592,4 +592,92 @@ MOKZ_TEST(UserDictExportPreservesParentDirectoryAclAndPermissions) {
     std::filesystem::remove_all(privateDir, ec);
 }
 
+MOKZ_TEST(UserDictImportEnforcesMaxEntriesLimitAndExportCountConsistency) {
+    const auto dir = makeTempDir("aud11_limits");
+    const auto dst = dir / "user_dict.tsv";
+    const auto srcExact = dir / "exact_20000.tsv";
+    const auto srcOver  = dir / "over_20001.tsv";
+    const auto srcOne   = dir / "one_more.tsv";
+    const auto srcDups  = dir / "dups_only.tsv";
+
+    EXPECT_EQ(mokz::kUserDictMaxEntries, mokz::UserDict::kMaxEntries);
+
+    // 1. 20001 件の新規取り込みは UserDict::kMaxEntries 超過として明示拒否・非破壊
+    std::string body20000;
+    body20000.reserve(mokz::kUserDictMaxEntries * 18u);
+    for (size_t i = 0u; i < mokz::kUserDictMaxEntries; ++i) {
+        body20000 += "y" + std::to_string(i) + "\ts" + std::to_string(i) + "\t名詞\n";
+    }
+    writeBytes(srcExact, body20000);
+    writeBytes(srcOver, body20000 + "y_over\ts_over\t名詞\n");
+
+    {
+        const auto overRes = mokz::importUserDictFile(srcOver, dst);
+        EXPECT_FALSE(overRes.ok);
+        EXPECT_EQ(overRes.addedCount, size_t{0});
+        EXPECT_TRUE(overRes.errorReason.find("20000") != std::string::npos);
+        EXPECT_FALSE(std::filesystem::exists(dst));
+    }
+
+    // 2. ちょうど 20000 件なら取り込み成功し、UserDict::loadFromFile で全件無警告ロード可能
+    {
+        const auto exactRes = mokz::importUserDictFile(srcExact, dst);
+        EXPECT_TRUE(exactRes.ok);
+        EXPECT_EQ(exactRes.addedCount, mokz::kUserDictMaxEntries);
+        EXPECT_EQ(exactRes.duplicateCount, size_t{0});
+
+        mokz::UserDict ud;
+        const auto warns = ud.loadFromFile(dst);
+        EXPECT_TRUE(warns.empty());
+        EXPECT_EQ(ud.size(), mokz::kUserDictMaxEntries);
+    }
+
+    // 3. 既存 20000 件に対する新規 1 件追加は拒否（既存ファイル非破壊）
+    const std::string beforeExtra = readBytes(dst);
+    writeBytes(srcOne, "y_extra\ts_extra\t名詞\n");
+    {
+        const auto oneRes = mokz::importUserDictFile(srcOne, dst);
+        EXPECT_FALSE(oneRes.ok);
+        EXPECT_EQ(oneRes.addedCount, size_t{0});
+        EXPECT_TRUE(oneRes.errorReason.find("20000") != std::string::npos);
+        EXPECT_EQ(readBytes(dst), beforeExtra);
+    }
+
+    // 4. 既存 20000 件に対する重複のみの取り込みは addedCount == 0 で成功・非破壊
+    writeBytes(srcDups, "y0\ts0\t名詞\ny1\ts1\t名詞\n");
+    {
+        const auto dupRes = mokz::importUserDictFile(srcDups, dst);
+        EXPECT_TRUE(dupRes.ok);
+        EXPECT_EQ(dupRes.addedCount, size_t{0});
+        EXPECT_EQ(dupRes.duplicateCount, size_t{2});
+        EXPECT_EQ(readBytes(dst), beforeExtra);
+    }
+
+    // 5. exportUserDictFile は ! コメント行・# コメント行・空行・不正行・重複を除外した実データ件数を返す
+    const auto mixedDict = dir / "mixed_user_dict.tsv";
+    const auto exported  = dir / "mixed_export.tsv";
+    const std::string mixedBody =
+        "# hash comment\n"
+        "!Microsoft IME Dictionary Tool\n"
+        "  !indented_bang\tIgnored\t名詞\n"
+        "\n"
+        "   \t  \n"
+        "no_tab_malformed_line\n"
+        "four\tcol\t名詞\textra\n"
+        "もくず\t藻屑\t名詞\n"
+        "もくず\t藻屑\t固有名詞\n" // 重複 (yomi, surface)
+        "あい\t愛\t名詞\n"
+        "あい\t藍\t名詞\n";
+    writeBytes(mixedDict, "\xEF\xBB\xBF" + mixedBody);
+
+    const auto expRes = mokz::exportUserDictFile(mixedDict, exported);
+    EXPECT_TRUE(expRes.ok);
+    EXPECT_EQ(expRes.entryCount, size_t{3});
+    EXPECT_EQ(readBytes(exported), mixedBody);
+
+    EXPECT_EQ(countTempFiles(dir), size_t{0});
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 MOKZ_TEST_MAIN()

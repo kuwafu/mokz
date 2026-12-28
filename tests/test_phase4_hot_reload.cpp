@@ -164,9 +164,11 @@ MOKZ_TEST(Phase4StartupConfigLoadMissingNoCreateAndDisabledIsolation) {
         EXPECT_FALSE(rt->learningEnabled());
         EXPECT_TRUE(rt->config().commitOnSegmentMove);
         EXPECT_EQ(rt->userDict().size(), static_cast<size_t>(0));
-        EXPECT_TRUE(rt->history().getCommitExact("がくしゅう").empty());
+        EXPECT_TRUE(rt->history().getExact("がくしゅう").empty());
         EXPECT_TRUE(fs::exists(tsvPath, ec));
-        EXPECT_TRUE(fs::exists(userDir / "user_history.dat", ec));
+        EXPECT_TRUE(fs::exists(userDir / "history.bin", ec));
+        EXPECT_FALSE(fs::exists(userDir / "user_history.dat", ec));
+        EXPECT_FALSE(fs::exists(userDir / "user_history.dat.decay", ec));
     }
 
     fs::remove_all(tmpDir, ec);
@@ -199,7 +201,7 @@ MOKZ_TEST(Phase4HotReloadIdleSyncAndHotPathNoStat) {
 
         rt->history().recordCommit("がくしゅう", "学習語保持");
         rt->saveHistory();
-        EXPECT_FALSE(rt->history().getCommitExact("がくしゅう").empty());
+        EXPECT_FALSE(rt->history().getExact("がくしゅう").empty());
 
         SessionManager sessions(*rt);
         ServerDispatcher disp(*rt, sessions);
@@ -242,8 +244,10 @@ MOKZ_TEST(Phase4HotReloadIdleSyncAndHotPathNoStat) {
         EXPECT_EQ(rt->userDict().size(), static_cast<size_t>(0));
         EXPECT_TRUE(fs::exists(tsvPath, ec)); // 非破壊
         EXPECT_FALSE(rt->learningEnabled());
-        EXPECT_TRUE(rt->history().getCommitExact("がくしゅう").empty());
-        EXPECT_TRUE(fs::exists(userDir / "user_history.dat", ec)); // 非破壊
+        EXPECT_TRUE(rt->history().getExact("がくしゅう").empty());
+        EXPECT_TRUE(fs::exists(userDir / "history.bin", ec)); // 非破壊
+        EXPECT_FALSE(fs::exists(userDir / "user_history.dat", ec));
+        EXPECT_FALSE(fs::exists(userDir / "user_history.dat.decay", ec));
         rt->history().recordCommit("しんき", "書込禁止");
 
         // sidBusy の未確定入力は壊れていない
@@ -291,8 +295,8 @@ MOKZ_TEST(Phase4HotReloadIdleSyncAndHotPathNoStat) {
         EXPECT_TRUE(rt->userDictEnabled());
         EXPECT_EQ(rt->userDict().getExact("もくず").size(), static_cast<size_t>(1));
         EXPECT_TRUE(rt->learningEnabled());
-        EXPECT_FALSE(rt->history().getCommitExact("がくしゅう").empty());
-        EXPECT_TRUE(rt->history().getCommitExact("しんき").empty());
+        EXPECT_FALSE(rt->history().getExact("がくしゅう").empty());
+        EXPECT_TRUE(rt->history().getExact("しんき").empty());
 
         // user_dict.tsv 単体編集もホットリロード検知される
         writeFileAndBumpMtime(

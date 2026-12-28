@@ -278,7 +278,17 @@ struct PairHash {
 
 using KeySet = std::unordered_set<std::pair<std::string_view, std::string_view>, PairHash>;
 
-void collectExistingKeys(std::string_view normalized, KeySet& seen) {
+bool hasAsciiControlChar(std::string_view sv) noexcept {
+    for (char c : sv) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (uc < 0x20u || uc == 0x7Fu) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void collectValidUserDictKeys(std::string_view normalized, KeySet& seen) {
     size_t pos = 0u;
     while (pos < normalized.size()) {
         const size_t nl = normalized.find('\n', pos);
@@ -287,24 +297,36 @@ void collectExistingKeys(std::string_view normalized, KeySet& seen) {
                                           : normalized.substr(pos, nl - pos);
         pos = (nl == std::string_view::npos) ? normalized.size() : (nl + 1u);
 
+        if (line.find('\0') != std::string_view::npos) continue;
         if (isWhitespaceOnlyAscii(line)) continue;
         size_t first = 0u;
         while (first < line.size() && (line[first] == ' ' || line[first] == '\t')) {
             ++first;
         }
         if (first < line.size() && (line[first] == '#' || line[first] == '!')) continue;
+        if (!KanaUtils::isValidUtf8(line)) continue;
 
         const size_t tab1 = line.find('\t');
         if (tab1 == std::string_view::npos) continue;
         const size_t tab2 = line.find('\t', tab1 + 1u);
+        if (tab2 != std::string_view::npos && line.find('\t', tab2 + 1u) != std::string_view::npos) {
+            continue;
+        }
         const std::string_view yomi = line.substr(0u, tab1);
         const std::string_view surface =
             (tab2 == std::string_view::npos)
                 ? line.substr(tab1 + 1u)
                 : line.substr(tab1 + 1u, tab2 - (tab1 + 1u));
-        if (!yomi.empty() && !surface.empty()) {
-            seen.emplace(yomi, surface);
+        const std::string_view posCol =
+            (tab2 == std::string_view::npos) ? std::string_view{} : trimAscii(line.substr(tab2 + 1u));
+        if (yomi.empty() || isWhitespaceOnlyAscii(yomi) ||
+            surface.empty() || isWhitespaceOnlyAscii(surface)) {
+            continue;
         }
+        if (hasAsciiControlChar(yomi) || hasAsciiControlChar(surface) || hasAsciiControlChar(posCol)) {
+            continue;
+        }
+        seen.emplace(yomi, surface);
     }
 }
 
@@ -490,9 +512,9 @@ UserDictImportResult importUserDictFile(const std::filesystem::path& sourcePath,
     const std::string existingScan =
         existingExists ? normalizeLineEndings(stripUtf8Bom(existingRaw)) : std::string{};
     KeySet seen;
-    seen.reserve(parsed.entries.size() + 64u);
+    seen.reserve(std::min<size_t>(parsed.entries.size() + 64u, kUserDictMaxEntries + 64u));
     if (!existingScan.empty()) {
-        collectExistingKeys(existingScan, seen);
+        collectValidUserDictKeys(existingScan, seen);
     }
 
     std::string toAppend;
@@ -500,6 +522,13 @@ UserDictImportResult importUserDictFile(const std::filesystem::path& sourcePath,
         if (seen.count({entry.yomi, entry.surface}) > 0u) {
             ++res.duplicateCount;
             continue;
+        }
+        if (seen.size() >= kUserDictMaxEntries) {
+            res.addedCount = 0u;
+            res.errorReason = "取り込み後のユーザー辞書エントリ数が上限（" +
+                              std::to_string(kUserDictMaxEntries) +
+                              " 件）を超えるため中止しました。";
+            return res;
         }
         seen.emplace(entry.yomi, entry.surface);
         ++res.addedCount;
@@ -582,22 +611,11 @@ UserDictExportResult exportUserDictFile(const std::filesystem::path& sourceDictP
         return res;
     }
 
-    // 有効エントリ行数（空行・コメント行除く）をカウント
+    // 有効な一意エントリ件数（空行・# / ! コメント行・不正行・重複を除く）をカウント
     const std::string normalized = normalizeLineEndings(body);
-    size_t count = 0u;
-    size_t pos   = 0u;
-    while (pos < normalized.size()) {
-        const size_t nl = normalized.find('\n', pos);
-        const std::string_view line = (nl == std::string_view::npos)
-                                          ? std::string_view(normalized).substr(pos)
-                                          : std::string_view(normalized).substr(pos, nl - pos);
-        pos = (nl == std::string_view::npos) ? normalized.size() : (nl + 1u);
-        if (isWhitespaceOnlyAscii(line)) continue;
-        size_t first = 0u;
-        while (first < line.size() && (line[first] == ' ' || line[first] == '\t')) ++first;
-        if (first < line.size() && line[first] == '#') continue;
-        ++count;
-    }
+    KeySet exportedKeys;
+    collectValidUserDictKeys(normalized, exportedKeys);
+    const size_t count = exportedKeys.size();
 
     std::string writeErr;
     if (!writeTextFileAtomically(destPath,

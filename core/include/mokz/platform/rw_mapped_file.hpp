@@ -11,6 +11,19 @@ namespace mokz::platform {
 // - Win32: CreateFileW(FILE_FLAG_OPEN_REPARSE_POINT) + CreateFileMappingW + MapViewOfFile + FlushViewOfFile
 class RwMappedFile {
 public:
+    struct FileIdentity {
+        bool     valid  = false;
+        uint64_t device = 0u; // POSIX: st_dev / Win32: dwVolumeSerialNumber
+        uint64_t inode  = 0u; // POSIX: st_ino / Win32: (nFileIndexHigh << 32) | nFileIndexLow
+
+        bool operator==(const FileIdentity& other) const noexcept {
+            return valid && other.valid && device == other.device && inode == other.inode;
+        }
+        bool operator!=(const FileIdentity& other) const noexcept {
+            return !(*this == other);
+        }
+    };
+
     RwMappedFile() noexcept = default;
     ~RwMappedFile() noexcept { close(); }
 
@@ -27,6 +40,9 @@ public:
                            size_t fixedSizeBytes,
                            bool& outCreated) noexcept;
 
+    // 指定パスの通常ファイル識別子（inode / NTFS FileIndex）をシンボリックリンク非追従で取得する。
+    static FileIdentity probeFileIdentity(const std::filesystem::path& path) noexcept;
+
     bool flush(bool sync = false) noexcept;
     void close() noexcept;
 
@@ -34,6 +50,7 @@ public:
     const uint8_t* data() const noexcept { return data_; }
     size_t         size() const noexcept { return size_; }
     bool           isOpen() const noexcept { return data_ != nullptr && size_ > 0u; }
+    FileIdentity   fileIdentity() const noexcept { return identity_; }
 
 private:
 #if defined(_WIN32)
@@ -42,8 +59,9 @@ private:
 #else
     int fd_ = -1;
 #endif
-    uint8_t* data_ = nullptr;
-    size_t   size_ = 0u;
+    uint8_t*     data_ = nullptr;
+    size_t       size_ = 0u;
+    FileIdentity identity_{};
 };
 
 } // namespace mokz::platform

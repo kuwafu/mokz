@@ -1611,7 +1611,7 @@ MOKZ_TEST(Issue35_S2FnCharLenS3PurgeProtectionS4ResizeEdgeAndDual) {
         }
         auto shiftBsRes = sendChecked(specialKey(mokz::KeyCode::BackSpace, mokz::KeyMod_Shift));
         EXPECT_EQ(shiftBsRes.mode, mokz::ImeMode::INPUTTING);
-        const auto histBeforeGamma = runtime.history().getCommitExact("かんじ");
+        const auto histBeforeGamma = runtime.history().getExact("かんじ");
         EXPECT_TRUE(std::find(histBeforeGamma.begin(), histBeforeGamma.end(), "特殊語") !=
                     histBeforeGamma.end());
         (void)sendChecked(specialKey(mokz::KeyCode::Space)); // β 復帰

@@ -120,8 +120,9 @@ public:
             return true;
         };
 
-        // 1. char_map（32-bit size_t 乗算オーバーフロー・アラインメント検証）
+        // 1. char_map（32-bit size_t 乗算オーバーフロー・アラインメント・厳密昇順検証）
         if ((hdr.char_map_offset & 63u) != 0u) return false;
+        if (hdr.char_map_count > 0u && hdr.char_map_offset < sizeof(RerankerV2Header)) return false;
         size_t char_map_bytes = 0;
         if (!safeMulSize(static_cast<size_t>(hdr.char_map_count), sizeof(RerankerV2CharEntry), char_map_bytes) ||
             !inBounds(hdr.char_map_offset, char_map_bytes)) {
@@ -132,10 +133,15 @@ public:
         const auto* char_map = reinterpret_cast<const RerankerV2CharEntry*>(cm_ptr);
         for (uint32_t i = 0; i < hdr.char_map_count; ++i) {
             if (char_map[i].char_id >= hdr.vocab_size) return false;
+            if (i > 0u && char_map[i].codepoint <= char_map[i - 1u].codepoint) return false;
         }
 
         // 2. cnn_blob
-        if ((hdr.cnn_blob_offset & 63u) != 0u || hdr.cnn_blob_offset > size) return false;
+        if ((hdr.cnn_blob_offset & 63u) != 0u ||
+            hdr.cnn_blob_offset < sizeof(RerankerV2Header) ||
+            hdr.cnn_blob_offset > size) {
+            return false;
+        }
         size_t off = hdr.cnn_blob_offset;
         auto take = [&](size_t bytes, size_t required_align) noexcept -> const char* {
             if (off > (std::numeric_limits<size_t>::max)() - 63u) return nullptr;
@@ -188,6 +194,10 @@ public:
 
         // 3. gbdt_trees & gbdt_nodes（32-bit size_t 乗算オーバーフロー・アラインメント検証）
         if ((hdr.gbdt_trees_offset & 63u) != 0u || (hdr.gbdt_nodes_offset & 63u) != 0u) return false;
+        if ((hdr.num_trees > 0u && hdr.gbdt_trees_offset < sizeof(RerankerV2Header)) ||
+            (hdr.total_nodes > 0u && hdr.gbdt_nodes_offset < sizeof(RerankerV2Header))) {
+            return false;
+        }
         size_t trees_bytes = 0;
         size_t nodes_bytes = 0;
         if (!safeMulSize(static_cast<size_t>(hdr.num_trees), sizeof(GbdtTreeMeta), trees_bytes) ||

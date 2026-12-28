@@ -595,22 +595,17 @@ std::vector<ViterbiSegment> MokzSession::segmentCurrentPreedit() {
     if (totalChars <= 0) return {};
 
     std::string bestWord = currentPreedit_;
-    const auto decayExact = runtime_.history().getDecayExact(currentPreedit_);
-    if (!decayExact.empty()) {
-        bestWord = decayExact.front();
+    const auto histExact = runtime_.history().getExact(currentPreedit_);
+    if (!histExact.empty()) {
+        bestWord = histExact.front();
     } else {
-        const auto commitExact = runtime_.history().getCommitExact(currentPreedit_);
-        if (!commitExact.empty()) {
-            bestWord = commitExact.front();
+        const auto udExact = runtime_.userDict().getExact(currentPreedit_);
+        if (!udExact.empty()) {
+            bestWord = udExact.front();
         } else {
-            const auto udExact = runtime_.userDict().getExact(currentPreedit_);
-            if (!udExact.empty()) {
-                bestWord = udExact.front();
-            } else {
-                std::string primaryNum = NumberConverter::primarySurfaceForSegment(currentPreedit_);
-                if (!primaryNum.empty()) {
-                    bestWord = std::move(primaryNum);
-                }
+            std::string primaryNum = NumberConverter::primarySurfaceForSegment(currentPreedit_);
+            if (!primaryNum.empty()) {
+                bestWord = std::move(primaryNum);
             }
         }
     }
@@ -1841,22 +1836,17 @@ void MokzSession::reconvertSegmentEditingToBeta() {
         const int reconvChars = static_cast<int>(KanaUtils::countUtf8Chars(reconvYomi));
         if (reconvChars > 0) {
             std::string bestWord = reconvYomi;
-            const auto decayExact = runtime_.history().getDecayExact(reconvYomi);
-            if (!decayExact.empty()) {
-                bestWord = decayExact.front();
+            const auto histExact = runtime_.history().getExact(reconvYomi);
+            if (!histExact.empty()) {
+                bestWord = histExact.front();
             } else {
-                const auto commitExact = runtime_.history().getCommitExact(reconvYomi);
-                if (!commitExact.empty()) {
-                    bestWord = commitExact.front();
+                const auto udExact = runtime_.userDict().getExact(reconvYomi);
+                if (!udExact.empty()) {
+                    bestWord = udExact.front();
                 } else {
-                    const auto udExact = runtime_.userDict().getExact(reconvYomi);
-                    if (!udExact.empty()) {
-                        bestWord = udExact.front();
-                    } else {
-                        std::string primaryNum = NumberConverter::primarySurfaceForSegment(reconvYomi);
-                        if (!primaryNum.empty()) {
-                            bestWord = std::move(primaryNum);
-                        }
+                    std::string primaryNum = NumberConverter::primarySurfaceForSegment(reconvYomi);
+                    if (!primaryNum.empty()) {
+                        bestWord = std::move(primaryNum);
                     }
                 }
             }

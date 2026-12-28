@@ -1372,4 +1372,70 @@ MOKZ_TEST(ResumeIdleReapReconnectAndServerImeOpenDesyncRecovery) {
     std::filesystem::remove_all(tmpDir, ec);
 }
 
+MOKZ_TEST(Issue48UndoPersistsImmediatelyInHistoryBinWithoutFlush) {
+    const auto tmpDir = std::filesystem::temp_directory_path() / "mokz_test_issue48_undo_persist";
+    const auto userDir = tmpDir / "user";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+
+    {
+        mokz::EngineRuntime runtime;
+        runtime.initHistoryOnly(userDir);
+
+        SessionManager   sessions(runtime);
+        ServerDispatcher disp(runtime, sessions, nullptr, true, 9048);
+        disp.onConnectionOpened(1);
+
+        std::uint64_t        reqId = 1;
+        SessionStateResponse resp;
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::CreateSession, reqId++,
+                                  CreateSessionRequest{9048, ClientArch::X64, "notepad.exe"}, resp));
+        EXPECT_EQ(resp.status, Status::Ok);
+        const std::uint64_t sid = resp.sessionId;
+
+        // 1. "にほん" を入力して Enter 確定（history.bin へ学習記録）
+        for (char c : std::string("nihonn")) {
+            EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                      KeyEventRequest{sid, KeyEvent{KeyCode::PrintableAscii, kModNone, static_cast<std::uint8_t>(c)}},
+                                      resp));
+        }
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid, KeyEvent{KeyCode::Enter, kModNone, 0}}, resp));
+        EXPECT_EQ(resp.snapshot.committedText, std::string("にほん"));
+
+        const auto beforeUndo = runtime.history().lookupHistoryBin("にほん", "にほん");
+        EXPECT_TRUE(beforeUndo.found);
+        EXPECT_EQ(beforeUndo.undoCount, uint16_t{0u});
+
+        // 2. Ctrl+BackSpace で Undo 開始 -> 保留中は undoCount == 0 (#46 契約維持)
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid, KeyEvent{KeyCode::BackSpace, kModCtrl, 0}}, resp));
+        EXPECT_TRUE(resp.snapshot.undoCommit.active);
+        EXPECT_EQ(runtime.history().lookupHistoryBin("にほん", "にほん").undoCount, uint16_t{0u});
+
+        // 3. 次キー Escape（committedText 空・非パージキー・flushHistoryNow/IfDue 未呼出）で Undo 確定
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid, KeyEvent{KeyCode::Escape, kModNone, 0}}, resp));
+        EXPECT_TRUE(resp.snapshot.committedText.empty());
+
+        // flushHistoryNow / flushHistoryIfDue を呼ばずに別インスタンスで history.bin を開いても即反映されていること
+        mokz::HistoryBin observer;
+        bool obsCreated = true;
+        EXPECT_TRUE(observer.openOrCreate(userDir / "history.bin", userDir / "user_history.lock", obsCreated));
+        EXPECT_FALSE(obsCreated);
+        const auto persisted = observer.lookup("にほん", "にほん");
+        EXPECT_TRUE(persisted.found);
+        EXPECT_EQ(persisted.undoCount, uint16_t{1u});
+        EXPECT_TRUE(persisted.effectiveScore < beforeUndo.effectiveScore);
+
+        // 旧三重履歴ファイルは一切生成されないこと
+        EXPECT_FALSE(std::filesystem::exists(userDir / "user_history.dat", ec));
+        EXPECT_FALSE(std::filesystem::exists(userDir / "user_history.dat.decay", ec));
+
+        disp.onConnectionClosed(1);
+    }
+
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
 MOKZ_TEST_MAIN()

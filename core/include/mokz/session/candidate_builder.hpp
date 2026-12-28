@@ -523,11 +523,8 @@ public:
         const auto udSnap = runtime.userDict().snapshot();
         if (!runtime.enginesReady()) {
             for (const auto& prefix : searchPrefixes) {
-                for (const auto& dw : history.getDecayExact(prefix)) {
-                    pushCandidate(dw);
-                }
-                for (const auto& cw : history.getCommitExact(prefix)) {
-                    pushCandidate(cw);
+                for (const auto& hw : history.getExact(prefix)) {
+                    pushCandidate(hw);
                 }
                 if (udSnap) {
                     for (const auto& uw : udSnap->getExact(prefix)) {
@@ -613,11 +610,8 @@ public:
         //    手動ユーザー辞書の未確定読み前方一致 Recall は後尾に維持する。
         for (const auto& prefix : searchPrefixes) {
             if (!runtime.enginesReady()) {
-                for (const auto& dw : history.getDecayPrefix(prefix)) {
-                    pushCandidate(dw);
-                }
-                for (const auto& cw : history.getCommitPrefix(prefix)) {
-                    pushCandidate(cw);
+                for (const auto& hw : history.getPrefix(prefix)) {
+                    pushCandidate(hw);
                 }
             }
             if (udSnap) {
@@ -727,11 +721,8 @@ public:
         if (!runtime.enginesReady()) {
             const auto& history = runtime.history();
             const auto udSnap   = runtime.userDict().snapshot();
-            for (const auto& dw : history.getDecayExact(activeSeg.yomi)) {
-                pushCandidate(dw);
-            }
-            for (const auto& cw : history.getCommitExact(activeSeg.yomi)) {
-                pushCandidate(cw);
+            for (const auto& hw : history.getExact(activeSeg.yomi)) {
+                pushCandidate(hw);
             }
             if (udSnap) {
                 for (const auto& uw : udSnap->getExact(activeSeg.yomi)) {
@@ -740,11 +731,8 @@ public:
             }
 
             if (!suffixWord.empty() && stemYomi != activeSeg.yomi) {
-                for (const auto& dw : history.getDecayExact(stemYomi)) {
-                    pushCandidate(dw + suffixWord);
-                }
-                for (const auto& cw : history.getCommitExact(stemYomi)) {
-                    pushCandidate(cw + suffixWord);
+                for (const auto& hw : history.getExact(stemYomi)) {
+                    pushCandidate(hw + suffixWord);
                 }
                 if (udSnap) {
                     for (const auto& uw : udSnap->getExact(stemYomi)) {

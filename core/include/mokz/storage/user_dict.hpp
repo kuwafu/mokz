@@ -49,7 +49,7 @@ struct UserDictSnapshot {
 class UserDict {
 public:
     static constexpr size_t   kMaxFileBytes = kUserDictMaxFileBytes; // 2 MiB (共通上限)
-    static constexpr size_t   kMaxEntries   = 20000u;
+    static constexpr size_t   kMaxEntries   = kUserDictMaxEntries;   // 20000 件 (共通上限)
     static constexpr size_t   kMaxWarnings  = 64u;
     static constexpr uint16_t kDefaultPosId = 1851u; // 名詞,一般
     static constexpr int16_t  kDefaultCost  = 1500;

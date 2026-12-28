@@ -807,7 +807,7 @@ MOKZ_TEST(MsImeBetaBackSpaceFlatEditCrossesBoundaryAndKeepsKanji) {
         // Enter 確定しても漢字混じりバッファは学習履歴へ記録されない
         auto ent = sendChecked(specialKey(mokz::KeyCode::Enter));
         EXPECT_EQ(ent.committedText, std::string("最初の文じ"));
-        EXPECT_TRUE(rt.history().getCommitHistorySnapshot().empty());
+        EXPECT_TRUE(rt.history().getHistorySnapshot().empty());
 
         // B2 フラット編集から直接 Enter 確定しても学習データ非汚染
         session.reset();
@@ -816,7 +816,7 @@ MOKZ_TEST(MsImeBetaBackSpaceFlatEditCrossesBoundaryAndKeepsKanji) {
         (void)sendChecked(specialKey(mokz::KeyCode::BackSpace)); // "最初の文"
         auto flatEnt = sendChecked(specialKey(mokz::KeyCode::Enter));
         EXPECT_EQ(flatEnt.committedText, std::string("最初の文"));
-        EXPECT_TRUE(rt.history().getCommitHistorySnapshot().empty());
+        EXPECT_TRUE(rt.history().getHistorySnapshot().empty());
 
         // B2 フラット編集からの F7 も破綻せず遷移
         session.reset();
@@ -947,12 +947,12 @@ MOKZ_TEST(Phase3UserDictTsvLoaderAndViterbiIntegration) {
     // 4. learning = false 併用時も user_dict は有効、学習読込/書込のみ遮断
     rt.history().recordCommit("もくず", "学習語優先");
     rt.setLearningEnabled(false);
-    EXPECT_TRUE(rt.history().getCommitExact("もくず").empty());
+    EXPECT_TRUE(rt.history().getExact("もくず").empty());
     session.reset();
     for (char c : std::string("mokuzu")) (void)session.handleKeyEvent(asciiKey(c));
     auto comboConv = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
     EXPECT_EQ(joinPreedit(comboConv), std::string("Mokz"));
-    EXPECT_TRUE(rt.history().getCommitExact("もくず").empty());
+    EXPECT_TRUE(rt.history().getExact("もくず").empty());
 
     // 5. サイズ上限 (> 2 MiB) 防御
     {

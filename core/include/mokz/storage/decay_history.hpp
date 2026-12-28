@@ -6,26 +6,11 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
-
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#else
-#include <cerrno>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#endif
 
 namespace mokz {
 
@@ -73,15 +58,21 @@ public:
         return true;
     }
 
+    static uint32_t safeTickDiff(uint32_t currentTick, uint32_t lastTick) noexcept {
+        return (currentTick >= lastTick) ? (currentTick - lastTick) : 0u;
+    }
+
     void recordCommit(const std::string& yomi, const std::string& word) {
         if (!isLearnableWord(yomi, word)) {
             return;
         }
-        ++currentTick_;
+        if (currentTick_ < (std::numeric_limits<uint32_t>::max)()) {
+            ++currentTick_;
+        }
 
         for (auto& item : records_) {
             if (std::strcmp(item.yomi, yomi.c_str()) == 0 && std::strcmp(item.word, word.c_str()) == 0) {
-                const uint32_t diff   = currentTick_ - item.lastCommitTick;
+                const uint32_t diff   = safeTickDiff(currentTick_, item.lastCommitTick);
                 const uint32_t shifts = diff / DECAY_INTERVAL_TICKS;
                 if (shifts >= 16) item.score = 0;
                 else item.score = static_cast<uint16_t>(item.score >> shifts);
@@ -109,11 +100,11 @@ public:
         } else {
             auto minIt = std::min_element(records_.begin(), records_.end(),
                 [this](const HistoryRecord& a, const HistoryRecord& b) {
-                    const uint32_t diffA = currentTick_ - a.lastCommitTick;
+                    const uint32_t diffA = safeTickDiff(currentTick_, a.lastCommitTick);
                     const uint16_t scoreA = (diffA / DECAY_INTERVAL_TICKS >= 16)
                                                 ? uint16_t{0}
                                                 : static_cast<uint16_t>(a.score >> (diffA / DECAY_INTERVAL_TICKS));
-                    const uint32_t diffB = currentTick_ - b.lastCommitTick;
+                    const uint32_t diffB = safeTickDiff(currentTick_, b.lastCommitTick);
                     const uint16_t scoreB = (diffB / DECAY_INTERVAL_TICKS >= 16)
                                                 ? uint16_t{0}
                                                 : static_cast<uint16_t>(b.score >> (diffB / DECAY_INTERVAL_TICKS));
@@ -130,7 +121,7 @@ public:
         std::vector<std::pair<uint16_t, std::string>> matches;
         for (const auto& item : records_) {
             if (std::strcmp(item.yomi, yomi.c_str()) == 0) {
-                const uint32_t diff   = currentTick_ - item.lastCommitTick;
+                const uint32_t diff   = safeTickDiff(currentTick_, item.lastCommitTick);
                 const uint32_t shifts = diff / DECAY_INTERVAL_TICKS;
                 const uint16_t currentScore = (shifts >= 16)
                                                   ? uint16_t{0}
@@ -158,7 +149,7 @@ public:
             const size_t itemYomiLen = std::strlen(item.yomi);
             if (itemYomiLen > prefix.size() && itemYomiLen <= prefix.size() + 12 &&
                 std::strncmp(item.yomi, prefix.c_str(), prefix.size()) == 0) {
-                const uint32_t diff   = currentTick_ - item.lastCommitTick;
+                const uint32_t diff   = safeTickDiff(currentTick_, item.lastCommitTick);
                 const uint32_t shifts = diff / DECAY_INTERVAL_TICKS;
                 const uint16_t currentScore = (shifts >= 16)
                                                   ? uint16_t{0}
@@ -216,74 +207,24 @@ public:
         return UndoOutcome::NotFound;
     }
 
+    // 旧 user_history.dat.decay の初回移行向け read-only 読込（ディスク書き戻しは一切行わない）
     void load(const std::filesystem::path& path, bool* outCorrupt = nullptr) {
         if (outCorrupt) *outCorrupt = false;
         try {
-            constexpr size_t kHeaderBytes = sizeof(uint32_t) * 3u;
+            constexpr size_t kHeaderBytes  = sizeof(uint32_t) * 3u;
             constexpr size_t kMaxFileBytes = kHeaderBytes + MAX_CAPACITY * sizeof(HistoryRecord);
 
-            std::error_code ec;
-            const auto st = std::filesystem::symlink_status(path, ec);
-            if (ec || st.type() == std::filesystem::file_type::not_found) return;
-            if (std::filesystem::is_symlink(st) || !std::filesystem::is_regular_file(st)) return;
-
             std::string raw;
-#if defined(_WIN32)
-            HANDLE h = ::CreateFileW(
-                path.c_str(),
-                GENERIC_READ,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                nullptr,
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-                nullptr);
-            if (h == INVALID_HANDLE_VALUE) return;
-            BY_HANDLE_FILE_INFORMATION info{};
-            if (!::GetFileInformationByHandle(h, &info) ||
-                (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
-                ::CloseHandle(h);
+            bool exists = false;
+            const platform::BoundedReadStatus st = platform::readRegularFileBounded(
+                path, kMaxFileBytes, true, raw, exists, nullptr);
+            if (st == platform::BoundedReadStatus::TooLarge) {
+                if (outCorrupt) *outCorrupt = true;
                 return;
             }
-            char buf[4096];
-            while (true) {
-                DWORD readBytes = 0;
-                if (!::ReadFile(h, buf, static_cast<DWORD>(sizeof(buf)), &readBytes, nullptr)) {
-                    ::CloseHandle(h);
-                    return;
-                }
-                if (readBytes == 0) break;
-                if (raw.size() + static_cast<size_t>(readBytes) > kMaxFileBytes) {
-                    ::CloseHandle(h);
-                    return;
-                }
-                raw.append(buf, static_cast<size_t>(readBytes));
-            }
-            ::CloseHandle(h);
-#else
-            const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-            if (fd < 0) return;
-            struct stat fst {};
-            if (::fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode)) {
-                ::close(fd);
+            if (st != platform::BoundedReadStatus::Ok || !exists) {
                 return;
             }
-            char buf[4096];
-            while (true) {
-                const ssize_t n = ::read(fd, buf, sizeof(buf));
-                if (n < 0) {
-                    if (errno == EINTR) continue;
-                    ::close(fd);
-                    return;
-                }
-                if (n == 0) break;
-                if (raw.size() + static_cast<size_t>(n) > kMaxFileBytes) {
-                    ::close(fd);
-                    return;
-                }
-                raw.append(buf, static_cast<size_t>(n));
-            }
-            ::close(fd);
-#endif
             if (raw.size() < kHeaderBytes) {
                 if (outCorrupt) *outCorrupt = true;
                 return;
@@ -304,7 +245,10 @@ public:
             std::memcpy(&count, raw.data() + pos, sizeof(count));
             pos += sizeof(count);
 
-            if (count > MAX_CAPACITY) count = static_cast<uint32_t>(MAX_CAPACITY);
+            if (count > MAX_CAPACITY) {
+                if (outCorrupt) *outCorrupt = true;
+                return;
+            }
             const size_t expectedRecBytes = static_cast<size_t>(count) * sizeof(HistoryRecord);
             if (raw.size() - pos < expectedRecBytes) {
                 if (outCorrupt) *outCorrupt = true;
@@ -318,25 +262,20 @@ public:
 
             std::vector<HistoryRecord> parsed;
             parsed.reserve(count);
-            bool purged = false;
             for (auto& r : temp) {
                 r.yomi[sizeof(r.yomi) - 1] = '\0';
                 r.word[sizeof(r.word) - 1] = '\0';
                 if (isLearnableWord(r.yomi, r.word)) {
                     parsed.push_back(r);
-                } else {
-                    purged = true;
                 }
             }
             currentTick_ = loadedTick;
             records_.swap(parsed);
-            if (purged) {
-                save(path);
-            }
         } catch (...) {
         }
     }
 
+    // レガシー形式フィクスチャ生成用（ランタイム HistoryManager からは呼び出さない）
     void save(const std::filesystem::path& path) const {
         try {
             const uint32_t magic = FILE_MAGIC;

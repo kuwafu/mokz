@@ -167,7 +167,9 @@ bool RerankerEngine::initFromMemory(const void* data, size_t size) {
         return false;
     }
     if ((hdr.char_map_offset & (alignof(CharMapEntry) - 1u)) != 0u ||
+        (hdr.char_map_count > 0u && hdr.char_map_offset < sizeof(RerankerHeader)) ||
         (hdr.weights_offset & 63u) != 0u ||
+        hdr.weights_offset < sizeof(RerankerHeader) ||
         static_cast<size_t>(hdr.weights_offset) > size) {
         return false;
     }
@@ -186,6 +188,13 @@ bool RerankerEngine::initFromMemory(const void* data, size_t size) {
     if (!isPtrAligned(cm_ptr, alignof(CharMapEntry)) ||
         !isPtrAligned(base + hdr.weights_offset, alignof(float))) {
         return false;
+    }
+
+    // AUD-09: char_map の token_id 範囲および codepoint 厳密昇順を検証（二分探索前提保証）
+    const auto* char_map = reinterpret_cast<const CharMapEntry*>(cm_ptr);
+    for (uint32_t i = 0; i < hdr.char_map_count; ++i) {
+        if (char_map[i].token_id >= hdr.vocab_size) return false;
+        if (i > 0u && char_map[i].codepoint <= char_map[i - 1u].codepoint) return false;
     }
 
     size_t off = hdr.weights_offset;

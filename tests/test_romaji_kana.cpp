@@ -142,11 +142,11 @@ MOKZ_TEST(HistoryPersistenceAndMultithreadSafety) {
         hm.recordCommit("にほんご", "日本語");
         hm.recordCommit("にほん", "日本");
 
-        auto exact = hm.getDecayExact("にほん");
+        auto exact = hm.getExact("にほん");
         EXPECT_FALSE(exact.empty());
         EXPECT_EQ(exact[0], std::string("日本"));
 
-        auto pref = hm.getDecayPrefix("にほん");
+        auto pref = hm.getPrefix("にほん");
         EXPECT_FALSE(pref.empty());
         EXPECT_EQ(pref[0], std::string("日本語"));
         hm.save();
@@ -156,12 +156,12 @@ MOKZ_TEST(HistoryPersistenceAndMultithreadSafety) {
     {
         mokz::HistoryManager hm;
         hm.initFromDirectory(tmpDir);
-        auto exact = hm.getDecayExact("にほん");
+        auto exact = hm.getExact("にほん");
         EXPECT_FALSE(exact.empty());
         EXPECT_EQ(exact[0], std::string("日本"));
 
         hm.purgeWord("日本");
-        EXPECT_TRUE(hm.getDecayExact("にほん").empty());
+        EXPECT_TRUE(hm.getExact("にほん").empty());
     }
 
     // 複数スレッドからの同時読み書き（データ競合・クラッシュ無しを確認）
@@ -175,8 +175,8 @@ MOKZ_TEST(HistoryPersistenceAndMultithreadSafety) {
                     if (t % 2 == 0) {
                         hm.recordCommit("てすと", "テスト" + std::to_string(i % 5));
                     } else {
-                        auto v = hm.getDecayExact("てすと");
-                        auto s = hm.getCommitHistorySnapshot();
+                        auto v = hm.getExact("てすと");
+                        auto s = hm.getHistorySnapshot();
                         (void)v;
                         (void)s;
                     }
@@ -184,7 +184,7 @@ MOKZ_TEST(HistoryPersistenceAndMultithreadSafety) {
             });
         }
         for (auto& th : threads) th.join();
-        EXPECT_FALSE(hm.getDecayExact("てすと").empty());
+        EXPECT_FALSE(hm.getExact("てすと").empty());
     }
 
     std::filesystem::remove_all(tmpDir, ec);
@@ -206,9 +206,11 @@ MOKZ_TEST(P6HistoryBoundsPerfAndPerPathFileLock) {
         ofs.write(b.data(), static_cast<std::streamsize>(lb));
     };
 
-    // 1. 過大バイナリ文字列長 (> MAX_BINARY_STRING_BYTES) を安全に拒否して正常レコードのみ保持
+    // 1. レガシー .dat 初回移行時: 過大バイナリ文字列長 (> MAX_BINARY_STRING_BYTES) を安全に拒否して正常レコードのみ保持
     {
-        const auto histFile = tmpDir / "user_history.dat";
+        const auto subDir = tmpDir / "p6_oversize";
+        std::filesystem::create_directories(subDir, ec);
+        const auto histFile = subDir / "user_history.dat";
         {
             std::ofstream ofs(histFile, std::ios::binary | std::ios::trunc);
             writeRec(ofs, 1, "にほん", "日本");
@@ -218,15 +220,17 @@ MOKZ_TEST(P6HistoryBoundsPerfAndPerPathFileLock) {
             ofs.write(reinterpret_cast<const char*>(&hugeLen), sizeof(hugeLen));
         }
         mokz::HistoryManager hm;
-        hm.initFromDirectory(tmpDir);
-        const auto exact = hm.getCommitExact("にほん");
+        hm.initFromDirectory(subDir);
+        const auto exact = hm.getExact("にほん");
         EXPECT_EQ(exact.size(), size_t{1});
         EXPECT_EQ(exact[0], std::string("日本"));
     }
 
-    // 2. 大量レコード O(N) ロード + MAX_LOAD_HISTORY_SIZE 上限強制 + 廃止済み type == 2 の安全な読み飛ばし
+    // 2. レガシー .dat 初回移行時: 大量レコード O(N) ロード + MAX_LOAD_HISTORY_SIZE 上限強制 + 廃止済み type == 2 読み飛ばし
     {
-        const auto histFile = tmpDir / "user_history.dat";
+        const auto subDir = tmpDir / "p6_legacy_cap";
+        std::filesystem::create_directories(subDir, ec);
+        const auto histFile = subDir / "user_history.dat";
         {
             std::ofstream ofs(histFile, std::ios::binary | std::ios::trunc);
             writeRec(ofs, 2, "legacy_prev", "legacy_next");
@@ -239,8 +243,8 @@ MOKZ_TEST(P6HistoryBoundsPerfAndPerPathFileLock) {
             writeRec(ofs, 1, "あと", "後続");
         }
         mokz::HistoryManager hm;
-        hm.initFromDirectory(tmpDir);
-        const auto snap = hm.getCommitHistorySnapshot();
+        hm.initFromDirectory(subDir);
+        const auto snap = hm.getHistorySnapshot();
         EXPECT_EQ(snap.size(), mokz::HistoryManager::MAX_LOAD_HISTORY_SIZE);
         EXPECT_EQ(snap[0].first, std::string("あと"));
         EXPECT_EQ(snap[0].second, std::string("後続"));
@@ -248,7 +252,7 @@ MOKZ_TEST(P6HistoryBoundsPerfAndPerPathFileLock) {
         EXPECT_EQ(snap[1].second, std::string("W2999"));
     }
 
-    // 3. ScopedFileLock のパス別再入管理 & POSIX 0700/0600 パーミッション検証
+    // 3. ScopedFileLock のパス別再入管理 & POSIX 0700/0600 パーミッション検証 (history.bin 一本化確認)
     {
         const auto dirA  = tmpDir / "lock_a";
         const auto dirB  = tmpDir / "lock_b";
@@ -265,17 +269,21 @@ MOKZ_TEST(P6HistoryBoundsPerfAndPerPathFileLock) {
             EXPECT_TRUE(independentB.isLocked());
         }
 
-        // 履歴書込み後の POSIX パーミッション確認 (dir=0700, file=0600)
+        // 履歴書込み後の POSIX パーミッション確認 (dir=0700, history.bin/lock=0600, 旧 .dat/.decay 非生成)
         mokz::HistoryManager hm;
         hm.initFromDirectory(dirA);
         hm.recordCommit("てすと", "テスト");
         hm.save();
 
+        EXPECT_TRUE(std::filesystem::exists(dirA / "history.bin", ec));
+        EXPECT_FALSE(std::filesystem::exists(dirA / "user_history.dat", ec));
+        EXPECT_FALSE(std::filesystem::exists(dirA / "user_history.dat.decay", ec));
+
 #if !defined(_WIN32)
         struct stat st {};
         EXPECT_EQ(::stat(dirA.c_str(), &st), 0);
         EXPECT_EQ(st.st_mode & 0777, mode_t{0700});
-        for (const char* name : {"user_history.dat", "user_history.dat.decay", "user_history.lock"}) {
+        for (const char* name : {"history.bin", "user_history.lock"}) {
             const auto fpath = dirA / name;
             EXPECT_EQ(::stat(fpath.c_str(), &st), 0);
             EXPECT_EQ(st.st_mode & 0777, mode_t{0600});

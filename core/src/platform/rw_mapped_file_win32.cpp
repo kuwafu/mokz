@@ -27,11 +27,13 @@ RwMappedFile::RwMappedFile(RwMappedFile&& other) noexcept
     : fileHandle_(other.fileHandle_),
       mappingHandle_(other.mappingHandle_),
       data_(other.data_),
-      size_(other.size_) {
+      size_(other.size_),
+      identity_(other.identity_) {
     other.fileHandle_    = nullptr;
     other.mappingHandle_ = nullptr;
     other.data_          = nullptr;
     other.size_          = 0u;
+    other.identity_      = {};
 }
 
 RwMappedFile& RwMappedFile::operator=(RwMappedFile&& other) noexcept {
@@ -41,10 +43,12 @@ RwMappedFile& RwMappedFile::operator=(RwMappedFile&& other) noexcept {
         mappingHandle_       = other.mappingHandle_;
         data_                = other.data_;
         size_                = other.size_;
+        identity_            = other.identity_;
         other.fileHandle_    = nullptr;
         other.mappingHandle_ = nullptr;
         other.data_          = nullptr;
         other.size_          = 0u;
+        other.identity_      = {};
     }
     return *this;
 }
@@ -123,8 +127,43 @@ bool RwMappedFile::openOrCreateFixed(const std::filesystem::path& path,
     mappingHandle_ = mh;
     data_          = static_cast<uint8_t*>(mapped);
     size_          = fixedSizeBytes;
+    identity_      = FileIdentity{
+        true,
+        static_cast<uint64_t>(info.dwVolumeSerialNumber),
+        (static_cast<uint64_t>(info.nFileIndexHigh) << 32u) |
+            static_cast<uint64_t>(info.nFileIndexLow),
+    };
     outCreated     = created;
     return true;
+}
+
+RwMappedFile::FileIdentity RwMappedFile::probeFileIdentity(const std::filesystem::path& path) noexcept {
+    if (path.empty()) {
+        return {};
+    }
+    HANDLE h = ::CreateFileW(
+        path.c_str(),
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return {};
+    }
+    BY_HANDLE_FILE_INFORMATION info{};
+    const BOOL ok = ::GetFileInformationByHandle(h, &info);
+    ::CloseHandle(h);
+    if (!ok || (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+        return {};
+    }
+    return FileIdentity{
+        true,
+        static_cast<uint64_t>(info.dwVolumeSerialNumber),
+        (static_cast<uint64_t>(info.nFileIndexHigh) << 32u) |
+            static_cast<uint64_t>(info.nFileIndexLow),
+    };
 }
 
 bool RwMappedFile::flush(bool sync) noexcept {
@@ -146,8 +185,9 @@ void RwMappedFile::close() noexcept {
     }
     closeWinHandle(mappingHandle_);
     closeWinHandle(fileHandle_);
-    data_ = nullptr;
-    size_ = 0u;
+    data_     = nullptr;
+    size_     = 0u;
+    identity_ = {};
 }
 
 } // namespace mokz::platform

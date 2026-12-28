@@ -23,21 +23,24 @@ void closeFdNoexcept(int fd) noexcept {
 } // namespace
 
 RwMappedFile::RwMappedFile(RwMappedFile&& other) noexcept
-    : fd_(other.fd_), data_(other.data_), size_(other.size_) {
-    other.fd_   = -1;
-    other.data_ = nullptr;
-    other.size_ = 0u;
+    : fd_(other.fd_), data_(other.data_), size_(other.size_), identity_(other.identity_) {
+    other.fd_       = -1;
+    other.data_     = nullptr;
+    other.size_     = 0u;
+    other.identity_ = {};
 }
 
 RwMappedFile& RwMappedFile::operator=(RwMappedFile&& other) noexcept {
     if (this != &other) {
         close();
-        fd_         = other.fd_;
-        data_       = other.data_;
-        size_       = other.size_;
-        other.fd_   = -1;
-        other.data_ = nullptr;
-        other.size_ = 0u;
+        fd_             = other.fd_;
+        data_           = other.data_;
+        size_           = other.size_;
+        identity_       = other.identity_;
+        other.fd_       = -1;
+        other.data_     = nullptr;
+        other.size_     = 0u;
+        other.identity_ = {};
     }
     return *this;
 }
@@ -93,6 +96,10 @@ bool RwMappedFile::openOrCreateFixed(const std::filesystem::path& path,
             }
         }
 #endif
+        if (::fchmod(fd, kPrivateFileMode) != 0) {
+            closeFdNoexcept(fd);
+            return false;
+        }
         created = true;
     } else if (st.st_size != targetSize) {
         closeFdNoexcept(fd);
@@ -108,8 +115,28 @@ bool RwMappedFile::openOrCreateFixed(const std::filesystem::path& path,
     fd_        = fd;
     data_      = static_cast<uint8_t*>(mapped);
     size_      = fixedSizeBytes;
+    identity_  = FileIdentity{
+        true,
+        static_cast<uint64_t>(st.st_dev),
+        static_cast<uint64_t>(st.st_ino),
+    };
     outCreated = created;
     return true;
+}
+
+RwMappedFile::FileIdentity RwMappedFile::probeFileIdentity(const std::filesystem::path& path) noexcept {
+    if (path.empty()) {
+        return {};
+    }
+    struct stat st {};
+    if (::lstat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        return {};
+    }
+    return FileIdentity{
+        true,
+        static_cast<uint64_t>(st.st_dev),
+        static_cast<uint64_t>(st.st_ino),
+    };
 }
 
 bool RwMappedFile::flush(bool sync) noexcept {
@@ -125,9 +152,10 @@ void RwMappedFile::close() noexcept {
         ::munmap(data_, size_);
     }
     closeFdNoexcept(fd_);
-    fd_   = -1;
-    data_ = nullptr;
-    size_ = 0u;
+    fd_       = -1;
+    data_     = nullptr;
+    size_     = 0u;
+    identity_ = {};
 }
 
 } // namespace mokz::platform
