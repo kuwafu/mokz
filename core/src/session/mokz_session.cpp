@@ -219,6 +219,9 @@ bool MokzSession::isGridColumnNavigationActive() const noexcept {
 
 bool MokzSession::expandSingleKanjiCandidates() {
     if (currentSegments_.empty()) return false;
+    // AUD-05: 別区切り候補を通過した直後に単漢字展開を実行しても、
+    // 元のフォーカス文節の読み・境界・後続文節の選択状態を保持して単漢字一覧を構築する。
+    (void)restoreGammaBackup(/*clearBackup=*/false);
     std::vector<CandidateEntry> expanded;
     const DualBufferView dualView = dualBufferView();
     CandidateBuilder::buildSingleKanjiCandidates(
@@ -238,19 +241,27 @@ bool MokzSession::expandSingleKanjiCandidates() {
     return true;
 }
 
-std::string_view MokzSession::buildForcedKanaForRangeFixed(int startChar, int endChar) const noexcept {
+std::string_view MokzSession::buildForcedKanaForRangeFixed(int startChar,
+                                                           int endChar,
+                                                           bool* outTruncated) const noexcept {
+    if (outTruncated != nullptr) *outTruncated = false;
     auto& scratch = workspace_.fallback();
     const int totalChars = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
     const int s = std::clamp(startChar, 0, totalChars);
     const int e = std::clamp(endChar, s, totalChars);
     if (s >= e) return {};
 
-    size_t outLen = 0;
-    auto appendBytes = [&](std::string_view sv) noexcept {
-        if (sv.empty() || outLen >= FallbackScratch::kBufCap) return;
-        const size_t n = std::min(sv.size(), FallbackScratch::kBufCap - outLen);
-        std::memcpy(scratch.kanaBuf + outLen, sv.data(), n);
-        outLen += n;
+    size_t outLen    = 0;
+    bool   truncated = false;
+    auto appendBytes = [&](std::string_view sv) noexcept -> bool {
+        if (sv.empty()) return true;
+        if (sv.size() > FallbackScratch::kBufCap - outLen) {
+            truncated = true;
+            return false;
+        }
+        std::memcpy(scratch.kanaBuf + outLen, sv.data(), sv.size());
+        outLen += sv.size();
+        return true;
     };
 
     const DualBufferView dualView = dualBufferView();
@@ -267,8 +278,13 @@ std::string_view MokzSession::buildForcedKanaForRangeFixed(int startChar, int en
             const std::string_view rawSlice = dualView.rawSliceForKanaRange(
                 static_cast<size_t>(s), static_cast<size_t>(e));
             if (!rawSlice.empty() && KanaUtils::hasAsciiAlpha(rawSlice)) {
+                bool convTrunc = false;
                 const size_t len = RomajiConverter::convertAsciiToKanaFixed(
-                    rawSlice, scratch.kanaBuf, FallbackScratch::kBufCap);
+                    rawSlice, scratch.kanaBuf, FallbackScratch::kBufCap, &convTrunc);
+                if (convTrunc) {
+                    if (outTruncated != nullptr) *outTruncated = true;
+                    return {};
+                }
                 if (len > 0) {
                     return std::string_view(scratch.kanaBuf, len);
                 }
@@ -276,12 +292,14 @@ std::string_view MokzSession::buildForcedKanaForRangeFixed(int startChar, int en
         } else {
             // 直接挿入された非 ASCII 文字と生 ASCII 区間が混在している場合は区間ごとにかな化
             int i = s;
-            while (i < e && outLen < FallbackScratch::kBufCap) {
+            while (i < e && !truncated) {
                 const auto& m = dualView.metaAt(static_cast<size_t>(i));
                 if (m.raw_end <= m.raw_start) {
                     const size_t b0 = KanaUtils::charIndexToByteOffset(currentPreedit_, i);
                     const size_t b1 = KanaUtils::charIndexToByteOffset(currentPreedit_, i + 1);
-                    appendBytes(std::string_view(currentPreedit_.data() + b0, b1 - b0));
+                    if (!appendBytes(std::string_view(currentPreedit_.data() + b0, b1 - b0))) {
+                        break;
+                    }
                     ++i;
                 } else {
                     int j = i + 1;
@@ -293,16 +311,27 @@ std::string_view MokzSession::buildForcedKanaForRangeFixed(int startChar, int en
                     const std::string_view rawRun = dualView.rawSliceForKanaRange(
                         static_cast<size_t>(i), static_cast<size_t>(j));
                     if (!rawRun.empty() && KanaUtils::hasAsciiAlpha(rawRun)) {
+                        bool runTrunc = false;
                         const size_t written = RomajiConverter::convertAsciiToKanaFixed(
-                            rawRun, scratch.kanaBuf + outLen, FallbackScratch::kBufCap - outLen);
+                            rawRun, scratch.kanaBuf + outLen, FallbackScratch::kBufCap - outLen, &runTrunc);
+                        if (runTrunc) {
+                            truncated = true;
+                            break;
+                        }
                         outLen += written;
                     } else {
                         const size_t b0 = KanaUtils::charIndexToByteOffset(currentPreedit_, i);
                         const size_t b1 = KanaUtils::charIndexToByteOffset(currentPreedit_, j);
-                        appendBytes(std::string_view(currentPreedit_.data() + b0, b1 - b0));
+                        if (!appendBytes(std::string_view(currentPreedit_.data() + b0, b1 - b0))) {
+                            break;
+                        }
                     }
                     i = j;
                 }
+            }
+            if (truncated) {
+                if (outTruncated != nullptr) *outTruncated = true;
+                return {};
             }
             if (outLen > 0) {
                 return std::string_view(scratch.kanaBuf, outLen);
@@ -314,13 +343,21 @@ std::string_view MokzSession::buildForcedKanaForRangeFixed(int startChar, int en
     const size_t bEnd   = KanaUtils::charIndexToByteOffset(currentPreedit_, e);
     const std::string_view preSlice(currentPreedit_.data() + bStart, bEnd - bStart);
     if (KanaUtils::hasAsciiAlpha(preSlice)) {
+        bool convTrunc = false;
         const size_t len = RomajiConverter::convertAsciiToKanaFixed(
-            preSlice, scratch.kanaBuf, FallbackScratch::kBufCap);
+            preSlice, scratch.kanaBuf, FallbackScratch::kBufCap, &convTrunc);
+        if (convTrunc) {
+            if (outTruncated != nullptr) *outTruncated = true;
+            return {};
+        }
         if (len > 0) {
             return std::string_view(scratch.kanaBuf, len);
         }
     }
-    appendBytes(preSlice);
+    if (!appendBytes(preSlice)) {
+        if (outTruncated != nullptr) *outTruncated = true;
+        return {};
+    }
     return std::string_view(scratch.kanaBuf, outLen);
 }
 
@@ -329,6 +366,9 @@ bool MokzSession::reconvertFocusedSegmentAsJapanese() {
         currentSegments_.empty()) {
         return false;
     }
+    if (state_ == SessionState::GAMMA) {
+        (void)restoreGammaBackup(/*clearBackup=*/false);
+    }
     focusedSegmentIndex_ = std::clamp(
         focusedSegmentIndex_, 0, static_cast<int>(currentSegments_.size()) - 1);
 
@@ -336,8 +376,10 @@ bool MokzSession::reconvertFocusedSegmentAsJapanese() {
     const int segStart = currentSegments_[static_cast<size_t>(segIdx)].startChar;
     int       segEnd   = currentSegments_[static_cast<size_t>(segIdx)].endChar;
 
-    const std::string_view forcedView = buildForcedKanaForRangeFixed(segStart, segEnd);
-    if (forcedView.empty()) {
+    bool forcedTruncated = false;
+    const std::string_view forcedView =
+        buildForcedKanaForRangeFixed(segStart, segEnd, &forcedTruncated);
+    if (forcedTruncated || forcedView.empty()) {
         return false;
     }
     const std::string forcedKana(forcedView);
@@ -354,36 +396,37 @@ bool MokzSession::reconvertFocusedSegmentAsJapanese() {
         const size_t oldBytes = bEnd - bStart;
         const int    oldChars = clampedEnd - clampedStart;
         const int    newChars = static_cast<int>(KanaUtils::countUtf8Chars(forcedKana));
-        if (canReplacePreeditRange(currentPreedit_,
-                                   oldBytes,
-                                   static_cast<size_t>(oldChars),
-                                   forcedKana.size(),
-                                   static_cast<size_t>(newChars))) {
-            std::string origRaw(dualBuffer_.rawSliceForKanaRange(
-                static_cast<size_t>(clampedStart), static_cast<size_t>(clampedEnd)));
-            if (origRaw.empty()) {
-                origRaw.assign(oldSlice.data(), oldSlice.size());
-            }
-            auto units = DualInputBuffer::convertAsciiToUnits(origRaw);
-            std::string rebuilt;
-            for (const auto& u : units) rebuilt += u.kana;
-            if (rebuilt != forcedKana) {
-                units.clear();
-                units.push_back({forcedKana, origRaw, false});
-            }
-            dualBuffer_.replaceCharRange(clampedStart, clampedEnd, units);
-            currentPreedit_.replace(bStart, oldBytes, forcedKana);
-
-            const int deltaChars = newChars - oldChars;
-            segEnd = clampedStart + newChars;
-            if (deltaChars != 0) {
-                for (size_t i = static_cast<size_t>(segIdx) + 1; i < currentSegments_.size(); ++i) {
-                    currentSegments_[i].startChar += deltaChars;
-                    currentSegments_[i].endChar   += deltaChars;
-                }
-            }
-            charPos_ = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
+        if (!canReplacePreeditRange(currentPreedit_,
+                                    oldBytes,
+                                    static_cast<size_t>(oldChars),
+                                    forcedKana.size(),
+                                    static_cast<size_t>(newChars))) {
+            return false;
         }
+        std::string origRaw(dualBuffer_.rawSliceForKanaRange(
+            static_cast<size_t>(clampedStart), static_cast<size_t>(clampedEnd)));
+        if (origRaw.empty()) {
+            origRaw.assign(oldSlice.data(), oldSlice.size());
+        }
+        auto units = DualInputBuffer::convertAsciiToUnits(origRaw);
+        std::string rebuilt;
+        for (const auto& u : units) rebuilt += u.kana;
+        if (rebuilt != forcedKana) {
+            units.clear();
+            units.push_back({forcedKana, origRaw, false});
+        }
+        dualBuffer_.replaceCharRange(clampedStart, clampedEnd, units);
+        currentPreedit_.replace(bStart, oldBytes, forcedKana);
+
+        const int deltaChars = newChars - oldChars;
+        segEnd = clampedStart + newChars;
+        if (deltaChars != 0) {
+            for (size_t i = static_cast<size_t>(segIdx) + 1; i < currentSegments_.size(); ++i) {
+                currentSegments_[i].startChar += deltaChars;
+                currentSegments_[i].endChar   += deltaChars;
+            }
+        }
+        charPos_ = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
     }
 
     // 英語ノード注入を完全抑止して MARISA-Trie + KenLM のみで再変換（文節切り直し含む）
@@ -431,6 +474,8 @@ bool MokzSession::reconvertFocusedSegmentAsJapanese() {
     if (!inGamma || currentCandidates_.empty()) {
         clearGammaTransientState();
         state_ = SessionState::BETA;
+    } else {
+        saveGammaBackup();
     }
     return true;
 }
@@ -978,15 +1023,19 @@ void MokzSession::clearGammaBackup() {
     gammaBackupSegments_.clear();
 }
 
-bool MokzSession::restoreGammaBackup() {
+bool MokzSession::restoreGammaBackup(bool clearBackup) {
     if (!hasGammaBackup_ || gammaBackupSegments_.empty()) {
-        clearGammaBackup();
+        if (clearBackup) {
+            clearGammaBackup();
+        }
         return false;
     }
     currentSegments_     = gammaBackupSegments_;
     focusedSegmentIndex_ = std::clamp(
         gammaBackupFocusedIndex_, 0, static_cast<int>(currentSegments_.size()) - 1);
-    clearGammaBackup();
+    if (clearBackup) {
+        clearGammaBackup();
+    }
     return true;
 }
 
@@ -996,11 +1045,33 @@ void MokzSession::applySelectedCandidateToFocused() {
         selectedIndex_ >= static_cast<int>(currentCandidates_.size())) {
         return;
     }
-    if (isActionTriggerIndex(selectedIndex_)) return;
+    if (isActionTriggerIndex(selectedIndex_)) {
+        // AUD-05: 別区切り候補を通過した後に「単漢字...」等のアクション項目へ移動した場合、
+        // 別区切りプレビューによる文節境界の書き換えをバックアップから元へ戻す。
+        (void)restoreGammaBackup(/*clearBackup=*/false);
+        return;
+    }
 
     focusedSegmentIndex_ = std::clamp(
         focusedSegmentIndex_, 0, static_cast<int>(currentSegments_.size()) - 1);
     const auto& chosen = currentCandidates_[static_cast<size_t>(selectedIndex_)];
+
+    if (hasGammaBackup_ && !gammaBackupSegments_.empty()) {
+        const int backupFocus = std::clamp(
+            gammaBackupFocusedIndex_, 0, static_cast<int>(gammaBackupSegments_.size()) - 1);
+        const auto& backupSeg = gammaBackupSegments_[static_cast<size_t>(backupFocus)];
+        const int origCharLen = backupSeg.endChar - backupSeg.startChar;
+        (void)restoreGammaBackup(/*clearBackup=*/false);
+        if (chosen.charLength <= 0 || chosen.charLength == origCharLen) {
+            // AUD-05: 元文節長の通常候補へ復帰した時はバックアップから元境界・stemYomi/suffixWord・
+            // 後続文節の選択状態を復元し、フォーカス文節の表示語のみ更新する。
+            auto& seg          = currentSegments_[static_cast<size_t>(focusedSegmentIndex_)];
+            seg.word           = chosen.text;
+            seg.candidateIndex = selectedIndex_;
+            return;
+        }
+    }
+
     if (chosen.charLength > 0) {
         resegmentFromFocused(chosen.charLength, chosen.text);
     } else {
@@ -1050,9 +1121,7 @@ void MokzSession::moveGammaCandidateByColumnOrPage(bool moveRight) {
         const int cur   = std::clamp(selectedIndex_, 0, count - 1);
         const int delta = moveRight ? capabilities_.pageSize : -capabilities_.pageSize;
         selectedIndex_  = std::clamp(cur + delta, 0, count - 1);
-        if (!isActionTriggerIndex(selectedIndex_)) {
-            applySelectedCandidateToFocused();
-        }
+        applySelectedCandidateToFocused();
         state_ = SessionState::GAMMA;
         latchGammaGridIfExpanded();
     } else {
@@ -1092,9 +1161,7 @@ bool MokzSession::tryMoveGammaGridColumn(bool moveRight) {
         selectedIndex_ = std::max(sel - rowsPerCol, gridStart);
     }
 
-    if (!isActionTriggerIndex(selectedIndex_)) {
-        applySelectedCandidateToFocused();
-    }
+    applySelectedCandidateToFocused();
     if (!currentCandidates_.empty()) {
         state_ = SessionState::GAMMA;
         latchGammaGridIfExpanded();
@@ -1830,8 +1897,7 @@ void MokzSession::closeGammaPopupToBeta(int segmentDelta) {
         focusedSegmentIndex_, 0, static_cast<int>(currentSegments_.size()) - 1);
     if (state_ == SessionState::GAMMA &&
         selectedIndex_ >= 0 &&
-        selectedIndex_ < static_cast<int>(currentCandidates_.size()) &&
-        !isActionTriggerIndex(selectedIndex_)) {
+        selectedIndex_ < static_cast<int>(currentCandidates_.size())) {
         applySelectedCandidateToFocused();
     }
 
@@ -1860,8 +1926,7 @@ void MokzSession::moveSegmentFocusFromStage2(int segmentDelta) {
             return;
         }
         if (selectedIndex_ >= 0 &&
-            selectedIndex_ < static_cast<int>(currentCandidates_.size()) &&
-            !isActionTriggerIndex(selectedIndex_)) {
+            selectedIndex_ < static_cast<int>(currentCandidates_.size())) {
             applySelectedCandidateToFocused();
         }
         clearGammaTransientState();
@@ -1884,8 +1949,7 @@ void MokzSession::moveSegmentFocusTo(int targetIndex) {
         targetIndex, 0, static_cast<int>(currentSegments_.size()) - 1);
     if (state_ == SessionState::GAMMA) {
         if (selectedIndex_ >= 0 &&
-            selectedIndex_ < static_cast<int>(currentCandidates_.size()) &&
-            !isActionTriggerIndex(selectedIndex_)) {
+            selectedIndex_ < static_cast<int>(currentCandidates_.size())) {
             applySelectedCandidateToFocused();
         }
         clearGammaTransientState();
@@ -1905,8 +1969,7 @@ std::string MokzSession::commitOnlyFirstSegment() {
 
     if (state_ == SessionState::GAMMA &&
         selectedIndex_ >= 0 &&
-        selectedIndex_ < static_cast<int>(currentCandidates_.size()) &&
-        !isActionTriggerIndex(selectedIndex_)) {
+        selectedIndex_ < static_cast<int>(currentCandidates_.size())) {
         applySelectedCandidateToFocused();
     }
 
@@ -2813,19 +2876,25 @@ SessionOutput MokzSession::handleFnKey(FnKey fnKey) {
                 auto& scratch = workspace_.fallback();
                 std::string base = srcText;
                 if (isKanaFn && KanaUtils::hasAsciiAlpha(srcText)) {
+                    bool convTrunc = false;
                     const size_t n = RomajiConverter::convertAsciiToKanaFixed(
-                        srcText, scratch.kanaBuf, FallbackScratch::kBufCap);
+                        srcText, scratch.kanaBuf, FallbackScratch::kBufCap, &convTrunc);
+                    if (convTrunc) return srcText;
                     if (n > 0) base.assign(scratch.kanaBuf, n);
                 }
                 if (fnKey == FnKey::F6) return base;
                 if (fnKey == FnKey::F7) {
+                    bool convTrunc = false;
                     const size_t n = KanaUtils::toFullWidthKatakanaFixed(
-                        base, scratch.kataBuf, FallbackScratch::kBufCap);
+                        base, scratch.kataBuf, FallbackScratch::kBufCap, &convTrunc);
+                    if (convTrunc) return srcText;
                     return std::string(scratch.kataBuf, n);
                 }
                 if (fnKey == FnKey::F8) {
+                    bool convTrunc = false;
                     const size_t n = KanaUtils::toHalfWidthKanaFixed(
-                        base, scratch.halfKataBuf, FallbackScratch::kBufCap);
+                        base, scratch.halfKataBuf, FallbackScratch::kBufCap, &convTrunc);
+                    if (convTrunc) return srcText;
                     return std::string(scratch.halfKataBuf, n);
                 }
                 return KanaUtils::applyFnConversion(base, srcRaw, fnKey);
@@ -2888,19 +2957,24 @@ SessionOutput MokzSession::handleFnKey(FnKey fnKey) {
 
     auto applyKanaFnFixed = [&](std::string_view baseKana,
                                 const std::string& rawAscii,
-                                FnKey key) -> std::string {
+                                FnKey key,
+                                std::string_view originalFallback,
+                                bool& outTruncated) -> std::string {
+        outTruncated = false;
         auto& scratch = workspace_.fallback();
         if (key == FnKey::F6) {
             return std::string(baseKana);
         }
         if (key == FnKey::F7) {
             const size_t n = KanaUtils::toFullWidthKatakanaFixed(
-                baseKana, scratch.kataBuf, FallbackScratch::kBufCap);
+                baseKana, scratch.kataBuf, FallbackScratch::kBufCap, &outTruncated);
+            if (outTruncated) return std::string(originalFallback);
             return std::string(scratch.kataBuf, n);
         }
         if (key == FnKey::F8) {
             const size_t n = KanaUtils::toHalfWidthKanaFixed(
-                baseKana, scratch.halfKataBuf, FallbackScratch::kBufCap);
+                baseKana, scratch.halfKataBuf, FallbackScratch::kBufCap, &outTruncated);
+            if (outTruncated) return std::string(originalFallback);
             return std::string(scratch.halfKataBuf, n);
         }
         return KanaUtils::applyFnConversion(std::string(baseKana), rawAscii, key);
@@ -2910,15 +2984,25 @@ SessionOutput MokzSession::handleFnKey(FnKey fnKey) {
 
     if (state_ == SessionState::ALPHA || state_ == SessionState::ETA || currentSegments_.empty()) {
         const int totalChars = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
+        bool forcedTruncated = false;
+        const bool needForced =
+            isKanaFn && (KanaUtils::hasAsciiAlpha(currentPreedit_) ||
+                         KanaUtils::hasAsciiAlpha(dualBuffer_.rawAscii()));
         const std::string_view baseKana =
-            (isKanaFn && (KanaUtils::hasAsciiAlpha(currentPreedit_) ||
-                          KanaUtils::hasAsciiAlpha(dualBuffer_.rawAscii())))
-                ? buildForcedKanaForRangeFixed(0, totalChars)
+            needForced
+                ? buildForcedKanaForRangeFixed(0, totalChars, &forcedTruncated)
                 : std::string_view(currentPreedit_);
         const std::string rawForFull =
             !dualBuffer_.rawAscii().empty() ? dualBuffer_.rawAscii() : rawInput_;
-        const std::string converted = applyKanaFnFixed(baseKana, rawForFull, fnKey);
-        const std::string segYomi   = isKanaFn ? std::string(baseKana) : currentPreedit_;
+        bool convTruncated = false;
+        const std::string converted =
+            forcedTruncated
+                ? currentPreedit_
+                : applyKanaFnFixed(baseKana, rawForFull, fnKey, currentPreedit_, convTruncated);
+        const std::string segYomi =
+            (isKanaFn && !forcedTruncated && !convTruncated)
+                ? std::string(baseKana)
+                : currentPreedit_;
 
         currentSegments_.clear();
         currentSegments_.push_back({0, totalChars, converted, segYomi, segYomi, "", 0, false});
@@ -2945,22 +3029,30 @@ SessionOutput MokzSession::handleFnKey(FnKey fnKey) {
                         : KanaUtils::kanaToRomaji(seg.yomi);
     }
 
-    // Issue #20: F6/F7/F8 は英語判定文節に対しても生 ASCII からローマ字→かな変換を貫通実行する
+    // Issue #20 / AUD-03: F6/F7/F8 は英語判定文節に対しても生 ASCII からローマ字→かな変換を貫通実行する。
+    // 万一スクラッチ容量超過が起きた場合は末尾切り捨てを行わず元の seg.word / seg.yomi を保持する。
     const bool needForcedKana =
         isKanaFn && (seg.isEnglishNode ||
                      KanaUtils::hasAsciiAlpha(seg.yomi) ||
                      KanaUtils::hasAsciiAlpha(seg.word));
+    bool forcedTruncated = false;
     const std::string_view baseKana =
         needForcedKana
-            ? buildForcedKanaForRangeFixed(seg.startChar, seg.endChar)
+            ? buildForcedKanaForRangeFixed(seg.startChar, seg.endChar, &forcedTruncated)
             : std::string_view(seg.yomi);
-    const std::string converted = applyKanaFnFixed(baseKana, rawForSeg, fnKey);
-    seg.word = converted;
-    if (isKanaFn) {
-        seg.isEnglishNode = false;
-        if (KanaUtils::hasAsciiAlpha(seg.yomi) && !baseKana.empty()) {
-            seg.yomi     = std::string(baseKana);
-            seg.stemYomi = seg.yomi;
+    bool convTruncated = false;
+    if (!forcedTruncated && !(needForcedKana && baseKana.empty())) {
+        const std::string converted =
+            applyKanaFnFixed(baseKana, rawForSeg, fnKey, seg.word, convTruncated);
+        if (!convTruncated) {
+            seg.word = converted;
+            if (isKanaFn) {
+                seg.isEnglishNode = false;
+                if (KanaUtils::hasAsciiAlpha(seg.yomi) && !baseKana.empty()) {
+                    seg.yomi     = std::string(baseKana);
+                    seg.stemYomi = seg.yomi;
+                }
+            }
         }
     }
     // F6〜F10 は Table A / B 共通で ConvertTo* -> β（γ の候補窓・単漢字展開・バックアップを完全解除）
@@ -3494,6 +3586,7 @@ SessionOutput MokzSession::handleStage2Key(const KeyEvent& ev, const ResolvedKey
             }
         }
         if (nextNormalIdx < 0) {
+            (void)restoreGammaBackup(/*clearBackup=*/false);
             clearGammaTransientState();
             state_ = SessionState::BETA;
         } else {
@@ -3589,9 +3682,7 @@ SessionOutput MokzSession::handleStage2Key(const KeyEvent& ev, const ResolvedKey
             selectedIndex_ = (action.command == SessionCommand::CandidateFirst)
                                  ? 0
                                  : (static_cast<int>(currentCandidates_.size()) - 1);
-            if (!isActionTriggerIndex(selectedIndex_)) {
-                applySelectedCandidateToFocused();
-            }
+            applySelectedCandidateToFocused();
             latchGammaGridIfExpanded();
         }
         return snapshot(true);
@@ -3607,9 +3698,7 @@ SessionOutput MokzSession::handleStage2Key(const KeyEvent& ev, const ResolvedKey
                 selectedIndex_ = (action.command == SessionCommand::ConvertNext)
                                      ? ((selectedIndex_ + 1) % n)
                                      : ((selectedIndex_ - 1 + n) % n);
-                if (!isActionTriggerIndex(selectedIndex_)) {
-                    applySelectedCandidateToFocused();
-                }
+                applySelectedCandidateToFocused();
                 latchGammaGridIfExpanded();
             }
         }

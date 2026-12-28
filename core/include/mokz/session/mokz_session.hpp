@@ -403,7 +403,9 @@ private:
     void latchGammaGridIfExpanded() noexcept;
     bool expandSingleKanjiCandidates();
     bool reconvertFocusedSegmentAsJapanese();
-    std::string_view buildForcedKanaForRangeFixed(int startChar, int endChar) const noexcept;
+    std::string_view buildForcedKanaForRangeFixed(int startChar,
+                                                  int endChar,
+                                                  bool* outTruncated = nullptr) const noexcept;
     bool tryAutoSplitTempAsciiToJapanese();
     std::vector<ViterbiSegment> segmentCurrentPreedit();
     void flushPendingAtCursor();
@@ -417,7 +419,7 @@ private:
     int totalConvertedChars() const noexcept;
     void saveGammaBackup();
     void clearGammaBackup();
-    bool restoreGammaBackup();
+    bool restoreGammaBackup(bool clearBackup = true);
     void applySelectedCandidateToFocused();
     void enterGammaPopup();
     void moveGammaCandidateByColumnOrPage(bool moveRight);

@@ -378,6 +378,21 @@ public:
         outCandidates.clear();
         if (yomi.empty() || !runtime.enginesReady() || topN == 0) return;
 
+        // AUD-04: Stage1Engine::kMaxChars (120 文字) を超える長大スパンは直接 decodeTopN に渡すと
+        // 120 文字で途中切断されるため、チャンク分割対応の convertToSegments 経由で結合結果を返す。
+        if (KanaUtils::countUtf8Chars(yomi) > hp_ime::Stage1Engine::kMaxChars) {
+            auto segs = convertToSegments(
+                runtime, ws, std::string(yomi), emptyIntSet(), dualView, leftCtx, suppressEnglish);
+            std::string joined;
+            for (const auto& seg : segs) {
+                joined += seg.word;
+            }
+            if (!joined.empty()) {
+                outCandidates.push_back(std::move(joined));
+            }
+            return;
+        }
+
         const size_t requestN = std::max<size_t>(topN, 16);
         std::vector<std::string> cands;
         std::vector<int32_t> costs;
@@ -483,6 +498,58 @@ public:
     }
 
 private:
+    static constexpr bool isSmallOrProlongedKana(uint32_t cp) noexcept {
+        switch (cp) {
+        case 0x3041u: case 0x3043u: case 0x3045u: case 0x3047u: case 0x3049u: // ぁぃぅぇぉ
+        case 0x3063u: case 0x3083u: case 0x3085u: case 0x3087u: case 0x308Eu: // っゃゅょゎ
+        case 0x3095u: case 0x3096u:                                           // ゕゖ
+        case 0x30A1u: case 0x30A3u: case 0x30A5u: case 0x30A7u: case 0x30A9u: // ァィゥェォ
+        case 0x30C3u: case 0x30E3u: case 0x30E5u: case 0x30E7u: case 0x30EEu: // ッャュョヮ
+        case 0x30F5u: case 0x30F6u:                                           // ヵヶ
+        case 0x30FCu: case 0x309Du: case 0x309Eu: case 0x30FDu: case 0x30FEu: // ーゝゞヽヾ
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    static constexpr bool isNoStartKana(uint32_t cp) noexcept {
+        return isSmallOrProlongedKana(cp) || cp == 0x3093u /*ん*/ || cp == 0x30F3u /*ン*/;
+    }
+
+    static constexpr bool isMajorParticleCp(uint32_t cp) noexcept {
+        switch (cp) {
+        case 0x306Fu: // は
+        case 0x304Cu: // が
+        case 0x3092u: // を
+        case 0x306Bu: // に
+        case 0x3067u: // で
+        case 0x3068u: // と
+        case 0x3082u: // も
+        case 0x3078u: // へ
+        case 0x306Eu: // の
+        case 0x304Bu: // か
+        case 0x306Du: // ね
+        case 0x3088u: // よ
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    static constexpr bool isContinuationAfterParticle(uint32_t cp) noexcept {
+        return isNoStartKana(cp) ||
+               cp == 0x306Fu /*は*/ || cp == 0x3082u /*も*/ || cp == 0x306Eu /*の*/ ||
+               cp == 0x3066u /*て*/ || cp == 0x3067u /*で*/ || cp == 0x305Fu /*た*/ ||
+               cp == 0x3060u /*だ*/;
+    }
+
+    static bool isClauseEnding2(std::string_view tail2) noexcept {
+        return tail2 == "です" || tail2 == "ます" || tail2 == "した" || tail2 == "して" ||
+               tail2 == "から" || tail2 == "まで" || tail2 == "ので" || tail2 == "のに" ||
+               tail2 == "けど" || tail2 == "ない" || tail2 == "れる";
+    }
+
     static std::vector<ViterbiSegment> convertKanaSpan(
         const EngineRuntime& runtime,
         EngineWorkspace& ws,
@@ -494,11 +561,202 @@ private:
         bool suppressEnglish = false)
     {
         std::vector<size_t> charOffsets;
-        for (size_t i = 0; i <= preedit.size(); ++i) {
-            if (i == preedit.size() || (static_cast<unsigned char>(preedit[i]) & 0xC0) != 0x80) {
-                charOffsets.push_back(i);
-            }
+        std::vector<uint32_t> codepoints;
+        for (size_t i = 0; i < preedit.size();) {
+            charOffsets.push_back(i);
+            const auto st = KanaUtils::stepUtf8(preedit, i);
+            if (st.bytes == 0u) break;
+            codepoints.push_back(st.codepoint);
+            i += st.bytes;
         }
+        charOffsets.push_back(preedit.size());
+
+        const size_t numChars = codepoints.size();
+        if (numChars == 0) return {};
+
+        if (numChars <= hp_ime::Stage1Engine::kMaxChars) {
+            return convertKanaSpanSingleChunk(
+                runtime, ws, preedit, baseCharOffset, fbVec, dualView, leftCtx, suppressEnglish);
+        }
+
+        // AUD-04: Stage1Engine::kMaxChars (120 文字) を超える長大かなスパンをチャンク分割し、
+        // 120 文字超での 1 巨大文節崩壊を防ぎつつ、強制境界・助詞/節末・UserDictSnapshot・
+        // DualBufferView 多文字単位を跨がない自然な境界で順次デコード・結合する。
+        constexpr size_t kMaxChunkChars = hp_ime::Stage1Engine::kMaxChars;
+        constexpr size_t kMinChunkChars = 60u;
+        constexpr size_t kMinTailChars  = 8u;
+
+        const auto udSnap = runtime.userDict().snapshot();
+        const size_t udScanMaxBytes =
+            (udSnap && !udSnap->empty())
+                ? std::min<size_t>(udSnap->maxYomiBytes, kMaxChunkChars * 4u)
+                : 0u;
+
+        auto isMidMultiCharRomaji = [&](size_t splitPos) noexcept -> bool {
+            if (dualView == nullptr || baseCharOffset < 0) return false;
+            const size_t absIdx = static_cast<size_t>(baseCharOffset) + splitPos;
+            if (absIdx >= dualView->kanaCharCount()) return false;
+            return (dualView->metaAt(absIdx).flags & FLAG_MULTI_CHAR_CONT) != 0u;
+        };
+
+        auto splitsUserDictEntry = [&](size_t chunkStart, size_t splitPos) noexcept -> bool {
+            if (udScanMaxBytes == 0u) return false;
+            const size_t splitByte = charOffsets[splitPos];
+            for (size_t s = splitPos; s > chunkStart; --s) {
+                const size_t startIdx  = s - 1u;
+                const size_t startByte = charOffsets[startIdx];
+                if (splitByte - startByte >= udScanMaxBytes) break;
+                for (size_t e = splitPos + 1u; e <= numChars; ++e) {
+                    const size_t lenBytes = charOffsets[e] - startByte;
+                    if (lenBytes > udScanMaxBytes) break;
+                    if (udSnap->exactRange.find(
+                            std::string_view(preedit.data() + startByte, lenBytes)) !=
+                        udSnap->exactRange.end()) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+
+        auto chooseChunkEnd = [&](size_t chunkStart) noexcept -> size_t {
+            const size_t remaining = numChars - chunkStart;
+            if (remaining <= kMaxChunkChars) {
+                return numChars;
+            }
+            const size_t maxEnd = chunkStart + kMaxChunkChars;
+            const size_t minEnd = chunkStart + kMinChunkChars;
+            const size_t preferredHi =
+                (remaining > kMaxChunkChars + kMinTailChars)
+                    ? maxEnd
+                    : std::max(minEnd, numChars - kMinTailChars);
+
+            // 1. 強制境界が [minEnd, maxEnd] にあれば最大位置を採用
+            size_t bestForced = 0u;
+            for (int b : fbVec) {
+                if (b > 0) {
+                    const size_t ub = static_cast<size_t>(b);
+                    if (ub >= minEnd && ub <= maxEnd && ub > bestForced) {
+                        bestForced = ub;
+                    }
+                }
+            }
+            if (bestForced > 0u) {
+                return bestForced;
+            }
+
+            auto isHardSafe = [&](size_t pos) noexcept -> bool {
+                return !isMidMultiCharRomaji(pos) &&
+                       !isSmallOrProlongedKana(codepoints[pos]) &&
+                       !splitsUserDictEntry(chunkStart, pos);
+            };
+
+            // 2. 2 文字節末表現（「です」「ます」「から」等）直後
+            for (size_t pos = preferredHi; pos >= minEnd; --pos) {
+                if (pos >= chunkStart + 2u &&
+                    isHardSafe(pos) &&
+                    !isContinuationAfterParticle(codepoints[pos])) {
+                    const std::string_view tail2(
+                        preedit.data() + charOffsets[pos - 2u],
+                        charOffsets[pos] - charOffsets[pos - 2u]);
+                    if (isClauseEnding2(tail2)) {
+                        return pos;
+                    }
+                }
+            }
+
+            // 3. 1 文字主要助詞（「は」「が」「を」「に」「で」「と」等）直後
+            for (size_t pos = preferredHi; pos >= minEnd; --pos) {
+                if (isHardSafe(pos) &&
+                    !isContinuationAfterParticle(codepoints[pos]) &&
+                    isMajorParticleCp(codepoints[pos - 1u])) {
+                    return pos;
+                }
+            }
+
+            // 4. 語頭不適文字・助詞直前を避けた安全境界
+            for (size_t pos = preferredHi; pos >= minEnd; --pos) {
+                if (isHardSafe(pos) &&
+                    !isNoStartKana(codepoints[pos]) &&
+                    !isMajorParticleCp(codepoints[pos])) {
+                    return pos;
+                }
+            }
+
+            // 5. ハード安全条件のみ満たす境界（preferredHi 優先、次に maxEnd まで）
+            for (size_t pos = preferredHi; pos >= minEnd; --pos) {
+                if (isHardSafe(pos)) {
+                    return pos;
+                }
+            }
+            for (size_t pos = maxEnd; pos > preferredHi; --pos) {
+                if (isHardSafe(pos)) {
+                    return pos;
+                }
+            }
+
+            return maxEnd;
+        };
+
+        std::vector<ViterbiSegment> combined;
+        combined.reserve(numChars / 3u + 4u);
+
+        std::vector<int> chunkFb;
+        size_t chunkStart = 0u;
+        while (chunkStart < numChars) {
+            const size_t chunkEnd = chooseChunkEnd(chunkStart);
+            const size_t sb = charOffsets[chunkStart];
+            const size_t eb = charOffsets[chunkEnd];
+            const std::string chunkPreedit = preedit.substr(sb, eb - sb);
+
+            chunkFb.clear();
+            for (int b : fbVec) {
+                if (b > static_cast<int>(chunkStart) && b < static_cast<int>(chunkEnd)) {
+                    chunkFb.push_back(b - static_cast<int>(chunkStart));
+                }
+            }
+
+            auto chunkSegs = convertKanaSpanSingleChunk(
+                runtime, ws, chunkPreedit,
+                baseCharOffset + static_cast<int>(chunkStart),
+                chunkFb,
+                dualView,
+                (chunkStart == 0u) ? leftCtx : nullptr,
+                suppressEnglish);
+            if (chunkSegs.empty()) {
+                combined.push_back(ViterbiSegment{
+                    baseCharOffset + static_cast<int>(chunkStart),
+                    baseCharOffset + static_cast<int>(chunkEnd),
+                    chunkPreedit, chunkPreedit, chunkPreedit, ""
+                });
+            } else {
+                for (auto& seg : chunkSegs) {
+                    combined.push_back(std::move(seg));
+                }
+            }
+            chunkStart = chunkEnd;
+        }
+        return combined;
+    }
+
+    static std::vector<ViterbiSegment> convertKanaSpanSingleChunk(
+        const EngineRuntime& runtime,
+        EngineWorkspace& ws,
+        const std::string& preedit,
+        int baseCharOffset,
+        const std::vector<int>& fbVec,
+        const DualBufferView* dualView = nullptr,
+        const hp_ime::LeftContextView* leftCtx = nullptr,
+        bool suppressEnglish = false)
+    {
+        std::vector<size_t> charOffsets;
+        for (size_t i = 0; i < preedit.size();) {
+            charOffsets.push_back(i);
+            const size_t step = KanaUtils::nextUtf8Step(preedit, i);
+            if (step == 0u) break;
+            i += step;
+        }
+        charOffsets.push_back(preedit.size());
 
         const size_t numChars = charOffsets.size() - 1;
         if (numChars == 0) return {};

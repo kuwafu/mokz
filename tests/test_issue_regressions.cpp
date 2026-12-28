@@ -729,4 +729,263 @@ MOKZ_TEST(Issue26And27_SessionNoMiddleDotAndSurnameBalanceRegression) {
     EXPECT_EQ(joinPreedit(convertWord("tanakatarou")), std::string("田中太郎"));
 }
 
+// Issue #56 (AUD-03): FallbackScratch 容量拡張と固定長バッファ超過ガード（85/86/120/121/171/500+ 文字の濁音・清音 F6/F7/F8）
+MOKZ_TEST(Issue56_Aud03_FallbackScratchCapacityAndOverflowGuards) {
+    static_assert(mokz::FallbackScratch::kBufCap >= mokz::kMaxPreeditBytes * 2u + 64u,
+                  "FallbackScratch::kBufCap must accommodate full-preedit voiced halfwidth kana");
+    EXPECT_TRUE(mokz::FallbackScratch::kBufCap >= mokz::kMaxPreeditBytes * 2u + 64u);
+
+    // 1. 固定長変換ヘルパのオーバーフロー検知（outTruncated）ガード検証
+    {
+        char tinyBuf[12]{};
+        bool trunc = false;
+        const size_t nKata = mokz::KanaUtils::toFullWidthKatakanaFixed("がぎぐげご", tinyBuf, sizeof(tinyBuf), &trunc);
+        EXPECT_TRUE(trunc);
+        EXPECT_EQ(nKata, size_t{12});
+        EXPECT_TRUE(mokz::KanaUtils::isValidUtf8(std::string_view(tinyBuf, nKata)));
+
+        trunc = false;
+        const size_t nHalf = mokz::KanaUtils::toHalfWidthKanaFixed("がぎぐ", tinyBuf, sizeof(tinyBuf), &trunc);
+        EXPECT_TRUE(trunc);
+        EXPECT_EQ(nHalf, size_t{12}); // 「ｶﾞｷﾞ」の 2 文字 12B で安全打ち切り
+        EXPECT_TRUE(mokz::KanaUtils::isValidUtf8(std::string_view(tinyBuf, nHalf)));
+
+        trunc = false;
+        const size_t nRom = mokz::RomajiConverter::convertAsciiToKanaFixed("gagigugego", tinyBuf, sizeof(tinyBuf), &trunc);
+        EXPECT_TRUE(trunc);
+        EXPECT_EQ(nRom, size_t{12});
+        EXPECT_TRUE(mokz::KanaUtils::isValidUtf8(std::string_view(tinyBuf, nRom)));
+
+        char okBuf[64]{};
+        trunc = true;
+        const size_t nHalfOk = mokz::KanaUtils::toHalfWidthKanaFixed("がぎぐ", okBuf, sizeof(okBuf), &trunc);
+        EXPECT_FALSE(trunc);
+        EXPECT_EQ(std::string(okBuf, nHalfOk), mokz::KanaUtils::toHalfWidthKana("がぎぐ"));
+    }
+
+    mokz::EngineRuntime& rt = issueRuntime();
+    mokz::MokzSession    s(rt);
+
+    auto makeRepeatedKana = [](std::string_view unit, size_t targetChars) {
+        std::string out;
+        while (mokz::KanaUtils::countUtf8Chars(out) < targetChars) {
+            out += unit;
+        }
+        return mokz::KanaUtils::substrByUtf8Char(out, 0, static_cast<int>(targetChars));
+    };
+
+    // 2. 85 / 86 / 120 / 121 / 171 / 504 文字の濁音かな（半角膨張 3B->6B）および清音かなで
+    //    ALPHA からの F6 / F7 / F8 と BETA 経由の F6 / F7 / F8 が一切切り捨てられないこと
+    const size_t kBoundaryLens[] = {85u, 86u, 120u, 121u, 171u, 504u};
+    const std::string_view kPatterns[] = {"がぎぐげごばびぶべぼ", "あいうえおかきくけこ"};
+
+    for (std::string_view pat : kPatterns) {
+        for (size_t len : kBoundaryLens) {
+            const std::string hira = makeRepeatedKana(pat, len);
+            EXPECT_EQ(mokz::KanaUtils::countUtf8Chars(hira), len);
+            const std::string expectedKata = mokz::KanaUtils::toFullWidthKatakana(hira);
+            const std::string expectedHalf = mokz::KanaUtils::toHalfWidthKana(hira);
+
+            // ALPHA -> F6 / F7 / F8
+            s.restoreInputtingText(hira, static_cast<int>(len));
+            const auto outF6 = sendVerified(s, specialEv(mokz::KeyCode::F6));
+            EXPECT_EQ(outF6.mode, mokz::ImeMode::CONVERT_STAGE2);
+            EXPECT_EQ(joinPreedit(outF6), hira);
+
+            s.restoreInputtingText(hira, static_cast<int>(len));
+            const auto outF7 = sendVerified(s, specialEv(mokz::KeyCode::F7));
+            EXPECT_EQ(outF7.mode, mokz::ImeMode::CONVERT_STAGE2);
+            EXPECT_EQ(joinPreedit(outF7), expectedKata);
+
+            s.restoreInputtingText(hira, static_cast<int>(len));
+            const auto outF8 = sendVerified(s, specialEv(mokz::KeyCode::F8));
+            EXPECT_EQ(outF8.mode, mokz::ImeMode::CONVERT_STAGE2);
+            EXPECT_EQ(joinPreedit(outF8), expectedHalf);
+
+            // BETA 単一文節状態からの連続 F7 -> F8 -> F6
+            const auto outF8AfterF7 = sendVerified(s, specialEv(mokz::KeyCode::F7));
+            EXPECT_EQ(joinPreedit(outF8AfterF7), expectedKata);
+            const auto outF8Again = sendVerified(s, specialEv(mokz::KeyCode::F8));
+            EXPECT_EQ(joinPreedit(outF8Again), expectedHalf);
+            const auto outF6Again = sendVerified(s, specialEv(mokz::KeyCode::F6));
+            EXPECT_EQ(joinPreedit(outF6Again), hira);
+        }
+    }
+
+    // 3. 長大生 ASCII ローマ字（tempAsciiMode_、400 ASCII -> 200 濁音かな = 600B かな / 1200B 半角カナ）での
+    //    F6 / F7 / F8 強制かな化および reconvertFocusedAsJapanese() が旧 512B 境界を超えて切り捨てられないこと
+    {
+        (void)s.reset();
+        EXPECT_TRUE(sendVerified(s, asciiEv('G', mokz::KeyMod_Shift)).consumed);
+        EXPECT_TRUE(s.tempAsciiMode());
+        // "Ga" + "gigugego" + ("gagigugego" * 39) = 400 ASCII -> 200 濁音かな文字
+        std::string tailAscii = "agigugego";
+        for (int i = 0; i < 39; ++i) tailAscii += "gagigugego";
+        for (char c : tailAscii) {
+            EXPECT_TRUE(sendVerified(s, asciiEv(c)).consumed);
+        }
+        std::string expected200Voiced;
+        for (int i = 0; i < 40; ++i) expected200Voiced += "がぎぐげご";
+        EXPECT_EQ(mokz::KanaUtils::countUtf8Chars(expected200Voiced), size_t{200});
+        EXPECT_TRUE(expected200Voiced.size() > 512u);
+
+        const auto f8Out = sendVerified(s, specialEv(mokz::KeyCode::F8));
+        EXPECT_EQ(f8Out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_EQ(joinPreedit(f8Out), mokz::KanaUtils::toHalfWidthKana(expected200Voiced));
+        EXPECT_TRUE(joinPreedit(f8Out).size() == 1200u);
+
+        const auto f7Out = sendVerified(s, specialEv(mokz::KeyCode::F7));
+        EXPECT_EQ(joinPreedit(f7Out), mokz::KanaUtils::toFullWidthKatakana(expected200Voiced));
+
+        const auto f6Out = sendVerified(s, specialEv(mokz::KeyCode::F6));
+        EXPECT_EQ(joinPreedit(f6Out), expected200Voiced);
+
+        // msime EPSILON からの長文 F8 も切り捨てゼロ
+        s.setProfile(mokz::KeymapProfile::MsIme);
+        const auto epsOut = sendVerified(s, specialEv(mokz::KeyCode::Escape));
+        EXPECT_EQ(epsOut.mode, mokz::ImeMode::SEGMENT_EDITING);
+        const auto epsF8 = sendVerified(s, specialEv(mokz::KeyCode::F8));
+        EXPECT_EQ(epsF8.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_EQ(joinPreedit(epsF8), mokz::KanaUtils::toHalfWidthKana(expected200Voiced));
+        s.setProfile(mokz::KeymapProfile::Mozc);
+    }
+}
+
+// Issue #56 (AUD-04): 120 文字超の長大かなスパンでのチャンク分割・非崩壊・UserDict 境界整合
+MOKZ_TEST(Issue56_Aud04_LongKanaSpanChunkingAndUserDictIntegrity) {
+    namespace fs = std::filesystem;
+    const fs::path workDir = fs::temp_directory_path() / "mokz_test_issue56_aud04";
+    std::error_code ec;
+    fs::remove_all(workDir, ec);
+    EXPECT_TRUE(createSyntheticDictForIssues(workDir));
+
+    const fs::path userDir = workDir / "user";
+    fs::create_directories(userDir, ec);
+    const fs::path udPath = userDir / "user_dict.tsv";
+    {
+        std::ofstream ofs(udPath, std::ios::binary | std::ios::trunc);
+        ofs << "あるごりずむ\t超特殊アルゴリズム\t名詞\n";
+        ofs << "ぱらめーた\t特殊パラメータ\t名詞\n";
+    }
+
+    mokz::EngineRuntime rt;
+    EXPECT_TRUE(rt.init(workDir, userDir));
+    rt.userDict().setEnabledNoLoad(true);
+    rt.userDict().setPathNoLoad(udPath);
+    const auto udWarnings = rt.userDict().loadFromFile(udPath);
+    EXPECT_TRUE(udWarnings.empty());
+    EXPECT_EQ(rt.userDict().size(), size_t{2});
+
+    mokz::EngineWorkspace ws;
+
+    auto verifySegmentInvariants = [](const std::string& preedit,
+                                      const std::vector<mokz::ViterbiSegment>& segs) {
+        const int totalChars = static_cast<int>(mokz::KanaUtils::countUtf8Chars(preedit));
+        EXPECT_TRUE(segs.size() > 1u);
+        int expectedStart = 0;
+        std::string joinedYomi;
+        for (const auto& seg : segs) {
+            EXPECT_EQ(seg.startChar, expectedStart);
+            EXPECT_TRUE(seg.endChar > seg.startChar);
+            EXPECT_EQ(seg.endChar - seg.startChar,
+                      static_cast<int>(mokz::KanaUtils::countUtf8Chars(seg.yomi)));
+            EXPECT_EQ(seg.yomi,
+                      mokz::KanaUtils::substrByUtf8Char(preedit, seg.startChar, seg.endChar - seg.startChar));
+            EXPECT_FALSE(seg.word.empty());
+            joinedYomi += seg.yomi;
+            expectedStart = seg.endChar;
+        }
+        EXPECT_EQ(expectedStart, totalChars);
+        EXPECT_EQ(joinedYomi, preedit);
+    };
+
+    auto makeSentenceOfExactChars = [](std::string_view unit, size_t targetChars) {
+        std::string out;
+        while (mokz::KanaUtils::countUtf8Chars(out) < targetChars) {
+            out += unit;
+        }
+        return mokz::KanaUtils::substrByUtf8Char(out, 0, static_cast<int>(targetChars));
+    };
+
+    // 1. 85 / 120 / 121 / 171 / 505 文字（濁音「が」含有・清音のみ双方、句読点なし単一かなスパン）で
+    //    1 巨大文節へ崩壊せず、startChar/endChar/yomi が厳密連続かつ末尾まで正しく漢字変換されること
+    const size_t kSpanLens[] = {85u, 120u, 121u, 171u, 505u};
+    // 濁音含む文: "にほんごのがくしゅうをする" (13文字) -> "日本語の学習をする"
+    // 清音のみ文: "かんじをかく" (6文字) -> "漢字を書く"
+    const std::pair<std::string_view, std::string_view> kSentences[] = {
+        {"にほんごのがくしゅうをする", "日本語の学習をする"},
+        {"かんじをかく", "漢字を書く"},
+    };
+
+    mokz::MokzSession session(rt);
+    for (const auto& [unitYomi, expectedChunkKanji] : kSentences) {
+        for (size_t targetLen : kSpanLens) {
+            const std::string span = makeSentenceOfExactChars(unitYomi, targetLen);
+            EXPECT_EQ(mokz::KanaUtils::countUtf8Chars(span), targetLen);
+
+            const auto segs = mokz::ViterbiEngine::convertToSegments(rt, ws, span);
+            verifySegmentInvariants(span, segs);
+
+            std::string fullConverted;
+            for (const auto& seg : segs) fullConverted += seg.word;
+            EXPECT_TRUE(fullConverted.find(expectedChunkKanji) != std::string::npos);
+            // 120 文字を超えた後半チャンクでも正しく漢字変換されていること（先頭のみ変換して末尾が崩壊していないこと）
+            if (targetLen > hp_ime::Stage1Engine::kMaxChars) {
+                const size_t firstPos = fullConverted.find(expectedChunkKanji);
+                const size_t lastPos  = fullConverted.rfind(expectedChunkKanji);
+                EXPECT_TRUE(firstPos != std::string::npos);
+                EXPECT_TRUE(lastPos != std::string::npos);
+                EXPECT_TRUE(lastPos > firstPos);
+            }
+
+            // MokzSession 経由（Space -> β -> Enter 確定）でも複数文節かつ全文一致
+            session.restoreInputtingText(span, static_cast<int>(targetLen));
+            const auto beta = sendVerified(session, specialEv(mokz::KeyCode::Space));
+            EXPECT_EQ(beta.mode, mokz::ImeMode::CONVERT_STAGE2);
+            EXPECT_FALSE(beta.candidates.visible);
+            EXPECT_TRUE(beta.preeditSegments.size() > 1u);
+            EXPECT_EQ(joinPreedit(beta), fullConverted);
+            const auto committed = sendVerified(session, specialEv(mokz::KeyCode::Enter));
+            EXPECT_EQ(committed.committedText, fullConverted);
+        }
+    }
+
+    // 2. チャンク境界（120 文字付近）を跨ぐ位置に配置された UserDictSnapshot 単語が分断されず、
+    //    Stage 1 注入＋統一リスコア（Delta_user）で正しく変換されること
+    {
+        // "にほんごのがくしゅうを" (11文字) * 10 = 110文字 + "かんじを" (4文字) = 114文字 + "かくは" (3文字) = 117文字
+        // -> char [117, 123) に "あるごりずむ" (6文字) が 120 文字境界を跨いで配置される
+        std::string boundarySpan;
+        for (int i = 0; i < 10; ++i) boundarySpan += "にほんごのがくしゅうを";
+        boundarySpan += "かんじを";
+        boundarySpan += "かくは";
+        EXPECT_EQ(mokz::KanaUtils::countUtf8Chars(boundarySpan), size_t{117});
+        boundarySpan += "あるごりずむ"; // [117, 123) — 120 文字境界を跨ぐ
+        boundarySpan += "をかく";
+        for (int i = 0; i < 8; ++i) boundarySpan += "にほんごのがくしゅうをする";
+        // さらに 230 文字付近にも 2 つ目の UserDict 単語 "ぱらめーた" を配置し 500 文字超へ拡張
+        boundarySpan += "ぱらめーた";
+        while (mokz::KanaUtils::countUtf8Chars(boundarySpan) < 510u) {
+            boundarySpan += "にほんごのがくしゅうをする";
+        }
+        EXPECT_TRUE(mokz::KanaUtils::countUtf8Chars(boundarySpan) >= 510u);
+
+        const auto segs = mokz::ViterbiEngine::convertToSegments(rt, ws, boundarySpan);
+        verifySegmentInvariants(boundarySpan, segs);
+
+        std::string joined;
+        for (const auto& seg : segs) joined += seg.word;
+        EXPECT_TRUE(joined.find("超特殊アルゴリズム") != std::string::npos);
+        EXPECT_TRUE(joined.find("特殊パラメータ") != std::string::npos);
+
+        // rankTopCandidates に 120 文字超スパンを渡しても 120 文字切り捨てにならず全文変換を返すこと
+        std::vector<std::string> topRanked;
+        mokz::ViterbiEngine::rankTopCandidates(rt, ws, boundarySpan, 4, topRanked);
+        EXPECT_FALSE(topRanked.empty());
+        EXPECT_EQ(topRanked[0], joined);
+    }
+
+    fs::remove_all(workDir, ec);
+}
+
 MOKZ_TEST_MAIN()

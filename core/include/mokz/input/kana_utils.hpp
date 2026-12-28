@@ -481,8 +481,16 @@ public:
     }
 
     // ゼロヒープ・固定長バッファで全角カタカナへ変換する
-    static size_t toFullWidthKatakanaFixed(std::string_view hira, char* outBuf, size_t outCap) noexcept {
-        if (hira.empty() || outBuf == nullptr || outCap == 0) return 0;
+    static size_t toFullWidthKatakanaFixed(std::string_view hira,
+                                           char* outBuf,
+                                           size_t outCap,
+                                           bool* outTruncated = nullptr) noexcept {
+        if (outTruncated != nullptr) *outTruncated = false;
+        if (hira.empty()) return 0;
+        if (outBuf == nullptr || outCap == 0) {
+            if (outTruncated != nullptr) *outTruncated = true;
+            return 0;
+        }
         size_t outLen = 0;
         auto appendCp = [&](uint32_t cp) noexcept -> bool {
             if (!isValidUnicodeScalar(cp)) cp = kReplacementChar;
@@ -514,14 +522,25 @@ public:
             i += st.bytes;
             uint32_t cp = st.codepoint;
             if (cp >= 0x3041u && cp <= 0x3096u) cp += 0x60u;
-            if (!appendCp(cp)) break;
+            if (!appendCp(cp)) {
+                if (outTruncated != nullptr) *outTruncated = true;
+                break;
+            }
         }
         return outLen;
     }
 
     // ゼロヒープ・固定長バッファで半角カタカナへ変換する
-    static size_t toHalfWidthKanaFixed(std::string_view s, char* outBuf, size_t outCap) noexcept {
-        if (s.empty() || outBuf == nullptr || outCap == 0) return 0;
+    static size_t toHalfWidthKanaFixed(std::string_view s,
+                                       char* outBuf,
+                                       size_t outCap,
+                                       bool* outTruncated = nullptr) noexcept {
+        if (outTruncated != nullptr) *outTruncated = false;
+        if (s.empty()) return 0;
+        if (outBuf == nullptr || outCap == 0) {
+            if (outTruncated != nullptr) *outTruncated = true;
+            return 0;
+        }
         size_t outLen   = 0;
         bool   overflow = false;
         auto appendCp = [&](uint32_t cp) noexcept -> bool {
@@ -563,20 +582,29 @@ public:
                 continue;
             }
             if (cp == 0x30F4u) {
-                if (outCap - outLen < 6u) break;
+                if (outCap - outLen < 6u) {
+                    overflow = true;
+                    break;
+                }
                 appendCp(0xFF73u);
                 appendCp(0xFF9Eu);
                 continue;
             }
             if (cp >= 0x30ACu && cp <= 0x30DDu) {
                 if (uint32_t base = findHalfwidthBase(cp - 1u)) {
-                    if (outCap - outLen < 6u) break;
+                    if (outCap - outLen < 6u) {
+                        overflow = true;
+                        break;
+                    }
                     appendCp(base);
                     appendCp(0xFF9Eu);
                     continue;
                 }
                 if (uint32_t base = findHalfwidthBase(cp - 2u)) {
-                    if (outCap - outLen < 6u) break;
+                    if (outCap - outLen < 6u) {
+                        overflow = true;
+                        break;
+                    }
                     appendCp(base);
                     appendCp(0xFF9Fu);
                     continue;
@@ -588,6 +616,7 @@ public:
             }
             appendCp(cp);
         }
+        if (outTruncated != nullptr) *outTruncated = overflow;
         return outLen;
     }
 

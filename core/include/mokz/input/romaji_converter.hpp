@@ -145,9 +145,15 @@ public:
     static size_t convertAsciiToKanaFixed(
         std::string_view rawAscii,
         char* outBuf,
-        size_t outCap) noexcept
+        size_t outCap,
+        bool* outTruncated = nullptr) noexcept
     {
-        if (rawAscii.empty() || outBuf == nullptr || outCap == 0) {
+        if (outTruncated != nullptr) *outTruncated = false;
+        if (rawAscii.empty()) {
+            return 0;
+        }
+        if (outBuf == nullptr || outCap == 0) {
+            if (outTruncated != nullptr) *outTruncated = true;
             return 0;
         }
         size_t outLen     = 0;
@@ -247,6 +253,7 @@ public:
                 (void)appendBytes("ん");
             }
         }
+        if (outTruncated != nullptr) *outTruncated = overflowed;
         return outLen;
     }
 

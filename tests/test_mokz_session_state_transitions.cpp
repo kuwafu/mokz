@@ -2311,4 +2311,421 @@ MOKZ_TEST(Issue35_S1ClickResegmentAndS5EnglishPreviewAndKeyGuards) {
     std::filesystem::remove_all(synthDir, ec);
 }
 
+// Issue #51 (AUD-05): GAMMA で別区切り候補（2〜4 位）を Down / Space で通過した後に
+// ① Esc キャンセル（アクション上 ClosePopup / mozc 全戻し）、② 通常候補（元文節長）復帰、
+// ③ 「単漢字...」展開（キー移動+Enter および別区切り選択中からの直接クリック）の各経路で
+// 元の文節境界・読み・後続文節の選択状態が破壊されないことを検証する。
+MOKZ_TEST(Issue51_Aud05_GammaAltBoundaryScrollAndBackupRestore) {
+    const auto synthDir = std::filesystem::temp_directory_path() / "mokz_test_issue51_aud05";
+    std::error_code ec;
+    std::filesystem::remove_all(synthDir, ec);
+    std::filesystem::create_directories(synthDir, ec);
+
+    {
+        struct Entry {
+            std::string yomi;
+            std::string surface;
+            uint16_t    lid;
+            uint16_t    rid;
+            int16_t     cost;
+        };
+        const std::vector<Entry> entries = {
+            // 1) 縮小 (-1) 別区切り: "ここではきものをぬぐ"
+            //    デフォルト: ["ここでは", "着物を", "脱ぐ"] / 別区切り: ["ここで", "履き物を", "脱ぐ"]
+            {"ここ", "ここ", 1, 1, 100},
+            {"ここ", "此処", 1, 1, 650},
+            {"で", "で", 2, 2, 50},
+            {"は", "は", 2, 2, 50},
+            {"きもの", "着物", 1, 1, 100},
+            {"きもの", "きもの", 1, 1, 550},
+            {"はきもの", "履き物", 1, 1, 2200},
+            {"を", "を", 2, 2, 50},
+            {"ぬぐ", "脱ぐ", 3, 3, 100},
+            {"ぬぐ", "ぬぐ", 3, 3, 550},
+            // 2) 伸長 (+2) 別区切り: "きょうかい"
+            //    デフォルト: ["今日", "会"] / 別区切り: ["教会"]
+            //    ※ "きょう" は SingleKanjiDict に単漢字登録あり、"きょうかい" は単漢字登録なし
+            {"きょう", "今日", 1, 1, 100},
+            {"きょう", "京", 1, 1, 550},
+            {"きょう", "強", 1, 1, 850},
+            {"かい", "会", 1, 1, 110},
+            {"かい", "回", 1, 1, 450},
+            {"きょうかい", "教会", 1, 1, 2400},
+        };
+
+        marisa::Keyset ks;
+        std::map<std::string, std::vector<Entry>> grouped;
+        for (const auto& e : entries) grouped[e.yomi].push_back(e);
+        for (const auto& [y, _] : grouped) ks.push_back(y.c_str(), y.size());
+
+        marisa::Trie trie;
+        trie.build(ks);
+        const auto triePath = synthDir / "tmp_issue51.marisa";
+        trie.save(triePath.string().c_str());
+        std::ifstream tif(triePath, std::ios::binary);
+        std::vector<char> trieBytes((std::istreambuf_iterator<char>(tif)),
+                                    std::istreambuf_iterator<char>());
+        tif.close();
+        std::filesystem::remove(triePath, ec);
+
+        std::vector<uint32_t> tokenOffsets(trie.size() + 1, 0);
+        std::vector<hp_ime::WordToken> tokens;
+        std::string strPool;
+        marisa::Agent ag;
+        std::vector<std::vector<Entry>> byId(trie.size());
+        for (const auto& [y, vec] : grouped) {
+            ag.set_query(y.c_str(), y.size());
+            if (trie.lookup(ag)) byId[ag.key().id()] = vec;
+        }
+        for (size_t id = 0; id < trie.size(); ++id) {
+            tokenOffsets[id] = static_cast<uint32_t>(tokens.size());
+            for (const auto& e : byId[id]) {
+                hp_ime::WordToken wt{};
+                wt.string_offset = static_cast<uint32_t>(strPool.size());
+                strPool.append(e.surface);
+                strPool.push_back('\0');
+                wt.left_pos_id  = e.lid;
+                wt.right_pos_id = e.rid;
+                wt.cost         = e.cost;
+                wt.flags        = 0;
+                tokens.push_back(wt);
+            }
+        }
+        tokenOffsets[trie.size()] = static_cast<uint32_t>(tokens.size());
+
+        constexpr uint32_t kPosDim = 8;
+        std::vector<int16_t> posMatrix(kPosDim * kPosDim, 200);
+        for (uint32_t r = 0; r < kPosDim; ++r) posMatrix[r * kPosDim + 0] = 0;
+        posMatrix[0 * kPosDim + 2] = 2500;
+        posMatrix[1 * kPosDim + 2] = 50;
+        posMatrix[2 * kPosDim + 2] = 50;
+        posMatrix[2 * kPosDim + 1] = 80;
+        posMatrix[2 * kPosDim + 3] = 80;
+        posMatrix[3 * kPosDim + 1] = 80;
+        posMatrix[1 * kPosDim + 1] = 120;
+
+        hp_ime::DictHeader dh{};
+        std::memcpy(dh.magic, "MYIMEDIC", 8);
+        dh.version                 = 1;
+        dh.marisa_size             = static_cast<uint32_t>(trieBytes.size());
+        dh.marisa_offset           = hp_ime::align64(sizeof(hp_ime::DictHeader));
+        const uint64_t tokOff      = hp_ime::align64(dh.marisa_offset + dh.marisa_size);
+        const uint64_t tokOffBytes = (static_cast<uint64_t>(trie.size()) + 1ULL) * sizeof(uint32_t);
+        dh.token_table_offset      = hp_ime::align64(tokOff + tokOffBytes);
+        dh.token_count             = static_cast<uint32_t>(tokens.size());
+        dh.token_stride            = sizeof(hp_ime::WordToken);
+        dh.string_pool_offset =
+            hp_ime::align64(dh.token_table_offset + tokens.size() * sizeof(hp_ime::WordToken));
+        dh.string_pool_size   = static_cast<uint32_t>(strPool.size());
+        dh.pos_count          = kPosDim;
+        dh.pos_matrix_offset  = hp_ime::align64(dh.string_pool_offset + dh.string_pool_size);
+        const uint64_t totalDictSize = dh.pos_matrix_offset + posMatrix.size() * sizeof(int16_t);
+
+        std::vector<char> dictBuf(totalDictSize, 0);
+        std::memcpy(dictBuf.data(), &dh, sizeof(dh));
+        std::memcpy(dictBuf.data() + dh.marisa_offset, trieBytes.data(), trieBytes.size());
+        std::memcpy(dictBuf.data() + tokOff, tokenOffsets.data(), tokOffBytes);
+        std::memcpy(dictBuf.data() + dh.token_table_offset, tokens.data(),
+                    tokens.size() * sizeof(hp_ime::WordToken));
+        std::memcpy(dictBuf.data() + dh.string_pool_offset, strPool.data(), strPool.size());
+        std::memcpy(dictBuf.data() + dh.pos_matrix_offset, posMatrix.data(),
+                    posMatrix.size() * sizeof(int16_t));
+        std::ofstream ofs(synthDir / "dict.bin", std::ios::binary | std::ios::trunc);
+        ofs.write(dictBuf.data(), static_cast<std::streamsize>(dictBuf.size()));
+        EXPECT_TRUE(static_cast<bool>(ofs));
+
+        hp_ime::KenLM4Header lh{};
+        std::memcpy(lh.magic, "MYKENLM4", 8);
+        lh.version = 1;
+        const uint64_t lmOff =
+            hp_ime::align64(sizeof(hp_ime::KenLM4Header) + sizeof(hp_ime::QuantCodebook));
+        for (int i = 0; i < 4; ++i) {
+            lh.counts[i]  = 0;
+            lh.offsets[i] = lmOff;
+        }
+        std::vector<char> lmBuf(lmOff, 0);
+        std::memcpy(lmBuf.data(), &lh, sizeof(lh));
+        std::ofstream lfs(synthDir / "kenlm.binary", std::ios::binary | std::ios::trunc);
+        lfs.write(lmBuf.data(), static_cast<std::streamsize>(lmBuf.size()));
+        EXPECT_TRUE(static_cast<bool>(lfs));
+
+        constexpr uint32_t kVocab = 16;
+        auto align64Sz = [](size_t v) { return (v + 63) & ~size_t(63); };
+        hp_ime::RerankerHeader rhdr{};
+        std::memcpy(rhdr.magic, "MYGRULM1", 8);
+        rhdr.version         = 1;
+        rhdr.vocab_size      = kVocab;
+        rhdr.embed_dim       = 64;
+        rhdr.hidden_dim      = 128;
+        rhdr.num_layers      = 2;
+        rhdr.char_map_count  = 1;
+        rhdr.char_map_offset = 64;
+        rhdr.weights_offset  = 128;
+        size_t off           = rhdr.weights_offset;
+        auto advance         = [&](size_t len) { off = align64Sz(off + len); };
+        advance(kVocab * 64); advance(kVocab * sizeof(float));
+        advance(384 * 64); advance(384 * sizeof(float)); advance(384 * sizeof(float));
+        advance(384 * 128); advance(384 * sizeof(float)); advance(384 * sizeof(float));
+        advance(384 * 128); advance(384 * sizeof(float)); advance(384 * sizeof(float));
+        advance(384 * 128); advance(384 * sizeof(float)); advance(384 * sizeof(float));
+        advance(64 * 128); advance(64 * sizeof(float)); advance(64 * sizeof(float));
+        advance(kVocab * sizeof(float));
+        std::vector<char> rrBuf(off, 0);
+        std::memcpy(rrBuf.data(), &rhdr, sizeof(rhdr));
+        hp_ime::CharMapEntry cme{0x4ECA, 4, 0};
+        std::memcpy(rrBuf.data() + rhdr.char_map_offset, &cme, sizeof(cme));
+        std::ofstream rfs(synthDir / "reranker.bin", std::ios::binary | std::ios::trunc);
+        rfs.write(rrBuf.data(), static_cast<std::streamsize>(rrBuf.size()));
+        EXPECT_TRUE(static_cast<bool>(rfs));
+    }
+
+    mokz::EngineRuntime runtime;
+    EXPECT_TRUE(runtime.init(synthDir, synthDir / "user"));
+    mokz::MokzSession session(runtime);
+
+    auto sendChecked = [&](const mokz::KeyEvent& ev) {
+        const bool pred = session.wouldConsume(ev);
+        auto out        = session.handleKeyEvent(ev);
+        EXPECT_EQ(pred, out.consumed);
+        return out;
+    };
+    auto typeRaw = [&](std::string_view keys) {
+        mokz::SessionOutput last;
+        for (char c : keys) {
+            last = sendChecked(asciiKey(c));
+            EXPECT_TRUE(last.consumed);
+        }
+        return last;
+    };
+    auto findItemIdx = [](const mokz::SessionOutput& out, std::string_view text) -> int {
+        for (size_t i = 0; i < out.candidates.items.size(); ++i) {
+            if (out.candidates.items[i] == text) return static_cast<int>(i);
+        }
+        return -1;
+    };
+    auto moveToCandidate = [&](mokz::SessionOutput cur, int targetIdx) {
+        for (int guard = 0; guard < 64 && cur.candidates.selectedIndex != targetIdx; ++guard) {
+            cur = sendChecked(specialKey(mokz::KeyCode::Down));
+        }
+        EXPECT_EQ(cur.candidates.selectedIndex, targetIdx);
+        return cur;
+    };
+
+    // ヘルパ: "ここではきものをぬぐ" で後続文節 seg[1]="きものを", seg[2]="ぬぐ" に選択変更し seg[0] へ戻る
+    auto setupCustomizedKokoBeta = [&](mokz::KeymapProfile profile) {
+        session.setProfile(profile);
+        session.reset();
+        (void)typeRaw("kokodehakimonowonugu");
+        auto out = sendChecked(specialKey(mokz::KeyCode::Space)); // β: ["ここでは", "着物を", "脱ぐ"]
+        EXPECT_EQ(out.preeditSegments.size(), size_t{3});
+        // seg[1] を "きものを" に変更
+        out = sendChecked(specialKey(mokz::KeyCode::Right));
+        EXPECT_EQ(out.activeSegmentIndex, 1);
+        out = sendChecked(specialKey(mokz::KeyCode::Space)); // γ (seg[1])
+        const int kimonoHiraIdx = findItemIdx(out, "きものを");
+        EXPECT_TRUE(kimonoHiraIdx >= 0);
+        out = moveToCandidate(out, kimonoHiraIdx);
+        // seg[2] へ移動し "ぬぐ" に変更
+        out = sendChecked(specialKey(mokz::KeyCode::Right));
+        EXPECT_EQ(out.activeSegmentIndex, 2);
+        const int nuguHiraIdx = findItemIdx(out, "ぬぐ");
+        EXPECT_TRUE(nuguHiraIdx >= 0);
+        out = moveToCandidate(out, nuguHiraIdx);
+        // seg[0] へ戻る（γ 維持追従 -> 確定前に seg[0] へフォーカス）
+        out = sendChecked(specialKey(mokz::KeyCode::Left));
+        out = sendChecked(specialKey(mokz::KeyCode::Left));
+        EXPECT_EQ(out.activeSegmentIndex, 0);
+        EXPECT_EQ(out.preeditSegments.size(), size_t{3});
+        EXPECT_EQ(out.preeditSegments[0].text, std::string("ここでは"));
+        EXPECT_EQ(out.preeditSegments[1].text, std::string("きものを"));
+        EXPECT_EQ(out.preeditSegments[2].text, std::string("ぬぐ"));
+        return out;
+    };
+
+    // ヘルパ: "きょうかい" で後続文節 seg[1]="回" に選択変更し seg[0] ("今日") で GAMMA に入る
+    auto setupCustomizedKyoukaiGamma = [&](mokz::KeymapProfile profile) {
+        session.setProfile(profile);
+        session.reset();
+        (void)typeRaw("kyoukai");
+        auto out = sendChecked(specialKey(mokz::KeyCode::Space)); // β: ["今日", "会"]
+        EXPECT_EQ(out.preeditSegments.size(), size_t{2});
+        out = sendChecked(specialKey(mokz::KeyCode::Right)); // seg[1]
+        EXPECT_EQ(out.activeSegmentIndex, 1);
+        out = sendChecked(specialKey(mokz::KeyCode::Space)); // γ (seg[1])
+        const int kaiAltIdx = findItemIdx(out, "回");
+        EXPECT_TRUE(kaiAltIdx >= 0);
+        out = moveToCandidate(out, kaiAltIdx);
+        out = sendChecked(specialKey(mokz::KeyCode::Left)); // seg[0] (γ 維持)
+        EXPECT_TRUE(out.candidates.visible);
+        EXPECT_EQ(out.activeSegmentIndex, 0);
+        EXPECT_EQ(out.preeditSegments.size(), size_t{2});
+        EXPECT_EQ(out.preeditSegments[0].text, std::string("今日"));
+        EXPECT_EQ(out.preeditSegments[1].text, std::string("回"));
+        return out;
+    };
+
+    // -----------------------------------------------------------------------
+    // 経路 ②: 通常候補（元文節長）復帰（mozc / msime 双方）
+    //         別区切り候補を通過しても、通常候補へ戻ると元境界＋後続文節の選択状態が完全復元されること
+    // -----------------------------------------------------------------------
+    for (mokz::KeymapProfile prof : {mokz::KeymapProfile::Mozc, mokz::KeymapProfile::MsIme}) {
+        // (a) 縮小 (-1) "ここで" を通過後に通常候補 "此処では" / "ここでは" へ復帰
+        auto out = setupCustomizedKokoBeta(prof);
+        const int altIdx  = findItemIdx(out, "ここで");
+        const int normIdx = findItemIdx(out, "此処では");
+        const int origIdx = findItemIdx(out, "ここでは");
+        EXPECT_TRUE(altIdx >= 1 && altIdx <= 3);
+        EXPECT_TRUE(normIdx >= 0);
+        EXPECT_EQ(origIdx, 0);
+
+        out = moveToCandidate(out, altIdx);
+        EXPECT_EQ(out.preeditSegments[0].text, std::string("ここで"));
+        EXPECT_EQ(out.preeditSegments[1].text, std::string("履き物を"));
+
+        out = moveToCandidate(out, normIdx);
+        EXPECT_EQ(out.preeditSegments.size(), size_t{3});
+        EXPECT_EQ(out.preeditSegments[0].text, std::string("此処では"));
+        EXPECT_EQ(out.preeditSegments[1].text, std::string("きものを"));
+        EXPECT_EQ(out.preeditSegments[2].text, std::string("ぬぐ"));
+
+        // 再度 "ここで" 通過 -> 候補 0 ("ここでは") へ復帰しても後続文節の選択状態を維持
+        out = moveToCandidate(out, altIdx);
+        EXPECT_EQ(out.preeditSegments[0].text, std::string("ここで"));
+        out = moveToCandidate(out, origIdx);
+        EXPECT_EQ(out.preeditSegments.size(), size_t{3});
+        EXPECT_EQ(out.preeditSegments[0].text, std::string("ここでは"));
+        EXPECT_EQ(out.preeditSegments[1].text, std::string("きものを"));
+        EXPECT_EQ(out.preeditSegments[2].text, std::string("ぬぐ"));
+
+        // (b) 伸長 (+2) "教会" で 1 文節へ一時統合された後に通常候補 "京" へ復帰 -> 2 文節 ["京", "回"] が復元
+        out = setupCustomizedKyoukaiGamma(prof);
+        const int churchIdx = findItemIdx(out, "教会");
+        const int kyouIdx   = findItemIdx(out, "京");
+        EXPECT_TRUE(churchIdx >= 1 && churchIdx <= 3);
+        EXPECT_TRUE(kyouIdx >= 0);
+
+        out = moveToCandidate(out, churchIdx);
+        EXPECT_EQ(out.preeditSegments.size(), size_t{1});
+        EXPECT_EQ(out.preeditSegments[0].text, std::string("教会"));
+
+        out = moveToCandidate(out, kyouIdx);
+        EXPECT_EQ(out.preeditSegments.size(), size_t{2});
+        EXPECT_EQ(out.preeditSegments[0].text, std::string("京"));
+        EXPECT_EQ(out.preeditSegments[1].text, std::string("回"));
+    }
+
+    // -----------------------------------------------------------------------
+    // 経路 ③: 末尾アクション項目「単漢字...」への移動・展開（通過後 Enter / End+Enter / 直接クリック）
+    //         "教会" (+2) を通過しても "きょう" の単漢字が展開され、後続文節 "回" も保持されること
+    // -----------------------------------------------------------------------
+    for (mokz::KeymapProfile prof : {mokz::KeymapProfile::Mozc, mokz::KeymapProfile::MsIme}) {
+        // ③a: Down で別区切り "教会" を通過 -> 「単漢字...」へ移動 -> Enter で展開
+        auto out = setupCustomizedKyoukaiGamma(prof);
+        const int churchIdx = findItemIdx(out, "教会");
+        const int kanjiTrig = findItemIdx(out, mokz::CandidateBuilder::kSingleKanjiTriggerLabel);
+        EXPECT_TRUE(churchIdx >= 1 && churchIdx <= 3);
+        EXPECT_TRUE(kanjiTrig > churchIdx);
+
+        out = moveToCandidate(out, churchIdx);
+        EXPECT_EQ(out.preeditSegments.size(), size_t{1});
+        EXPECT_EQ(out.preeditSegments[0].text, std::string("教会"));
+
+        out = moveToCandidate(out, kanjiTrig);
+        // アクション項目へフォーカスが移った時点で元の文節境界と後続文節 "回" が復元されていること
+        EXPECT_EQ(out.preeditSegments.size(), size_t{2});
+        EXPECT_EQ(out.preeditSegments[0].text, std::string("今日"));
+        EXPECT_EQ(out.preeditSegments[1].text, std::string("回"));
+
+        out = sendChecked(specialKey(mokz::KeyCode::Enter));
+        EXPECT_TRUE(out.candidates.visible);
+        EXPECT_TRUE(out.singleKanjiExpanded);
+        EXPECT_EQ(out.preeditSegments.size(), size_t{2});
+        EXPECT_EQ(out.preeditSegments[1].text, std::string("回"));
+        EXPECT_TRUE(findItemIdx(out, "京") >= 0);
+        EXPECT_TRUE(findItemIdx(out, "強") >= 0);
+
+        // ③b: 別区切り "教会" をハイライト中のまま「単漢字...」を直接クリック (selectCandidate) しても展開・保持成功
+        out = setupCustomizedKyoukaiGamma(prof);
+        out = moveToCandidate(out, churchIdx);
+        EXPECT_EQ(out.preeditSegments.size(), size_t{1});
+        out = session.selectCandidate(kanjiTrig);
+        EXPECT_TRUE(out.consumed);
+        EXPECT_TRUE(out.candidates.visible);
+        EXPECT_TRUE(out.singleKanjiExpanded);
+        EXPECT_EQ(out.preeditSegments.size(), size_t{2});
+        EXPECT_EQ(out.preeditSegments[1].text, std::string("回"));
+        EXPECT_TRUE(findItemIdx(out, "京") >= 0);
+    }
+
+    // ③c: "ここではきものをぬぐ" で縮小別区切り "ここで" を通過後に「単漢字...」を実行しても
+    //     後続文節 ["きものを", "ぬぐ"] と元の stemYomi/suffixWord が保持されること
+    {
+        auto out = setupCustomizedKokoBeta(mokz::KeymapProfile::MsIme);
+        const int altIdx    = findItemIdx(out, "ここで");
+        const int kanjiTrig = findItemIdx(out, mokz::CandidateBuilder::kSingleKanjiTriggerLabel);
+        EXPECT_TRUE(altIdx >= 1 && altIdx <= 3);
+        if (kanjiTrig >= 0) {
+            out = moveToCandidate(out, altIdx);
+            EXPECT_EQ(out.preeditSegments[0].text, std::string("ここで"));
+            out = sendChecked(specialKey(mokz::KeyCode::End)); // msime: End で末尾アクション項目へ直行
+            EXPECT_EQ(out.candidates.selectedIndex, kanjiTrig);
+            EXPECT_EQ(out.preeditSegments.size(), size_t{3});
+            EXPECT_EQ(out.preeditSegments[0].text, std::string("ここでは"));
+            EXPECT_EQ(out.preeditSegments[1].text, std::string("きものを"));
+            EXPECT_EQ(out.preeditSegments[2].text, std::string("ぬぐ"));
+            out = sendChecked(specialKey(mokz::KeyCode::Enter));
+            EXPECT_TRUE(out.singleKanjiExpanded);
+            EXPECT_EQ(out.preeditSegments.size(), size_t{3});
+            EXPECT_EQ(out.preeditSegments[1].text, std::string("きものを"));
+            EXPECT_EQ(out.preeditSegments[2].text, std::string("ぬぐ"));
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 経路 ①: Esc キャンセル
+    //  - ①a (msime): 別区切り "教会" 通過 -> 末尾「単漢字...」へ移動 -> Esc (ClosePopup) で
+    //                別区切り残骸ではなく元境界＋後続選択 ["今日", "回"] で β 復帰すること
+    //  - ①b (mozc):  別区切り "教会" / "ここで" 通過 -> Esc (CancelToComposition) で
+    //                α へ全読み無傷復元されること
+    // -----------------------------------------------------------------------
+    {
+        auto out = setupCustomizedKyoukaiGamma(mokz::KeymapProfile::MsIme);
+        const int churchIdx = findItemIdx(out, "教会");
+        const int kanjiTrig = findItemIdx(out, mokz::CandidateBuilder::kSingleKanjiTriggerLabel);
+        EXPECT_TRUE(churchIdx >= 1 && churchIdx <= 3);
+        EXPECT_TRUE(kanjiTrig > churchIdx);
+
+        out = moveToCandidate(out, churchIdx);
+        EXPECT_EQ(out.preeditSegments.size(), size_t{1});
+        // msime End で「単漢字...」へ移り Esc (ClosePopup) -> β で ["今日", "回"] が完全保持
+        out = sendChecked(specialKey(mokz::KeyCode::End));
+        EXPECT_EQ(out.candidates.selectedIndex, kanjiTrig);
+        out = sendChecked(specialKey(mokz::KeyCode::Escape));
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_FALSE(out.candidates.visible);
+        EXPECT_EQ(out.preeditSegments.size(), size_t{2});
+        EXPECT_EQ(out.preeditSegments[0].text, std::string("今日"));
+        EXPECT_EQ(out.preeditSegments[1].text, std::string("回"));
+
+        // mozc: 別区切り通過後に Esc -> α へ全読み無傷復元（変換ポップは閉じ、再変換で 3 文節復元）
+        out = setupCustomizedKokoBeta(mokz::KeymapProfile::Mozc);
+        const int altIdx = findItemIdx(out, "ここで");
+        out = moveToCandidate(out, altIdx);
+        EXPECT_EQ(out.preeditSegments[0].text, std::string("ここで"));
+        out = sendChecked(specialKey(mokz::KeyCode::Escape));
+        EXPECT_EQ(session.state(), mokz::SessionState::ALPHA);
+        EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+        EXPECT_FALSE(session.conversionPopupVisible());
+        EXPECT_EQ(joinPreedit(out), std::string("ここではきものをぬぐ"));
+
+        out = sendChecked(specialKey(mokz::KeyCode::Space));
+        EXPECT_EQ(session.state(), mokz::SessionState::BETA);
+        EXPECT_FALSE(out.candidates.visible);
+        EXPECT_EQ(out.preeditSegments.size(), size_t{3});
+        EXPECT_EQ(out.preeditSegments[0].text, std::string("ここでは"));
+    }
+
+    std::filesystem::remove_all(synthDir, ec);
+}
+
 MOKZ_TEST_MAIN()

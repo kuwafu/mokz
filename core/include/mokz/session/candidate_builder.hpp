@@ -123,7 +123,7 @@ public:
 
         const int evalEnd   = nextSegEnd;
         const int windowLen = evalEnd - start;
-        if (windowLen < 2) return;
+        if (windowLen < 2 || windowLen > static_cast<int>(hp_ime::Stage1Engine::kMaxChars)) return;
 
         const std::string windowYomi = KanaUtils::substrByUtf8Char(currentPreedit, start, windowLen);
         if (windowYomi.empty()) return;
@@ -451,16 +451,21 @@ public:
                 static_cast<size_t>(activeSeg.endChar));
         }
         if (!rawSlice.empty() && KanaUtils::hasAsciiAlpha(rawSlice)) {
+            bool truncated = false;
             const size_t len = RomajiConverter::convertAsciiToKanaFixed(
-                rawSlice, scratch.kanaBuf, FallbackScratch::kBufCap);
-            if (len > 0) {
+                rawSlice, scratch.kanaBuf, FallbackScratch::kBufCap, &truncated);
+            if (!truncated && len > 0) {
                 return std::string_view(scratch.kanaBuf, len);
+            }
+            if (truncated) {
+                return activeSeg.yomi;
             }
         }
         if (KanaUtils::hasAsciiAlpha(activeSeg.yomi)) {
+            bool truncated = false;
             const size_t len = RomajiConverter::convertAsciiToKanaFixed(
-                activeSeg.yomi, scratch.kanaBuf, FallbackScratch::kBufCap);
-            if (len > 0) {
+                activeSeg.yomi, scratch.kanaBuf, FallbackScratch::kBufCap, &truncated);
+            if (!truncated && len > 0) {
                 return std::string_view(scratch.kanaBuf, len);
             }
         }
@@ -815,9 +820,10 @@ public:
             // 3) 強制かな化したひらがな（例: made -> まで, site -> して, mokz -> もkz）
             pushCandidate(std::string(forcedKanaView));
             // 4) 全角カタカナ（例: マデ, シテ, モkz）
+            bool kataTruncated = false;
             const size_t kataLen = KanaUtils::toFullWidthKatakanaFixed(
-                forcedKanaView, scratch.kataBuf, FallbackScratch::kBufCap);
-            if (kataLen > 0) {
+                forcedKanaView, scratch.kataBuf, FallbackScratch::kBufCap, &kataTruncated);
+            if (!kataTruncated && kataLen > 0) {
                 pushCandidate(std::string(scratch.kataBuf, kataLen));
             }
         };

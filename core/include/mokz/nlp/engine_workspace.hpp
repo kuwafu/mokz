@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mokz/input/kana_utils.hpp"
 #include <cstddef>
 #include <memory>
 #include <reranker_engine.hpp>
@@ -8,11 +9,15 @@
 
 namespace mokz {
 
-// Issue #20: 英語判定文節のローマ字フォールバック・単文節検索・F6..F8 強制変換を
+// Issue #20 / AUD-03: 英語判定文節のローマ字フォールバック・単文節検索・F6..F8 強制変換を
 // 動的ヒープ確保ゼロかつ低スタック消費 (-Wstack-usage=8192 準拠) で完結させる固定長スクラッチ。
+// kMaxPreeditBytes (4096B) 全域の濁音かな -> 半角カタカナ膨張 (UTF-8 3B -> 6B) を収容できる容量を確保する。
 struct FallbackScratch {
-    static constexpr size_t kBufCap      = 512;
+    static constexpr size_t kBufCap      = kMaxPreeditBytes * 2u + 64u;
     static constexpr size_t kMaxSurfaces = 16;
+
+    static_assert(kBufCap >= kMaxPreeditBytes * 2u + 64u,
+                  "FallbackScratch::kBufCap must cover full preedit voiced halfwidth kana expansion");
 
     char                     kanaBuf[kBufCap];
     char                     kataBuf[kBufCap];
