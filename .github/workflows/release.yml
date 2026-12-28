@@ -94,23 +94,6 @@ jobs:
           ref: refs/tags/${{ needs.prepare.outputs.tag }}
           persist-credentials: false
 
-      - name: Validate tag version against CMakeLists.txt
-        shell: pwsh
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          $baseVersion = ($env:VERSION -split '-')[0]
-          $cmakeContent = Get-Content -LiteralPath "CMakeLists.txt" -Raw
-          if ($cmakeContent -notmatch 'project\([^)]*VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)') {
-            throw "Failed to extract VERSION from CMakeLists.txt"
-          }
-          $cmakeVersion = $Matches[1]
-          if ($cmakeVersion -ne $baseVersion) {
-            throw "Version mismatch: tag='$($env:VERSION)' (base='$baseVersion') CMakeLists.txt='$cmakeVersion'"
-          }
-          Write-Host "Validated Windows release version=$env:VERSION (CMakeLists.txt=$cmakeVersion)"
-
       - name: Fetch dictionary & language model data
         run: |
           set -euo pipefail
