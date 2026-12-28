@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v2.5.1)'
+        description: 'Release tag (e.g. v2.5.2)'
         required: true
         type: string
 
@@ -400,7 +400,7 @@ jobs:
           - **確定取消 Undo（`Ctrl+BackSpace`）**: `mozc` / `msime` 共通で `IDLE` かつ直前確定が有効なときのみ `Ctrl+BackSpace` で直前確定をテキスト復元し、`recordUndo()` で負のフィードバックを記録します（周囲テキストの完全一致・非読み取り専用・選択なしを確認して安全削除。別入力 / フォーカス喪失 / リセットで無効化）。
           - **`commit_on_segment_move = true`（`config.ini`）**: `β` および `γ`（1 列時）で左文節を確定しつつ次文節へ移動し、複数列グリッド表示中（`gridCols >= 2`）は離脱までグリッド内列移動を継続します。
           - **履歴削除キー**: 旧 `Shift+BackSpace` / `Shift+Delete` から、**`γ` / `η` 限定の `Ctrl+D` / `Ctrl+Delete`** へ変更しています（`learning = false` 時は no-op）。
-          - **Windows TSF の `Ctrl+*` 転送**: `OFF` 時は IPC 0 回で透過。`IDLE` 時は `lastCommit` 有効時の `Ctrl+BackSpace` のみ転送し、変換中のみ 9 キー（`Ctrl+Z/N/Enter/BS/←/→/↓/D/Delete`、`Ctrl+Shift/Alt/Win` 併用は除外）を転送します。
+          - **Windows TSF の `Ctrl+*` 転送**: `OFF` 時は IPC 0 回で透過。`IDLE` 時は `lastCommit` 有効時の `Ctrl+BackSpace` のみ転送し、変換中のみ 17 キー（`Ctrl+Z/N/Enter/BS/←/→/↓/D/Delete` + `Ctrl+H/M/G/U/I/O/P/T`、`Ctrl+Shift/Alt/Win` 併用は除外）を転送します。
 
           ---
 
