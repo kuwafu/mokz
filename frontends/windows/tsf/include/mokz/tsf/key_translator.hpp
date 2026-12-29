@@ -88,8 +88,9 @@ struct LocalMirrorState {
     bool          tempAsciiMode       = false;
     std::uint32_t charPos             = 0;
     std::uint32_t activeSegmentIndex  = 0;
-    bool          singleKanjiExpanded = false;
-    bool          canUndoLastCommit   = false;
+    bool          singleKanjiExpanded    = false;
+    bool          canUndoLastCommit      = false;
+    bool          undoInvalidatedLocally = false;
 
     // タスクバー表示・モード判定用の実効日本語入力状態（一時英語入力中は false =「A」）
     bool effectiveImeOpen() const noexcept {
@@ -103,7 +104,12 @@ struct LocalMirrorState {
         tempAsciiMode       = snap.tempAsciiMode;
         charPos             = snap.charPos;
         activeSegmentIndex  = snap.activeSegmentIndex;
-        canUndoLastCommit   = snap.canUndoLastCommit;
+        // #44/#47: IDLE で PassThrough キーによりローカル無効化済みの場合は、
+        // SetImeOpen 等が返す非変換・非確定スナップショットで canUndoLastCommit が復活しないよう抑止する。
+        if (snap.hasComposition || !snap.committedText.empty() || !snap.canUndoLastCommit) {
+            undoInvalidatedLocally = false;
+        }
+        canUndoLastCommit = undoInvalidatedLocally ? false : snap.canUndoLastCommit;
         // A-2: IPC v2 の明示的 singleKanjiExpanded フラグをそのまま反映し、
         // 文字列消失ヒューリスティックによる Shift+Left/Right・F6..F10 後の誤グリッド化を根絶する。
         singleKanjiExpanded = snap.hasComposition &&
@@ -114,14 +120,15 @@ struct LocalMirrorState {
     }
 
     void clearComposition() noexcept {
-        hasComposition      = false;
-        mode                = ipc::ImeMode::Inputting;
-        candidateVisible    = false;
-        tempAsciiMode       = false;
-        singleKanjiExpanded = false;
-        canUndoLastCommit   = false;
-        charPos             = 0;
-        activeSegmentIndex  = 0;
+        hasComposition         = false;
+        mode                   = ipc::ImeMode::Inputting;
+        candidateVisible       = false;
+        tempAsciiMode          = false;
+        singleKanjiExpanded    = false;
+        canUndoLastCommit      = false;
+        undoInvalidatedLocally = false;
+        charPos                = 0;
+        activeSegmentIndex     = 0;
     }
 };
 

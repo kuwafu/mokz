@@ -98,7 +98,7 @@ bool translateRawKeyToIpc(const LocalMirrorState& mirror,
 
     // Ctrl 併用は Ctrl+Shift/Alt/Win を伴わないホワイトリストキーのみ転送する。
     // - hasComposition == false (IDLE): lastCommit 有効時の Ctrl+BackSpace (Undo) のみ。
-    // - hasComposition == true: テーブル記載 9 キー。Ctrl+C/V/S/A 等は即通過させる。
+    // - hasComposition == true: テーブル記載 17 キー。Ctrl+C/V/S/A 等は即通過させる。
     if (raw.ctrlDown) {
         if (raw.shiftDown || raw.altDown || raw.winDown) {
             return false;
@@ -335,6 +335,12 @@ KeyDecision classifyKeyEvent(const LocalMirrorState& mirror,
         return KeyDecision::PassThrough;
     }
 
+    // 2b. pausedPreedit 中 (!imeOpen && hasComposition): サーバー側 wouldConsumePausedKey が
+    //     全 Ctrl+* を非消費で返すため、17 種の Ctrl+* も IPC 0 回で即透過する。
+    if (!mirror.imeOpen && raw.ctrlDown) {
+        return KeyDecision::PassThrough;
+    }
+
     // 3. キー変換（非対象キー・修飾単独・ショートカットは IPC なしで即通過）
     if (!translateRawKeyToIpc(mirror, raw, outKey)) {
         return KeyDecision::PassThrough;
@@ -365,7 +371,8 @@ KeyDecision classifyKeyEvent(const LocalMirrorState& mirror,
 
 void onPassThroughKeyDown(LocalMirrorState& mirror, const RawKeyInput& raw) noexcept {
     if (!mirror.hasComposition && mirror.canUndoLastCommit && !isPureModifierKey(raw.vk)) {
-        mirror.canUndoLastCommit = false;
+        mirror.canUndoLastCommit      = false;
+        mirror.undoInvalidatedLocally = true;
     }
 }
 

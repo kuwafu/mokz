@@ -159,6 +159,8 @@
 3. **`cand_node_penalties` の後段外付け**: 学習データには含まれず推論時の読み 3 文字以下のみ外付け減算（Issue `#41`）。
 4. **`alignPtr` 適用条件の不均一**: `CandidateBuilder::buildConversionCandidatesDynamic` の文節 N-best 再採点および未確定ローマ字あり時の `updateInputtingSuggestions` は `dualView = nullptr` を渡すため `en_dict.bin` / `bio_tagger.bin` が発動しない（Issue `#41`）。
 5. **長文・スクラッチ安全性**: `FallbackScratch::kBufCap` を `kMaxPreeditBytes * 2u + 64u`（8,256 B）へ拡張し、120 文字超入力のチャンク分割と `restoreGammaBackup` 配線を適用済み（`#56`, `#51`）。
+6. **未登録カタカナ・長音符結合（`#64`）**: `ViterbiEngine::mergeRawSegments` および `CandidateBuilder::extractSingleBunsetsu` で、強制境界 (`localFbSet`) 非指定かつ直前文節が接尾付属語を持たない場合に限り、(a) 句読点・括弧・記号・空白直後以外の先頭長音符 `ー` (U+30FC) を直前文節の語幹（`word`/`yomi`/`stemYomi`）へ吸収し、(b) 少なくとも一方が 1 文字の純全角カタカナ片（中黒 `・` 除く）同士を結合する（`カメラ | ケース` のような 2 文字以上同士は非結合）。
+7. **複数文節・助詞付き文節の完全一致 Recall 補完（`#65`）**: `CandidateBuilder::buildConversionCandidatesDynamic` ステップ 6 を複数文節（`size() >= 2`）および助詞付き文節（`stemYomi + suffixWord`、`exactLookupLen ∈ [1, 6]`）へ拡張し、既存上位候補の後ろへ重複排除付きで追加する。接尾結合時は句読点 POS (`2643..2658`) を除外し、`ViterbiSegment::{stemRightPosId, suffixLeftPosId}`（内部構造体のみ・IPC 非変更）を用いて `getPosCost` の相対コスト差 `<= 2000`（実モデル未参照の保守的ヒューリスティック）を検証する。
 
 ---
 
@@ -345,13 +347,13 @@ Select-String -Path "$env:LOCALAPPDATA\Mokz\logs\mokz_server.log" -Pattern "powe
   - `Ctrl` 付き `PreservedKey` なし（`isImeToggleKey` も `raw.ctrlDown` 除外）。
   - ホワイトリスト制: IDLE は `canUndoLastCommit && Ctrl+BackSpace` のみ、未確定あり時は上記 Core 17 種のみ `QueryServerTestKey` とし、他の `Ctrl+C/V/S/A/Space` 等は IPC 0 回で即 `PassThrough`。
 - **Linux Fcitx5 (`mokz_addon.cpp::translateFcitxKey`) / Linux IBus (`frontends/ibus/key_translator.cpp::translateIBusKey`)**:
-  - フロント側 `Ctrl` ホワイトリストなし（Super/Hyper 除外後、`Ctrl` 修飾ごと `MokzSession::handleKeyEvent` へ直渡し）。IME トグル（`Ctrl+Space` 等）はフレームワーク側グローバルショートカットへ委任。
-  - `tabHeld` / `tab_held` 状態遷移は共通の `mokz::nextTabHeldState()` を使用し、`Ctrl+Tab` / `Alt+Tab` / `Super+Tab` / `Meta+Tab` / `ISO_Left_Tab` での誤点灯および離上取りこぼし固着を防止。
-- **解消済み事項（Session 4〜7）**:
+  - フロント側 `Ctrl` ホワイトリストなし（Fcitx5 は `Super / Hyper / Meta`、IBus は `Mod3 (Hyper) / Mod4 (Super) / Super / Hyper / Meta` 除外後、`Ctrl` 修飾ごと `MokzSession::handleKeyEvent` へ直渡し）。IME トグル（`Ctrl+Space` 等）はフレームワーク側グローバルショートカットへ委任。
+  - `tabHeld` / `tab_held` 状態遷移は共通の `mokz::nextTabHeldState()` を使用し、`Ctrl+Tab` / `Alt+Tab` / `Super+Tab` / `Meta+Tab` / `Hyper(Mod3)+Tab` / `ISO_Left_Tab` での誤点灯および離上取りこぼし固着を防止。
+- **解消済み事項（Session 4〜7 / v2.5.3 準備パッチ）**:
   - `ETA` 状態の `Ctrl+*` / `BackSpace` 誤確定廃止（`#45` / `#62`）、Undo 周囲削除成功後の遅延 `recordUndo` 確定（`#46` / `tryApplyUndoSnapshotSync` 同期限定）、IDLE Undo クリア条件の全 OS 統一（`#47`）、`history.bin` 単一正本＋Linux 警告ログ出力（`#49`）、`nextTabHeldState()`（`#60`）。
-- **残存事項**:
-  - Windows のみ（`pausedPreedit` 中の全 `Ctrl+*` 漏洩）: IME OFF 未確定保持中は `wouldConsumePausedKey` が全 `Ctrl` を素通しする。
-  - IBus `translateIBusKey` の除外マスクに `kMetaMask` 未含有（`nextTabHeldState` 側は含み済み）。
+  - Fcitx5 `KeyState::Meta` 除外、IBus `kMetaMask` / `kMod3Mask` 除外と `kTabBlockingMask` への `kMod3Mask` 追加、Windows TSF `LocalMirrorState::undoInvalidatedLocally`（`SetImeOpen` での Undo 復活抑止・IPC 0）および `pausedPreedit` 中の `!mirror.imeOpen && raw.ctrlDown` 即透過（IPC 0）（`#44`）。
+- **残存事項（仕様どおり）**:
+  - Windows のみ（`pausedPreedit` 中の全 `Ctrl+*` 透過）: IME OFF 未確定保持中は `wouldConsumePausedKey` および TSF 入口ガードにより全 `Ctrl+*` を素通しする。
 - **この環境では確認不可（実機検証必須）**:
   - Windows 各アプリ（Chromium / Electron / Office / ターミナル / UWP）による `OnTestKeyDown` 到達前のアクセラレータ横取り、および `SetSelection`/`ShiftStart` 周囲削除の実動作。
   - Linux デスクトップ（GNOME / KDE / Wayland `text-input-v3` / XIM / GTK / Qt / Electron）による `Ctrl+Space`・`Ctrl+BackSpace`・`Ctrl+D`・`Ctrl+N` 横取りと `SurroundingText` 対応状況。

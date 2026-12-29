@@ -302,4 +302,20 @@ MOKZ_TEST(Issue60_TabHeldStateTransitionGuards) {
     EXPECT_TRUE(held);
 }
 
+// #44: IBus 修飾マスク定数（Mod3/Hyper・Meta）および tabHeld 抑止契約
+// （translateIBusKey の除外実動テストは mokz_ibus_key_translator をリンクする test_ibus_frontend 側で実施）
+MOKZ_TEST(Issue44_IBusMetaAndMod3ExclusionGuards) {
+    using namespace mokz::ibus_fe;
+    EXPECT_EQ(kMod3Mask, 1u << 5);
+    EXPECT_EQ(kMetaMask, 1u << 28);
+
+    constexpr std::uint32_t kTabBlock =
+        kShiftMask | kControlMask | kMod1Mask | kMod3Mask |
+        kMod4Mask | kSuperMask | kHyperMask | kMetaMask;
+    EXPECT_FALSE(mokz::nextTabHeldState(
+        false, mokz::TabChordEventInfo{false, true, false, false, false, (kMod3Mask & kTabBlock) != 0u}));
+    EXPECT_FALSE(mokz::nextTabHeldState(
+        false, mokz::TabChordEventInfo{false, true, false, false, false, (kMetaMask & kTabBlock) != 0u}));
+}
+
 MOKZ_TEST_MAIN()

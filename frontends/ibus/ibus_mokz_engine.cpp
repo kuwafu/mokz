@@ -15,6 +15,7 @@ static_assert(mokz::ibus_fe::kShiftMask   == static_cast<std::uint32_t>(IBUS_SHI
 static_assert(mokz::ibus_fe::kLockMask    == static_cast<std::uint32_t>(IBUS_LOCK_MASK));
 static_assert(mokz::ibus_fe::kControlMask == static_cast<std::uint32_t>(IBUS_CONTROL_MASK));
 static_assert(mokz::ibus_fe::kMod1Mask    == static_cast<std::uint32_t>(IBUS_MOD1_MASK));
+static_assert(mokz::ibus_fe::kMod3Mask    == static_cast<std::uint32_t>(IBUS_MOD3_MASK));
 static_assert(mokz::ibus_fe::kMod4Mask    == static_cast<std::uint32_t>(IBUS_MOD4_MASK));
 static_assert(mokz::ibus_fe::kSuperMask   == static_cast<std::uint32_t>(IBUS_SUPER_MASK));
 static_assert(mokz::ibus_fe::kHyperMask   == static_cast<std::uint32_t>(IBUS_HYPER_MASK));
@@ -362,6 +363,7 @@ gboolean ibus_mokz_engine_process_key_event(IBusEngine* engine,
         mokz::ibus_fe::kShiftMask |
         mokz::ibus_fe::kControlMask |
         mokz::ibus_fe::kMod1Mask |
+        mokz::ibus_fe::kMod3Mask |
         mokz::ibus_fe::kMod4Mask |
         mokz::ibus_fe::kSuperMask |
         mokz::ibus_fe::kHyperMask |

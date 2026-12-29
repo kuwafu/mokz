@@ -1168,4 +1168,357 @@ MOKZ_TEST(Issue45And62And55_EtaCtrlKeysBackSpaceCancelAndShiftSpace) {
     fs::remove_all(workDir, ec);
 }
 
+// Issue #64: 未登録カタカナ＋長音「ー」分裂防止（語幹吸収・1文字カタカナ片結合・非結合境界・candidates 整合）
+MOKZ_TEST(Issue64_KatakanaFragmentAndProlongedMarkMerge) {
+    using mokz::POS_ADJ;
+    using mokz::POS_NOUN;
+    using mokz::POS_PARTICLE;
+    using mokz::ViterbiEngine;
+    using RawSeg = ViterbiEngine::RawSegment;
+
+    auto mkRaw = [](int s, int e, std::string w, std::string y, mokz::POS p = POS_NOUN,
+                    uint16_t lpos = 1851u, uint16_t rpos = 1851u) {
+        return RawSeg{s, e, std::move(w), y, y, "", p, false, lpos, rpos, rpos, 0u};
+    };
+
+    // 1. ワ|ン|ラ|イ|ナ|ー|という|最適な -> ワンライナーという | 最適な
+    {
+        const std::vector<RawSeg> input = {
+            mkRaw(0, 1, "ワ", "わ"),
+            mkRaw(1, 2, "ン", "ん"),
+            mkRaw(2, 3, "ラ", "ら"),
+            mkRaw(3, 4, "イ", "い"),
+            mkRaw(4, 5, "ナ", "な"),
+            mkRaw(5, 6, "ー", "ー"),
+            mkRaw(6, 9, "という", "という", POS_PARTICLE, 300u, 300u),
+            mkRaw(9, 12, "最適な", "さいてきな", POS_ADJ, 2200u, 2200u),
+        };
+        const auto merged = ViterbiEngine::mergeRawSegments(input, {});
+        EXPECT_EQ(merged.size(), size_t{2});
+        EXPECT_EQ(merged[0].word, std::string("ワンライナーという"));
+        EXPECT_EQ(merged[0].yomi, std::string("わんらいなーという"));
+        EXPECT_EQ(merged[0].stemYomi, std::string("わんらいなー"));
+        EXPECT_EQ(merged[0].suffixWord, std::string("という"));
+        EXPECT_EQ(merged[0].suffixLeftPosId, static_cast<uint16_t>(300u));
+        EXPECT_EQ(merged[1].word, std::string("最適な"));
+
+        // CandidateBuilder 側でも候補 0 が "ワ" に戻らず "ワンライナーという" を維持すること
+        mokz::EngineRuntime rt;
+        mokz::EngineWorkspace ws;
+        std::vector<mokz::ViterbiSegment> vSegs = {
+            mokz::ViterbiSegment{
+                merged[0].startChar, merged[0].endChar,
+                merged[0].word, merged[0].yomi, merged[0].stemYomi, merged[0].suffixWord,
+                0, false, merged[0].stemRightPosId, merged[0].suffixLeftPosId},
+            mokz::ViterbiSegment{
+                merged[1].startChar, merged[1].endChar,
+                merged[1].word, merged[1].yomi, merged[1].stemYomi, merged[1].suffixWord,
+                0, false, merged[1].stemRightPosId, merged[1].suffixLeftPosId},
+        };
+        std::vector<mokz::CandidateEntry> entries;
+        mokz::CandidateBuilder::buildConversionCandidatesDynamic(
+            rt, ws, "わんらいなーというさいてきな", "", vSegs, 0, entries);
+        EXPECT_TRUE(!entries.empty());
+        EXPECT_EQ(entries[0].text, std::string("ワンライナーという"));
+    }
+
+    // 2. 先頭長音「ー」が後続助詞に付いたノード ("ーという") でも「ー」だけ語幹へ吸収し、
+    //    "という" を接尾付属語として分離維持すること
+    {
+        const std::vector<RawSeg> input = {
+            mkRaw(0, 5, "ワンライナ", "わんらいな"),
+            mkRaw(5, 9, "ーという", "ーという", POS_PARTICLE, 300u, 300u),
+        };
+        const auto merged = ViterbiEngine::mergeRawSegments(input, {});
+        EXPECT_EQ(merged.size(), size_t{1});
+        EXPECT_EQ(merged[0].word, std::string("ワンライナーという"));
+        EXPECT_EQ(merged[0].stemYomi, std::string("わんらいなー"));
+        EXPECT_EQ(merged[0].suffixWord, std::string("という"));
+    }
+
+    // 3. コンテ|ナ|ー -> コンテナー / ブロック|チェ|ー|ン -> ブロック | チェーン
+    {
+        const auto c1 = ViterbiEngine::mergeRawSegments({
+            mkRaw(0, 3, "コンテ", "こんて"),
+            mkRaw(3, 4, "ナ", "な"),
+            mkRaw(4, 5, "ー", "ー"),
+        }, {});
+        EXPECT_EQ(c1.size(), size_t{1});
+        EXPECT_EQ(c1[0].word, std::string("コンテナー"));
+        EXPECT_EQ(c1[0].stemYomi, std::string("こんてなー"));
+
+        const auto c2 = ViterbiEngine::mergeRawSegments({
+            mkRaw(0, 4, "ブロック", "ぶろっく"),
+            mkRaw(4, 6, "チェ", "ちぇ"),
+            mkRaw(6, 7, "ー", "ー"),
+            mkRaw(7, 8, "ン", "ん"),
+        }, {});
+        EXPECT_EQ(c2.size(), size_t{2});
+        EXPECT_EQ(c2[0].word, std::string("ブロック"));
+        EXPECT_EQ(c2[1].word, std::string("チェーン"));
+    }
+
+    // 4. カメラ|ケース（2文字以上同士）は非結合
+    {
+        const auto merged = ViterbiEngine::mergeRawSegments({
+            mkRaw(0, 3, "カメラ", "かめら"),
+            mkRaw(3, 6, "ケース", "けーす"),
+        }, {});
+        EXPECT_EQ(merged.size(), size_t{2});
+        EXPECT_EQ(merged[0].word, std::string("カメラ"));
+        EXPECT_EQ(merged[1].word, std::string("ケース"));
+    }
+
+    // 5. localFbSet（強制境界）が指定されている場合は「ー」も 1 文字カタカナも非結合
+    {
+        const std::vector<RawSeg> input = {
+            mkRaw(0, 5, "ワンライナ", "わんらいな"),
+            mkRaw(5, 6, "ー", "ー"),
+        };
+        const auto merged = ViterbiEngine::mergeRawSegments(input, {5});
+        EXPECT_EQ(merged.size(), size_t{2});
+        EXPECT_EQ(merged[0].word, std::string("ワンライナ"));
+        EXPECT_EQ(merged[1].word, std::string("ー"));
+    }
+
+    // 6. 「 / 。 / ・ 直後の「ー」非吸収、中黒「・」非結合
+    {
+        for (const char* punct : {"「", "。", "・"}) {
+            const auto merged = ViterbiEngine::mergeRawSegments({
+                mkRaw(0, 1, punct, punct, mokz::POS_PUNCT, 2643u, 2643u),
+                mkRaw(1, 2, "ー", "ー"),
+            }, {});
+            EXPECT_EQ(merged.size(), size_t{2});
+            EXPECT_EQ(merged[0].word, std::string(punct));
+            EXPECT_EQ(merged[1].word, std::string("ー"));
+        }
+        const auto dotKata = ViterbiEngine::mergeRawSegments({
+            mkRaw(0, 1, "ワ", "わ"),
+            mkRaw(1, 2, "・", "・", mokz::POS_PUNCT, 2643u, 2643u),
+            mkRaw(2, 3, "ン", "ん"),
+        }, {});
+        EXPECT_EQ(dotKata.size(), size_t{3});
+    }
+}
+
+// Issue #65: 複数文節・助詞付き文節での exactLookupTokens Recall 補完と非文法結合ガード
+MOKZ_TEST(Issue65_MultiSegmentAndSuffixExactLookupRecall) {
+    namespace fs = std::filesystem;
+    const fs::path workDir = fs::temp_directory_path() / "mokz_test_issue65_recall";
+    std::error_code ec;
+    fs::remove_all(workDir, ec);
+    fs::create_directories(workDir, ec);
+
+    struct DictItem {
+        std::string yomi;
+        std::string surf;
+        uint16_t    pos;
+        int16_t     cost;
+    };
+    const std::vector<DictItem> entries = {
+        {"きがい", "危害", 1851u, 2400},
+        {"きがい", "きがい", 1851u, 2500},
+        {"きがい", "機外", 1851u, 2520},
+        {"きがい", "候0", 1851u, 2530},
+        {"きがい", "候1", 1851u, 2540},
+        {"きがい", "候2", 1851u, 2550},
+        {"きがい", "候3", 1851u, 2560},
+        {"きがい", "候4", 1851u, 2570},
+        {"きがい", "候5", 1851u, 2580},
+        {"きがい", "候6", 1851u, 2590},
+        {"きがい", "候7", 1851u, 2600},
+        {"きがい", "候8", 1851u, 2610},
+        {"きがい", "気概", 1851u, 3200},
+        {"きがい", "己亥", 1851u, 3300},
+        {"きがい", "木飼", 1923u, 3400},
+        {"きがい", "期外NG", 12u, 3500},    // 副詞相当: が(369) への接続コスト差 4000 > 2000 で除外されるべき
+        {"きがい", "、NG", 2643u, 3550},     // 句読点 POS: 接尾結合から除外されるべき
+        {"が", "が", 369u, 1000},
+        {"ある", "ある", 500u, 1200},
+        {"です", "です", 172u, 1200},
+    };
+
+    marisa::Keyset ks;
+    std::map<std::string, std::vector<DictItem>> grouped;
+    for (const auto& e : entries) grouped[e.yomi].push_back(e);
+    for (const auto& [y, _] : grouped) ks.push_back(y.c_str(), y.size());
+    marisa::Trie trie;
+    trie.build(ks);
+
+    const fs::path triePath = workDir / "tmp.marisa";
+    trie.save(triePath.string().c_str());
+    std::ifstream tif(triePath, std::ios::binary);
+    std::vector<char> trieBytes((std::istreambuf_iterator<char>(tif)),
+                                std::istreambuf_iterator<char>());
+    tif.close();
+    fs::remove(triePath, ec);
+
+    std::vector<uint32_t> tokenOffsets(trie.size() + 1u, 0u);
+    std::vector<hp_ime::WordToken> tokens;
+    std::string strPool;
+    marisa::Agent ag;
+    std::vector<std::vector<DictItem>> byId(trie.size());
+    for (const auto& [y, vec] : grouped) {
+        ag.set_query(y.c_str(), y.size());
+        if (trie.lookup(ag)) byId[ag.key().id()] = vec;
+    }
+    for (size_t id = 0; id < trie.size(); ++id) {
+        tokenOffsets[id] = static_cast<uint32_t>(tokens.size());
+        for (const auto& e : byId[id]) {
+            hp_ime::WordToken wt{};
+            wt.string_offset = static_cast<uint32_t>(strPool.size());
+            strPool.append(e.surf);
+            strPool.push_back('\0');
+            wt.left_pos_id  = e.pos;
+            wt.right_pos_id = e.pos;
+            wt.cost         = e.cost;
+            wt.flags        = 0u;
+            tokens.push_back(wt);
+        }
+    }
+    tokenOffsets[trie.size()] = static_cast<uint32_t>(tokens.size());
+
+    constexpr uint32_t kPosDim = 2672u;
+    std::vector<int16_t> posMatrix(static_cast<size_t>(kPosDim) * kPosDim, 500);
+    for (uint32_t r = 0; r < kPosDim; ++r) {
+        posMatrix[static_cast<size_t>(r) * kPosDim + 0u] = 0;
+    }
+    posMatrix[static_cast<size_t>(1851u) * kPosDim + 369u] = 500;
+    posMatrix[static_cast<size_t>(1923u) * kPosDim + 369u] = 900;  // 差分 +400 <= 2000 (許可)
+    posMatrix[static_cast<size_t>(12u)   * kPosDim + 369u] = 4500; // 差分 +4000 > 2000 (拒否)
+
+    hp_ime::DictHeader dh{};
+    std::memcpy(dh.magic, "MYIMEDIC", 8);
+    dh.version                 = 1u;
+    dh.marisa_size             = static_cast<uint32_t>(trieBytes.size());
+    dh.marisa_offset           = hp_ime::align64(sizeof(hp_ime::DictHeader));
+    const uint64_t tokOff      = hp_ime::align64(dh.marisa_offset + dh.marisa_size);
+    const uint64_t tokOffBytes = (static_cast<uint64_t>(trie.size()) + 1ULL) * sizeof(uint32_t);
+    dh.token_table_offset      = hp_ime::align64(tokOff + tokOffBytes);
+    dh.token_count             = static_cast<uint32_t>(tokens.size());
+    dh.token_stride            = sizeof(hp_ime::WordToken);
+    dh.string_pool_offset =
+        hp_ime::align64(dh.token_table_offset + tokens.size() * sizeof(hp_ime::WordToken));
+    dh.string_pool_size   = static_cast<uint32_t>(strPool.size());
+    dh.pos_count          = kPosDim;
+    dh.pos_matrix_offset  = hp_ime::align64(dh.string_pool_offset + dh.string_pool_size);
+    const uint64_t totalDictSize = dh.pos_matrix_offset + posMatrix.size() * sizeof(int16_t);
+
+    std::vector<char> dictBuf(totalDictSize, 0);
+    std::memcpy(dictBuf.data(), &dh, sizeof(dh));
+    std::memcpy(dictBuf.data() + dh.marisa_offset, trieBytes.data(), trieBytes.size());
+    std::memcpy(dictBuf.data() + tokOff, tokenOffsets.data(), tokOffBytes);
+    std::memcpy(dictBuf.data() + dh.token_table_offset, tokens.data(),
+                tokens.size() * sizeof(hp_ime::WordToken));
+    std::memcpy(dictBuf.data() + dh.string_pool_offset, strPool.data(), strPool.size());
+    std::memcpy(dictBuf.data() + dh.pos_matrix_offset, posMatrix.data(),
+                posMatrix.size() * sizeof(int16_t));
+    {
+        std::ofstream ofs(workDir / "dict.bin", std::ios::binary | std::ios::trunc);
+        ofs.write(dictBuf.data(), static_cast<std::streamsize>(dictBuf.size()));
+    }
+
+    hp_ime::KenLM4Header lh{};
+    std::memcpy(lh.magic, "MYKENLM4", 8);
+    lh.version = 1u;
+    const uint64_t lmOff =
+        hp_ime::align64(sizeof(hp_ime::KenLM4Header) + sizeof(hp_ime::QuantCodebook));
+    for (int i = 0; i < 4; ++i) {
+        lh.counts[i]  = 0u;
+        lh.offsets[i] = lmOff;
+    }
+    std::vector<char> lmBuf(lmOff, 0);
+    std::memcpy(lmBuf.data(), &lh, sizeof(lh));
+    {
+        std::ofstream ofs(workDir / "kenlm.binary", std::ios::binary | std::ios::trunc);
+        ofs.write(lmBuf.data(), static_cast<std::streamsize>(lmBuf.size()));
+    }
+
+    constexpr uint32_t kVocab = 16u;
+    auto align64Sz = [](size_t v) { return (v + 63u) & ~size_t(63u); };
+    hp_ime::RerankerHeader rhdr{};
+    std::memcpy(rhdr.magic, "MYGRULM1", 8);
+    rhdr.version         = 1u;
+    rhdr.vocab_size      = kVocab;
+    rhdr.embed_dim       = 64u;
+    rhdr.hidden_dim      = 128u;
+    rhdr.num_layers      = 2u;
+    rhdr.char_map_count  = 1u;
+    rhdr.char_map_offset = 64u;
+    rhdr.weights_offset  = 128u;
+    size_t off           = rhdr.weights_offset;
+    auto advance         = [&](size_t len) { off = align64Sz(off + len); };
+    advance(kVocab * 64u); advance(kVocab * sizeof(float));
+    advance(384u * 64u); advance(384u * sizeof(float)); advance(384u * sizeof(float));
+    advance(384u * 128u); advance(384u * sizeof(float)); advance(384u * sizeof(float));
+    advance(384u * 128u); advance(384u * sizeof(float)); advance(384u * sizeof(float));
+    advance(384u * 128u); advance(384u * sizeof(float)); advance(384u * sizeof(float));
+    advance(64u * 128u); advance(64u * sizeof(float)); advance(64u * sizeof(float));
+    advance(kVocab * sizeof(float));
+    std::vector<char> rrBuf(off, 0);
+    std::memcpy(rrBuf.data(), &rhdr, sizeof(rhdr));
+    {
+        std::ofstream ofs(workDir / "reranker.bin", std::ios::binary | std::ios::trunc);
+        ofs.write(rrBuf.data(), static_cast<std::streamsize>(rrBuf.size()));
+    }
+
+    mokz::EngineRuntime rt;
+    EXPECT_TRUE(rt.initEnginesOnly(workDir));
+    mokz::EngineWorkspace ws;
+
+    auto containsText = [](const std::vector<mokz::CandidateEntry>& entries, std::string_view target) {
+        for (const auto& e : entries) {
+            if (e.text == target) return true;
+        }
+        return false;
+    };
+
+    // 1. convertToSegments が stemRightPosId / suffixLeftPosId を保持すること
+    {
+        const auto segs = mokz::ViterbiEngine::convertToSegments(
+            rt, ws, "きがいがある", mokz::emptyIntSet());
+        EXPECT_TRUE(segs.size() >= 2u);
+        EXPECT_EQ(segs[0].stemYomi, std::string("きがい"));
+        EXPECT_EQ(segs[0].suffixWord, std::string("が"));
+        EXPECT_EQ(segs[0].stemRightPosId, static_cast<uint16_t>(1851u));
+        EXPECT_EQ(segs[0].suffixLeftPosId, static_cast<uint16_t>(369u));
+    }
+
+    // 2. 複数文節 + 助詞付き (size()==2, stemYomi+suffixWord):
+    //    nbestStem (上位8件) から漏れた「気概が」「己亥が」「木飼が」が復元され、
+    //    1 位「危害が」は崩れず、非文法・句読点 POS の「期外NGが」「、NGが」は除外されること
+    {
+        const std::vector<mokz::ViterbiSegment> segs = {
+            mokz::ViterbiSegment{0, 4, "危害が", "きがいが", "きがい", "が", 0, false, 1851u, 369u},
+            mokz::ViterbiSegment{4, 6, "ある", "ある", "ある", "", 0, false, 500u, 0u},
+        };
+        std::vector<mokz::CandidateEntry> entries;
+        mokz::CandidateBuilder::buildConversionCandidatesDynamic(
+            rt, ws, "きがいがある", "", segs, 0, entries);
+        EXPECT_TRUE(!entries.empty());
+        EXPECT_EQ(entries[0].text, std::string("危害が"));
+        EXPECT_TRUE(containsText(entries, "気概が"));
+        EXPECT_TRUE(containsText(entries, "己亥が"));
+        EXPECT_TRUE(containsText(entries, "木飼が"));
+        EXPECT_FALSE(containsText(entries, "期外NGが"));
+        EXPECT_FALSE(containsText(entries, "、NGが"));
+    }
+
+    // 3. 複数文節 + 助詞なし (size()==2, suffixWord.empty()): ステップ 6 で「気概」が復元されること
+    {
+        const std::vector<mokz::ViterbiSegment> segs = {
+            mokz::ViterbiSegment{0, 3, "危害", "きがい", "きがい", "", 0, false, 1851u, 0u},
+            mokz::ViterbiSegment{3, 5, "です", "です", "です", "", 0, false, 172u, 0u},
+        };
+        std::vector<mokz::CandidateEntry> entries;
+        mokz::CandidateBuilder::buildConversionCandidatesDynamic(
+            rt, ws, "きがいです", "", segs, 0, entries);
+        EXPECT_TRUE(!entries.empty());
+        EXPECT_EQ(entries[0].text, std::string("危害"));
+        EXPECT_TRUE(containsText(entries, "気概"));
+    }
+
+    fs::remove_all(workDir, ec);
+}
+
 MOKZ_TEST_MAIN()

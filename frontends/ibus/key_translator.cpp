@@ -52,8 +52,8 @@ mokz::KeyEvent translateIBusKey(std::uint32_t keyval,
         return ev;
     }
 
-    // Super (Mod4) / Hyper 修飾付きショートカット（GNOME の Super+Space 等）は常に透過
-    if ((state & (kMod4Mask | kSuperMask | kHyperMask)) != 0u) {
+    // Super (Mod4) / Hyper (Mod3/Hyper) / Meta 修飾付きショートカット（GNOME の Super+Space 等）は常に透過
+    if ((state & (kMod3Mask | kMod4Mask | kSuperMask | kHyperMask | kMetaMask)) != 0u) {
         return ev;
     }
 

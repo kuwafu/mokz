@@ -17,6 +17,7 @@ inline constexpr std::uint32_t kShiftMask   = 1u << 0;  // IBUS_SHIFT_MASK
 inline constexpr std::uint32_t kLockMask    = 1u << 1;  // IBUS_LOCK_MASK
 inline constexpr std::uint32_t kControlMask = 1u << 2;  // IBUS_CONTROL_MASK
 inline constexpr std::uint32_t kMod1Mask    = 1u << 3;  // IBUS_MOD1_MASK (Alt)
+inline constexpr std::uint32_t kMod3Mask    = 1u << 5;  // IBUS_MOD3_MASK (Hyper)
 inline constexpr std::uint32_t kMod4Mask    = 1u << 6;  // IBUS_MOD4_MASK (Super)
 inline constexpr std::uint32_t kSuperMask   = 1u << 26; // IBUS_SUPER_MASK
 inline constexpr std::uint32_t kHyperMask   = 1u << 27; // IBUS_HYPER_MASK
@@ -88,7 +89,7 @@ constexpr bool isPureModifierKeyval(std::uint32_t keyval) noexcept {
 }
 
 // IBus の (keyval, keycode, state) を mokz::KeyEvent へ変換する純粋関数。
-// キーリリース・Super/Hyper 修飾・IME トグルキー・未対応キーは KeyCode::Unknown（非消費）を返す。
+// キーリリース・Super/Hyper/Meta 修飾・IME トグルキー・未対応キーは KeyCode::Unknown（非消費）を返す。
 // tabHeld == true かつ無修飾の '1'..'9'（テンキー含む）には KeyMod_Tab を付与する（Issue #14 パリティ）。
 mokz::KeyEvent translateIBusKey(std::uint32_t keyval,
                                 std::uint32_t keycode,

@@ -27,14 +27,16 @@ inline const std::set<int>& emptyIntSet() {
 }
 
 struct ViterbiSegment {
-    int         startChar      = 0;
-    int         endChar        = 0;
+    int         startChar       = 0;
+    int         endChar         = 0;
     std::string word;
     std::string yomi;
     std::string stemYomi;
     std::string suffixWord;
-    int         candidateIndex = 0;
-    bool        isEnglishNode  = false;
+    int         candidateIndex  = 0;
+    bool        isEnglishNode   = false;
+    uint16_t    stemRightPosId  = 0;
+    uint16_t    suffixLeftPosId = 0;
 };
 
 class ViterbiEngine {
@@ -842,17 +844,6 @@ private:
             }
         }
 
-        struct RawSegment {
-            int         startChar;
-            int         endChar;
-            std::string word;
-            std::string yomi;
-            std::string stemYomi;
-            std::string suffixWord;
-            POS         pos;
-            bool        isEnglishNode = false;
-        };
-
         std::vector<RawSegment> rawSegments;
         if (bestIdx < segLists.size() && !segLists[bestIdx].empty()) {
             for (const auto& seg : segLists[bestIdx]) {
@@ -881,7 +872,8 @@ private:
                 }
                 const bool isEn = ((seg.flags & hp_ime::kBeamFlagEnglish) != 0u);
                 rawSegments.push_back(RawSegment{
-                    startChar, endChar, std::move(surface), yomi, yomi, "", pos, isEn
+                    startChar, endChar, std::move(surface), yomi, yomi, "", pos, isEn,
+                    seg.left_pos_id, seg.right_pos_id, seg.right_pos_id, 0u
                 });
             }
         }
@@ -909,44 +901,7 @@ private:
         }
 
         std::set<int> localFbSet(fbVec.begin(), fbVec.end());
-        std::vector<RawSegment> chunks;
-        chunks.reserve(rawSegments.size());
-
-        for (const auto& seg : rawSegments) {
-            bool merged = false;
-
-            if (!chunks.empty() && localFbSet.count(seg.startChar) == 0) {
-                auto& back = chunks.back();
-
-                const bool mergeFunction  = isFunctionPos(seg.pos);
-                const bool mergePrefix    = (back.pos == POS_PREFIX);
-                const bool mergeVerbAux   = (back.pos == POS_VERB && seg.pos == POS_AUX);
-                const bool mergeEnCompound =
-                    back.isEnglishNode && seg.isEnglishNode &&
-                    back.suffixWord.empty() && seg.suffixWord.empty();
-
-                if (mergeFunction || mergePrefix || mergeVerbAux || mergeEnCompound) {
-                    back.endChar = seg.endChar;
-                    back.word += seg.word;
-                    back.yomi += seg.yomi;
-
-                    if (mergeEnCompound) {
-                        back.stemYomi += seg.stemYomi;
-                    } else if (isFunctionPos(seg.pos)) {
-                        back.suffixWord += seg.word;
-                    }
-                    if (back.pos == POS_PREFIX) {
-                        back.pos = seg.pos;
-                    }
-                    back.isEnglishNode = back.isEnglishNode || seg.isEnglishNode;
-                    merged = true;
-                }
-            }
-
-            if (!merged) {
-                chunks.push_back(seg);
-            }
-        }
+        std::vector<RawSegment> chunks = mergeRawSegments(rawSegments, localFbSet);
 
         // Issue #10 / #38: 複数桁の漢数字断片（例: [1][万][5][戦][7][百], [に][線に][十六年に]）を単一文節へ統合
         if (chunks.size() >= 2) {
@@ -1003,6 +958,7 @@ private:
                     }
                     mergedSeg.word = std::move(bestSurface) + mergedSeg.suffixWord;
                     mergedSeg.pos  = chunks[bestEnd].pos;
+                    mergedSeg.suffixLeftPosId = chunks[bestEnd].suffixLeftPosId;
                     numMerged.push_back(std::move(mergedSeg));
                     i = bestEnd + 1;
                 } else {
@@ -1042,6 +998,7 @@ private:
                                 mergedSeg.word = chunks[i].word + chunks[i + 1].word;
                             }
                             mergedSeg.pos = chunks[i + 1].pos;
+                            mergedSeg.suffixLeftPosId = chunks[i + 1].suffixLeftPosId;
                             counterMerged.push_back(std::move(mergedSeg));
                             ++i;
                             continue;
@@ -1079,13 +1036,176 @@ private:
                 baseCharOffset + chunk.endChar,
                 std::move(chunk.word), std::move(chunk.yomi),
                 std::move(chunk.stemYomi), std::move(chunk.suffixWord),
-                0, chunk.isEnglishNode
+                0, chunk.isEnglishNode,
+                chunk.stemRightPosId, chunk.suffixLeftPosId
             });
         }
 
         return segments;
     }
 
+public:
+    struct RawSegment {
+        int         startChar       = 0;
+        int         endChar         = 0;
+        std::string word;
+        std::string yomi;
+        std::string stemYomi;
+        std::string suffixWord;
+        POS         pos             = POS_NOUN;
+        bool        isEnglishNode   = false;
+        uint16_t    leftPosId       = 0;
+        uint16_t    rightPosId      = 0;
+        uint16_t    stemRightPosId  = 0;
+        uint16_t    suffixLeftPosId = 0;
+    };
+
+    // Issue #64: 中黒「・」(U+30FB) を除外した純全角カタカナ（長音符「ー」含む）判定
+    static bool isPureKatakanaWord(std::string_view s) noexcept {
+        return hp_ime::isPureKatakana(s) &&
+               s.find("\xE3\x83\xBB") == std::string_view::npos;
+    }
+
+    // Issue #64: 先頭に連続する長音符「ー」(U+30FC, UTF-8: E3 83 BC) のバイト数を返す
+    static size_t leadingProlongedMarkBytes(std::string_view s) noexcept {
+        size_t pos = 0;
+        while (pos + 3u <= s.size() &&
+               s[pos] == '\xE3' && s[pos + 1u] == '\x83' && s[pos + 2u] == '\xBC') {
+            pos += 3u;
+        }
+        return pos;
+    }
+
+    // Issue #64: 直前文節の末尾が句読点・括弧・記号・空白でなく、かつ接尾付属語を持たない場合に
+    //            長音符「ー」の語幹吸収を許可する
+    static bool canAbsorbProlongedMarkAfter(std::string_view prevWord,
+                                            std::string_view prevSuffix) noexcept {
+        if (!prevSuffix.empty() || prevWord.empty()) return false;
+        uint32_t lastCp = 0u;
+        for (size_t pos = 0; pos < prevWord.size();) {
+            lastCp = KanaUtils::decodeUtf8(prevWord, pos);
+        }
+        if (lastCp == 0u || KanaUtils::isJapanesePunctuationOrSymbol(lastCp)) {
+            return false;
+        }
+        if (lastCp == ' ' || lastCp == '\t' || lastCp == '\n' || lastCp == '\r') {
+            return false;
+        }
+        if ((lastCp >= 0x21u && lastCp <= 0x2Fu) ||
+            (lastCp >= 0x3Au && lastCp <= 0x40u) ||
+            (lastCp >= 0x5Bu && lastCp <= 0x60u) ||
+            (lastCp >= 0x7Bu && lastCp <= 0x7Eu)) {
+            return false;
+        }
+        return true;
+    }
+
+    // Issue #64: 少なくとも一方が 1 文字の純全角カタカナ片である連続カタカナ結合判定
+    //            （例: ワ+ン+ラ+イ+ナ+ー -> ワンライナー、カメラ+ケース -> 非結合）
+    static bool shouldMergeKatakanaFragment(std::string_view prevWord,
+                                            std::string_view prevSuffix,
+                                            std::string_view nextWord) noexcept {
+        if (!prevSuffix.empty()) return false;
+        if (!isPureKatakanaWord(prevWord) || !isPureKatakanaWord(nextWord)) return false;
+        return KanaUtils::countUtf8Chars(prevWord) == 1u ||
+               KanaUtils::countUtf8Chars(nextWord) == 1u;
+    }
+
+    static std::vector<RawSegment> mergeRawSegments(const std::vector<RawSegment>& rawSegments,
+                                                    const std::set<int>& localFbSet) {
+        std::vector<RawSegment> chunks;
+        chunks.reserve(rawSegments.size());
+
+        auto tryMergeSingle = [&](const RawSegment& seg) -> bool {
+            if (chunks.empty() || localFbSet.count(seg.startChar) != 0) {
+                return false;
+            }
+            auto& back = chunks.back();
+
+            const bool mergeFunction   = isFunctionPos(seg.pos);
+            const bool mergePrefix     = (back.pos == POS_PREFIX);
+            const bool mergeVerbAux    = (back.pos == POS_VERB && seg.pos == POS_AUX);
+            const bool mergeEnCompound =
+                back.isEnglishNode && seg.isEnglishNode &&
+                back.suffixWord.empty() && seg.suffixWord.empty();
+            const bool mergeKatakanaFrag =
+                shouldMergeKatakanaFragment(back.word, back.suffixWord, seg.word);
+
+            if (!mergeFunction && !mergePrefix && !mergeVerbAux &&
+                !mergeEnCompound && !mergeKatakanaFrag) {
+                return false;
+            }
+
+            const bool wasSuffixEmpty = back.suffixWord.empty();
+            back.endChar = seg.endChar;
+            back.word += seg.word;
+            back.yomi += seg.yomi;
+
+            if (mergeEnCompound || (!mergeFunction && !mergePrefix && !mergeVerbAux && mergeKatakanaFrag)) {
+                back.stemYomi += seg.stemYomi.empty() ? seg.yomi : seg.stemYomi;
+                back.stemRightPosId = seg.rightPosId;
+            } else if (isFunctionPos(seg.pos)) {
+                if (wasSuffixEmpty) {
+                    back.suffixLeftPosId = seg.leftPosId;
+                }
+                back.suffixWord += seg.word;
+            }
+            if (back.pos == POS_PREFIX) {
+                back.pos = seg.pos;
+                if (!isFunctionPos(seg.pos)) {
+                    back.stemRightPosId = seg.rightPosId;
+                }
+            }
+            back.isEnglishNode = back.isEnglishNode || seg.isEnglishNode;
+            return true;
+        };
+
+        for (const auto& seg : rawSegments) {
+            if (!chunks.empty() && localFbSet.count(seg.startChar) == 0) {
+                auto& back = chunks.back();
+                const size_t leadBytes = leadingProlongedMarkBytes(seg.word);
+                if (leadBytes > 0u && canAbsorbProlongedMarkAfter(back.word, back.suffixWord)) {
+                    if (leadBytes == seg.word.size()) {
+                        back.endChar = seg.endChar;
+                        back.word += seg.word;
+                        back.yomi += seg.yomi;
+                        back.stemYomi += seg.stemYomi.empty() ? seg.yomi : seg.stemYomi;
+                        back.stemRightPosId = seg.rightPosId;
+                        back.isEnglishNode = back.isEnglishNode || seg.isEnglishNode;
+                        continue;
+                    }
+                    if (seg.yomi.size() >= leadBytes &&
+                        seg.yomi.compare(0u, leadBytes, seg.word, 0u, leadBytes) == 0) {
+                        const int leadChars = static_cast<int>(leadBytes / 3u);
+                        const std::string_view leadSlice = seg.word.substr(0u, leadBytes);
+                        back.endChar = std::min(seg.endChar, seg.startChar + leadChars);
+                        back.word += leadSlice;
+                        back.yomi += leadSlice;
+                        back.stemYomi += leadSlice;
+
+                        RawSegment rem = seg;
+                        rem.startChar = back.endChar;
+                        rem.word      = seg.word.substr(leadBytes);
+                        rem.yomi      = seg.yomi.substr(leadBytes);
+                        rem.stemYomi  = rem.yomi;
+                        rem.pos       = isFunctionPos(seg.pos) ? seg.pos : classifyWord(rem.word, rem.yomi);
+                        rem.stemRightPosId = seg.rightPosId;
+                        if (!tryMergeSingle(rem)) {
+                            chunks.push_back(std::move(rem));
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            if (!tryMergeSingle(seg)) {
+                chunks.push_back(seg);
+            }
+        }
+        return chunks;
+    }
+
+private:
     static bool isFunctionPos(POS p) noexcept {
         return p == POS_PARTICLE || p == POS_AUX;
     }

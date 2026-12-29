@@ -189,6 +189,7 @@ public:
             int bunsetsuCount = 0;
             POS prevPos = POS_NOUN;
             uint16_t prevRightPos = 0u;
+            bool prevHasSuffix = false;
             for (const auto& s : segs) {
                 if (s.start_char != covered) return false;
                 const int sEnd = s.start_char + s.char_length;
@@ -200,18 +201,46 @@ public:
                     if (isFunc) return false;
                     bunsetsuCount = 1;
                     prevPos = pos;
+                    prevHasSuffix = false;
                 } else {
                     const bool isNumCounter =
                         hp_ime::isMozcNumeralPos(prevRightPos, cfg) &&
                         hp_ime::isMozcCounterPos(s.left_pos_id, cfg);
+                    const size_t leadBytes = ViterbiEngine::leadingProlongedMarkBytes(surf);
+                    const bool canAbsorbLead =
+                        !prevHasSuffix &&
+                        leadBytes > 0u &&
+                        ViterbiEngine::canAbsorbProlongedMarkAfter(outWord, {});
+                    const bool mergeProlongedFull = canAbsorbLead && (leadBytes == surf.size());
+                    bool mergeProlongedWithFuncTail = false;
+                    if (canAbsorbLead && leadBytes < surf.size() &&
+                        s.yomi.size() >= leadBytes &&
+                        s.yomi.compare(0u, leadBytes, surf, 0u, leadBytes) == 0) {
+                        const std::string_view remSurf(surf.data() + leadBytes, surf.size() - leadBytes);
+                        const std::string_view remYomi(s.yomi.data() + leadBytes, s.yomi.size() - leadBytes);
+                        const POS remPos = PosClassifier::classify(remSurf, remYomi);
+                        mergeProlongedWithFuncTail =
+                            remPos == POS_PARTICLE || remPos == POS_AUX ||
+                            (hp_ime::isPureHiragana(remSurf) &&
+                             s.left_pos_id >= 29u && s.left_pos_id <= 433u);
+                    }
+                    const bool mergeKatakanaFrag =
+                        !prevHasSuffix &&
+                        ViterbiEngine::shouldMergeKatakanaFragment(outWord, {}, surf);
                     const bool merges =
                         isFunc ||
                         isNumCounter ||
+                        mergeProlongedFull ||
+                        mergeProlongedWithFuncTail ||
+                        mergeKatakanaFrag ||
                         (prevPos == POS_PREFIX) ||
                         (prevPos == POS_VERB && pos == POS_AUX);
                     if (!merges) {
                         ++bunsetsuCount;
                         if (bunsetsuCount > 1) return false;
+                    }
+                    if (isFunc || mergeProlongedWithFuncTail) {
+                        prevHasSuffix = true;
                     }
                     if (prevPos == POS_PREFIX) {
                         prevPos = pos;
@@ -959,16 +988,40 @@ public:
                 pushCandidate(deferred);
             }
 
-            // 6. 単一文節時の辞書完全一致候補（Issue #15 / #21: 統一ノードペナルティで単体漢字・短単語・
-            //    日本語読み由来アラビア数字を下方修正し、最大 kNormalExactLookupLimit 件までに抑える。
-            //    大量の単漢字は末尾の「単漢字...」枠でペナルティ除外のうえ展開する）
-            if (currentSegments.size() == 1 && segLen >= 1 && segLen <= 6) {
+            // 6. 辞書完全一致 Recall 補完（Issue #15 / #21 / #65: 統一ノードペナルティを適用し
+            //    最大 kNormalExactLookupLimit 件までに抑えて既存上位候補の後ろへ追加する。
+            //    複数文節および助詞付き文節（stemYomi + suffixWord）でも欠落候補を復元し、
+            //    接尾結合時は句読点 POS 除外および接続コスト相対マージンで非文法結合を弾く）
+            static constexpr int32_t kMaxStemSuffixPosCostDelta = 2000;
+            const std::string& exactLookupYomi = hasSuffixStem ? stemYomi : activeSeg.yomi;
+            const int exactLookupLen =
+                hasSuffixStem ? static_cast<int>(KanaUtils::countUtf8Chars(stemYomi)) : segLen;
+            if (exactLookupLen >= 1 && exactLookupLen <= 6) {
                 std::vector<hp_ime::ExactTokenEntry> exactEntries;
                 runtime.stage1().exactLookupTokens(
-                    activeSeg.yomi, kNormalExactLookupLimit, exactEntries,
+                    exactLookupYomi, kNormalExactLookupLimit, exactEntries,
                     hp_ime::kNormalNodePenaltyOptions);
                 for (const auto& entry : exactEntries) {
-                    pushCandidate(entry.surface);
+                    if (hasSuffixStem) {
+                        if (hp_ime::isJapanesePunctuationPos(entry.left_pos_id) ||
+                            hp_ime::isJapanesePunctuationPos(entry.right_pos_id)) {
+                            continue;
+                        }
+                        if (activeSeg.suffixLeftPosId != 0u &&
+                            activeSeg.stemRightPosId != 0u &&
+                            entry.right_pos_id != activeSeg.stemRightPosId) {
+                            const int32_t basePosCost = runtime.stage1().getPosCost(
+                                activeSeg.stemRightPosId, activeSeg.suffixLeftPosId);
+                            const int32_t candPosCost = runtime.stage1().getPosCost(
+                                entry.right_pos_id, activeSeg.suffixLeftPosId);
+                            if (candPosCost > basePosCost + kMaxStemSuffixPosCostDelta) {
+                                continue;
+                            }
+                        }
+                        pushCandidate(entry.surface + suffixWord);
+                    } else {
+                        pushCandidate(entry.surface);
+                    }
                 }
             }
 

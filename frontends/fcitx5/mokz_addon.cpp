@@ -81,12 +81,13 @@ mokz::KeyEvent translateFcitxKey(const fcitx::Key& rawKey, bool tabHeld) noexcep
     const auto sym    = rawKey.sym();
     const auto states = static_cast<unsigned long long>(rawKey.states());
 
-    // Super (Mod4) / Hyper 修飾付きショートカットは常にデスクトップ・アプリへ透過（Windows / IBus パリティ）
+    // Super (Mod4) / Hyper / Meta 修飾付きショートカットは常にデスクトップ・アプリへ透過（Windows / IBus パリティ）
     constexpr unsigned long long kSuperHyperMask =
         static_cast<unsigned long long>(fcitx::KeyState::Super) |
         static_cast<unsigned long long>(fcitx::KeyState::Super2) |
         static_cast<unsigned long long>(fcitx::KeyState::Hyper) |
-        static_cast<unsigned long long>(fcitx::KeyState::Hyper2);
+        static_cast<unsigned long long>(fcitx::KeyState::Hyper2) |
+        static_cast<unsigned long long>(fcitx::KeyState::Meta);
     if ((states & kSuperHyperMask) != 0) {
         return ev;
     }

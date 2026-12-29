@@ -410,10 +410,14 @@ MOKZ_TEST(IBusKeyTranslator_ReleaseModifiersAndPassthrough) {
     EXPECT_EQ(translateIBusKey(kKeySpace, 0, kReleaseMask).code, mokz::KeyCode::Unknown);
     EXPECT_EQ(translateIBusKey(kKeyReturn, 0, kReleaseMask).code, mokz::KeyCode::Unknown);
 
-    // Super (Mod4) / SuperMask / HyperMask はすべて透過
+    // Super (Mod4) / Hyper (Mod3 / HyperMask) / Meta はすべて透過
     EXPECT_EQ(translateIBusKey(kKeySpace, 0, kMod4Mask).code, mokz::KeyCode::Unknown);
     EXPECT_EQ(translateIBusKey('a', 0, kSuperMask).code, mokz::KeyCode::Unknown);
     EXPECT_EQ(translateIBusKey(kKeyTab, 0, kHyperMask).code, mokz::KeyCode::Unknown);
+    EXPECT_EQ(translateIBusKey('a', 0, kMod3Mask).code, mokz::KeyCode::Unknown);
+    EXPECT_EQ(translateIBusKey(kKeyTab, 0, kMod3Mask).code, mokz::KeyCode::Unknown);
+    EXPECT_EQ(translateIBusKey('a', 0, kMetaMask).code, mokz::KeyCode::Unknown);
+    EXPECT_EQ(translateIBusKey(kKeySpace, 0, kMetaMask).code, mokz::KeyCode::Unknown);
 
     // IME 切替トグル・純粋修飾キーは非消費（Home/End は Phase 2 で KeyCode::Home/End として正式対応）
     EXPECT_EQ(translateIBusKey(kKeyZenkakuHankaku, 0, 0).code, mokz::KeyCode::Unknown);

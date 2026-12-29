@@ -1761,4 +1761,78 @@ MOKZ_TEST(Issue62_TsfConvertNonConvertAndCtrlWhitelist) {
     }
 }
 
+MOKZ_TEST(Issue44_TsfUndoInvalidationAndPausedCtrlPassThrough) {
+    // 1. IDLE で PassThrough キー（Ctrl+C）によりローカル無効化した canUndoLastCommit は、
+    //    後続の SetImeOpen 等が返す非変換・非確定スナップショットで復活しないこと（IPC 0）
+    LocalMirrorState mirror;
+    mirror.imeOpen = true;
+    SessionSnapshot commitSnap;
+    commitSnap.hasComposition    = false;
+    commitSnap.committedText     = "にほんご";
+    commitSnap.canUndoLastCommit = true;
+    mirror.updateFromSnapshot(commitSnap);
+    EXPECT_TRUE(mirror.canUndoLastCommit);
+    EXPECT_FALSE(mirror.undoInvalidatedLocally);
+
+    onPassThroughKeyDown(mirror, RawKeyInput{'C', false, true, false, false, 0x03});
+    EXPECT_FALSE(mirror.canUndoLastCommit);
+    EXPECT_TRUE(mirror.undoInvalidatedLocally);
+
+    SessionSnapshot staleSetImeOpenSnap;
+    staleSetImeOpenSnap.hasComposition    = false;
+    staleSetImeOpenSnap.committedText     = "";
+    staleSetImeOpenSnap.canUndoLastCommit = true;
+    mirror.updateFromSnapshot(staleSetImeOpenSnap);
+    EXPECT_FALSE(mirror.canUndoLastCommit);
+    EXPECT_TRUE(mirror.undoInvalidatedLocally);
+
+    // サーバーが canUndoLastCommit=false を返したらローカル無効化フラグも解除
+    SessionSnapshot clearedSnap;
+    clearedSnap.hasComposition    = false;
+    clearedSnap.canUndoLastCommit = false;
+    mirror.updateFromSnapshot(clearedSnap);
+    EXPECT_FALSE(mirror.undoInvalidatedLocally);
+    EXPECT_FALSE(mirror.canUndoLastCommit);
+
+    // 新規確定スナップショットで再び Undo が有効化されること
+    onPassThroughKeyDown(mirror, RawKeyInput{'C', false, true, false, false, 0x03});
+    mirror.updateFromSnapshot(commitSnap);
+    EXPECT_TRUE(mirror.canUndoLastCommit);
+    EXPECT_FALSE(mirror.undoInvalidatedLocally);
+
+    // 2. pausedPreedit (!imeOpen && hasComposition) 中の 17 種 Ctrl+* は IPC 0 で即 PassThrough
+    LocalMirrorState paused{false, true, ImeMode::Inputting, false};
+    KeyEvent outKey;
+    const RawKeyInput pausedCtrls[] = {
+        {kVkBack, false, true, false, false, 0},
+        {kVkReturn, false, true, false, false, 0},
+        {'Z', false, true, false, false, 0x1A},
+        {'D', false, true, false, false, 0x04},
+        {kVkDelete, false, true, false, false, 0},
+        {kVkLeft, false, true, false, false, 0},
+        {kVkRight, false, true, false, false, 0},
+        {kVkDown, false, true, false, false, 0},
+        {'N', false, true, false, false, 0x0E},
+        {'H', false, true, false, false, 0x08},
+        {'M', false, true, false, false, 0x0D},
+        {'G', false, true, false, false, 0x07},
+        {'U', false, true, false, false, 0x15},
+        {'I', false, true, false, false, 0x09},
+        {'O', false, true, false, false, 0x0F},
+        {'P', false, true, false, false, 0x10},
+        {'T', false, true, false, false, 0x14},
+    };
+    for (const auto& raw : pausedCtrls) {
+        EXPECT_EQ(classifyKeyEvent(paused, raw, outKey), KeyDecision::PassThrough);
+    }
+
+    // 3. tempAsciiMode (imeOpen == true && tempAsciiMode == true) 中の Ctrl+Left は従来どおり転送
+    LocalMirrorState tempAscii;
+    tempAscii.imeOpen        = true;
+    tempAscii.hasComposition = true;
+    tempAscii.tempAsciiMode  = true;
+    EXPECT_EQ(classifyKeyEvent(tempAscii, RawKeyInput{kVkLeft, false, true, false, false, 0}, outKey),
+              KeyDecision::QueryServerTestKey);
+}
+
 MOKZ_TEST_MAIN()
