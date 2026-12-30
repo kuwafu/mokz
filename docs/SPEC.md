@@ -1,6 +1,6 @@
 # Mokz 仕様書リファレンス (`docs/SPEC.md`)
 
-> **位置づけ**: `kuwafu/mokz`（現行 `v2.5.3`）の一次ソース・CMake・CI/Release ワークフローに基づく正本リファレンス。行番号は陳腐化するため使わず、`ファイルパス::シンボル名` または定数名でアンカーする。
+> **位置づけ**: `kuwafu/mokz`（現行 `v2.5.4`）の一次ソース・CMake・CI/Release ワークフローに基づく正本リファレンス。行番号は陳腐化するため使わず、`ファイルパス::シンボル名` または定数名でアンカーする。
 > **本リファレンス作成時の環境制約**: 本書は Linux（`fedora`、`x86_64`）環境の実ソースから編纂した。Windows でのコンパイル・実機挙動（TSF / Explorer / AppContainer / スリープ復帰 / タスクスケジューラ実行）およびローカル未配置のベースモデル 3 点（`dict.bin`, `kenlm.binary`, `reranker.bin`）の実推論挙動は **この環境では確認不可** であり、実コード照合と CI / 実機確認の境界を各章に明記している。
 
 ---
@@ -31,7 +31,7 @@
 
 ### 1.2 CMake オプションとターゲット構成
 
-- ルートバージョン定義: `CMakeLists.txt::project(fcitx5-mokz VERSION 2.5.3 LANGUAGES CXX)`（C++20 必須）。
+- ルートバージョン定義: `CMakeLists.txt::project(fcitx5-mokz VERSION 2.5.4 LANGUAGES CXX)`（C++20 必須）。
 - MSVC 共通設定: `CMakeLists.txt::CMAKE_MSVC_RUNTIME_LIBRARY` を静的 CRT（`MultiThreaded` / `MultiThreadedDebug`）に統一し、`vcruntime` 競合と AppContainer での外部 DLL ロード失敗を防ぐ。
 - 主要オプション:
   - `CMakeLists.txt::MOKZ_BUILD_CORE`: 既定 `ON`（`WIN32` かつ 32-bit x86 の `_MOKZ_IS_X86` のみ `OFF`）

@@ -46,14 +46,14 @@ LLM（`deepseek-flash`）は開発時の辞書精査と知識蒸留用ソフト�
 
 ## インストール
 
-[GitHub Releases](https://github.com/kuwafu/mokz/releases/tag/v2.5.3) から対象環境の配布物を取得する。
+[GitHub Releases](https://github.com/kuwafu/mokz/releases/tag/v2.5.4) から対象環境の配布物を取得する。
 
 | 対象環境 | 配布ファイル |
 | --- | --- |
-| Windows 10 / 11 (x64) | `mokz-v2.5.3-windows-x64.zip` |
-| Ubuntu / Debian (amd64) | `mokz_2.5.3_amd64.deb` |
-| Linux 汎用 (x86_64) | `mokz-v2.5.3-x86_64.tar.gz` |
-| ソースコード | `mokz-v2.5.3-source.tar.gz` |
+| Windows 10 / 11 (x64) | `mokz-v2.5.4-windows-x64.zip` |
+| Ubuntu / Debian (amd64) | `mokz_2.5.4_amd64.deb` |
+| Linux 汎用 (x86_64) | `mokz-v2.5.4-x86_64.tar.gz` |
+| ソースコード | `mokz-v2.5.4-source.tar.gz` |
 | チェックサム | `SHA256SUMS.txt` |
 
 ### Windows 10 / 11 (x64)
@@ -64,8 +64,8 @@ LLM（`deepseek-flash`）は開発時の辞書精査と知識蒸留用ソフト�
 
 ### Linux
 
-- **Ubuntu / Debian（.deb）**: `sudo apt install ./mokz_2.5.3_amd64.deb`
-- **汎用（tar.gz）**: `tar -xzf mokz-v2.5.3-x86_64.tar.gz && cd mokz-v2.5.3-x86_64 && sudo ./install.sh`
+- **Ubuntu / Debian（.deb）**: `sudo apt install ./mokz_2.5.4_amd64.deb`
+- **汎用（tar.gz）**: `tar -xzf mokz-v2.5.4-x86_64.tar.gz && cd mokz-v2.5.4-x86_64 && sudo ./install.sh`
   - Fcitx5: X11 は `fcitx5 -r -d`、Wayland は再ログイン後に設定から Mokz を追加。
   - IBus: `ibus write-cache && ibus restart` 後に「日本語 → Mokz」を追加。
 - **Arch Linux**: 同梱の [packaging/arch/PKGBUILD](packaging/arch/PKGBUILD) を使用。
