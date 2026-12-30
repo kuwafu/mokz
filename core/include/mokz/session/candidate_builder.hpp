@@ -1001,7 +1001,21 @@ public:
                 runtime.stage1().exactLookupTokens(
                     exactLookupYomi, kNormalExactLookupLimit, exactEntries,
                     hp_ime::kNormalNodePenaltyOptions);
-                for (const auto& entry : exactEntries) {
+                const bool doHistRescore = runtime.effectiveLearningRescore();
+                struct Step6HistCandidate {
+                    std::string text;
+                    float       delta;
+                    size_t      order;
+                };
+                std::vector<Step6HistCandidate> histStep6;
+                std::vector<std::string> plainStep6;
+                if (doHistRescore) {
+                    histStep6.reserve(4);
+                    plainStep6.reserve(exactEntries.size());
+                }
+                for (size_t ei = 0; ei < exactEntries.size(); ++ei) {
+                    const auto& entry = exactEntries[ei];
+                    std::string candText;
                     if (hasSuffixStem) {
                         if (hp_ime::isJapanesePunctuationPos(entry.left_pos_id) ||
                             hp_ime::isJapanesePunctuationPos(entry.right_pos_id)) {
@@ -1018,9 +1032,84 @@ public:
                                 continue;
                             }
                         }
-                        pushCandidate(entry.surface + suffixWord);
+                        candText = entry.surface + suffixWord;
                     } else {
-                        pushCandidate(entry.surface);
+                        candText = entry.surface;
+                    }
+                    if (!doHistRescore) {
+                        pushCandidate(candText);
+                        continue;
+                    }
+                    if (candText.empty() || seen.count(candText) > 0u) {
+                        continue;
+                    }
+                    float histDelta = ViterbiEngine::computeHistoryDeltaLogOdds(
+                        runtime, activeSeg.yomi, candText);
+                    if (hasSuffixStem) {
+                        const float stemDelta = ViterbiEngine::computeHistoryDeltaLogOdds(
+                            runtime, exactLookupYomi, entry.surface);
+                        if (stemDelta > histDelta) {
+                            histDelta = stemDelta;
+                        }
+                    }
+                    if (histDelta > 0.0f) {
+                        histStep6.push_back(Step6HistCandidate{std::move(candText), histDelta, ei});
+                    } else {
+                        plainStep6.push_back(std::move(candText));
+                    }
+                }
+                if (!histStep6.empty()) {
+                    std::stable_sort(histStep6.begin(), histStep6.end(),
+                                     [](const Step6HistCandidate& a, const Step6HistCandidate& b) {
+                                         if (a.delta != b.delta) return a.delta > b.delta;
+                                         return a.order < b.order;
+                                     });
+                    // Issue #67: Step 1 の activeSeg.word (index 0) および高優先度記号・純多桁数詞先頭枠は壊さず、
+                    // 既存の履歴スコア上位候補を追い越さない位置へ Step 6 復活候補を昇格させる。
+                    const size_t minFloor =
+                        (isPureMultiDigit || (symView.count > 0 && symView.highPriority))
+                            ? outEntries.size()
+                            : std::min<size_t>(1u, outEntries.size());
+                    auto existingHistDelta = [&](const std::string& text) -> float {
+                        float d = ViterbiEngine::computeHistoryDeltaLogOdds(
+                            runtime, activeSeg.yomi, text);
+                        if (hasSuffixStem && text.size() > suffixWord.size() &&
+                            text.compare(text.size() - suffixWord.size(),
+                                         suffixWord.size(), suffixWord) == 0) {
+                            const std::string_view stemText(
+                                text.data(), text.size() - suffixWord.size());
+                            const float sd = ViterbiEngine::computeHistoryDeltaLogOdds(
+                                runtime, exactLookupYomi, stemText);
+                            if (sd > d) d = sd;
+                        }
+                        return d;
+                    };
+                    std::vector<float> existingDeltas(outEntries.size(), 0.0f);
+                    for (size_t k = minFloor; k < outEntries.size(); ++k) {
+                        if (outEntries[k].kind == CandidateKind::Normal) {
+                            existingDeltas[k] = existingHistDelta(outEntries[k].text);
+                        }
+                    }
+                    for (auto& hc : histStep6) {
+                        if (outEntries.size() >= kMaxConversionCandidates) break;
+                        if (!seen.insert(hc.text).second) continue;
+                        size_t insertPos = minFloor;
+                        while (insertPos < outEntries.size() &&
+                               outEntries[insertPos].kind == CandidateKind::Normal &&
+                               existingDeltas[insertPos] >= hc.delta) {
+                            ++insertPos;
+                        }
+                        outEntries.insert(
+                            outEntries.begin() + static_cast<std::ptrdiff_t>(insertPos),
+                            CandidateEntry{std::move(hc.text), CandidateKind::Normal, segLen, segIsWhole});
+                        existingDeltas.insert(
+                            existingDeltas.begin() + static_cast<std::ptrdiff_t>(insertPos),
+                            hc.delta);
+                    }
+                }
+                if (doHistRescore) {
+                    for (const auto& pc : plainStep6) {
+                        pushCandidate(pc);
                     }
                 }
             }

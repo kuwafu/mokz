@@ -1314,6 +1314,127 @@ void testSession5Aud10AndAud18Regressions() {
     }
 }
 
+void testIssue67HistorySegListAndStemMatching() {
+    TempDirGuard tmp("issue67_rescore");
+    const fs::path userDir = tmp.dir / "user";
+    fs::create_directories(userDir);
+
+    mokz::EngineRuntime rt;
+    rt.initHistoryOnly(userDir);
+
+    // history.bin v1 ヘッダ互換維持（MKZHIST1, version=1）
+    {
+        std::ifstream ifs(userDir / "history.bin", std::ios::binary);
+        mokz::HistoryBinHeader hdr{};
+        ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+        EXPECT_TRUE(ifs.good());
+        EXPECT_EQ(std::memcmp(hdr.magic, mokz::HistoryBin::kMagic, 8), 0);
+        EXPECT_EQ(hdr.version, uint32_t{1u});
+    }
+
+    auto mkSeg = [](std::string y, std::string s, int start, int len, uint16_t lpos = 1851u, uint16_t rpos = 1851u) {
+        return hp_ime::WordSegment{std::move(y), std::move(s), start, len, lpos, rpos, 1000, 0u};
+    };
+
+    // 1. 複数文節: 文節単位で記録した履歴が全文再変換の segLists 走査でヒットする
+    {
+        rt.history().recordCommit("きょう", "今日");
+        rt.history().recordCommit("かんじ", "漢字");
+        rt.history().recordCommit("かく", "書く");
+        // 複数文節中の単独付属語自己写像（例: "は"->"は"）が誤ブーストしないことも確認
+        rt.history().recordCommit("は", "は");
+
+        const std::vector<hp_ime::WordSegment> segsHit = {
+            mkSeg("きょう", "今日", 0, 3),
+            mkSeg("は", "は", 3, 1, 268u, 268u),
+            mkSeg("かんじ", "漢字", 4, 3),
+            mkSeg("を", "を", 7, 1, 268u, 268u),
+            mkSeg("かく", "書く", 8, 2, 500u, 500u),
+        };
+        const std::vector<hp_ime::WordSegment> segsMiss = {
+            mkSeg("きょう", "今日", 0, 3),
+            mkSeg("は", "は", 3, 1, 268u, 268u),
+            mkSeg("かんじ", "幹事", 4, 3),
+            mkSeg("を", "を", 7, 1, 268u, 268u),
+            mkSeg("かく", "書く", 8, 2, 500u, 500u),
+        };
+        const std::vector<hp_ime::WordSegment> segsStandalonePart = {
+            mkSeg("きょう", "京", 0, 3),
+            mkSeg("は", "は", 3, 1, 268u, 268u),
+        };
+
+        const float dHit = mokz::ViterbiEngine::computeHistoryDeltaLogOdds(
+            rt, "きょうはかんじをかく", "今日は漢字を書く", &segsHit);
+        const float dMiss = mokz::ViterbiEngine::computeHistoryDeltaLogOdds(
+            rt, "きょうはかんじをかく", "今日は幹事を書く", &segsMiss);
+        const float dPartOnly = mokz::ViterbiEngine::computeHistoryDeltaLogOdds(
+            rt, "きょうは", "京は", &segsStandalonePart);
+
+        EXPECT_TRUE(dHit > 0.0f);
+        EXPECT_TRUE(dHit > dMiss);
+        // 単独付属語 ("は"->"は") のみでは複数文節でブーストされない
+        EXPECT_EQ(dPartOnly, 0.0f);
+        // 上限 kHistMaxBoostLogOdds (2.4f) を超えない
+        EXPECT_TRUE(dHit <= mokz::ViterbiEngine::kHistMaxBoostLogOdds + 1e-5f);
+
+        // applyUnifiedLogOddsRescore が segLists を渡して順位逆転すること
+        const std::vector<std::string> cands = {"今日は幹事を書く", "今日は漢字を書く"};
+        const std::vector<std::vector<hp_ime::WordSegment>> segLists = {segsMiss, segsHit};
+        std::vector<float> scores = {0.0f, -0.3f};
+        mokz::ViterbiEngine::applyUnifiedLogOddsRescore(
+            rt, "きょうはかんじをかく", cands, &segLists, scores);
+        EXPECT_TRUE(scores[1] > scores[0]);
+    }
+
+    // 2. 二重加算防止: 全文一致と文節（語幹）一致の両方があっても合算せず max を採用する
+    {
+        rt.history().recordCommit("きがい", "気概");
+        rt.history().recordCommit("きがいが", "気概が");
+        const std::vector<hp_ime::WordSegment> segs = {
+            mkSeg("きがい", "気概", 0, 3),
+            mkSeg("が", "が", 3, 1, 369u, 369u),
+        };
+        const float dWholeOnly = mokz::ViterbiEngine::computeHistoryDeltaLogOdds(
+            rt, "きがいが", "気概が", nullptr);
+        const float dStemOnly = mokz::ViterbiEngine::computeHistoryDeltaLogOdds(
+            rt, "きがい", "気概", nullptr);
+        const float dBoth = mokz::ViterbiEngine::computeHistoryDeltaLogOdds(
+            rt, "きがいが", "気概が", &segs);
+        const float expected = std::max(dWholeOnly, dStemOnly);
+        EXPECT_TRUE(std::fabs(dBoth - expected) < 1e-5f);
+
+        // Undo 後はスコアが下がること
+        const float beforeUndo = dBoth;
+        rt.history().recordUndo("きがい", "気概");
+        rt.history().recordUndo("きがいが", "気概が");
+        const float afterUndo = mokz::ViterbiEngine::computeHistoryDeltaLogOdds(
+            rt, "きがいが", "気概が", &segs);
+        EXPECT_TRUE(afterUndo < beforeUndo);
+    }
+
+    // 3. 多数文節で合計が上限 kHistMaxBoostLogOdds (2.4f) を超えないこと
+    {
+        std::vector<hp_ime::WordSegment> manySegs;
+        std::string fullYomi;
+        std::string fullSurf;
+        int charPos = 0;
+        for (int i = 0; i < 6; ++i) {
+            const std::string y = "ご" + std::string(1, static_cast<char>('a' + i));
+            const std::string s = "語" + std::string(1, static_cast<char>('A' + i));
+            rt.history().recordCommit(y, s);
+            const int yChars = static_cast<int>(mokz::KanaUtils::countUtf8Chars(y));
+            manySegs.push_back(mkSeg(y, s, charPos, yChars));
+            charPos += yChars;
+            fullYomi += y;
+            fullSurf += s;
+        }
+        const float dMany = mokz::ViterbiEngine::computeHistoryDeltaLogOdds(
+            rt, fullYomi, fullSurf, &manySegs);
+        EXPECT_TRUE(dMany <= mokz::ViterbiEngine::kHistMaxBoostLogOdds + 1e-5f);
+        EXPECT_TRUE(std::fabs(dMany - mokz::ViterbiEngine::kHistMaxBoostLogOdds) < 1e-5f);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1326,6 +1447,7 @@ int main() {
     testPackAHistoryUndoGcReseedAndAtomicTmp();
     testSession4Regressions();
     testSession5Aud10AndAud18Regressions();
+    testIssue67HistorySegListAndStemMatching();
 
     if (gFailures != 0) {
         std::cerr << "FAILURES=" << gFailures << "\n";

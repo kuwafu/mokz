@@ -1990,7 +1990,12 @@ std::string MokzSession::commitOnlyFirstSegment() {
 
     lastCommit_.clear();
     if (!flatConvertedEdit_) {
-        if (!seg0.stemYomi.empty() && !seg0.suffixWord.empty() && seg0.word.size() > seg0.suffixWord.size()) {
+        const bool hasValidSuffix =
+            !seg0.stemYomi.empty() && !seg0.suffixWord.empty() &&
+            seg0.word.size() > seg0.suffixWord.size() &&
+            seg0.word.compare(seg0.word.size() - seg0.suffixWord.size(),
+                              seg0.suffixWord.size(), seg0.suffixWord) == 0;
+        if (hasValidSuffix) {
             const std::string stemWord = seg0.word.substr(0, seg0.word.size() - seg0.suffixWord.size());
             runtime_.history().recordCommit(seg0.stemYomi, stemWord);
         } else {
@@ -2321,7 +2326,12 @@ std::string MokzSession::commitCurrentSelection() {
     std::vector<std::pair<std::string, std::string>> committedPairs;
     auto learnSegment = [&](const ViterbiSegment& seg) {
         if (flatConvertedEdit_) return;
-        if (!seg.stemYomi.empty() && !seg.suffixWord.empty() && seg.word.size() > seg.suffixWord.size()) {
+        const bool hasValidSuffix =
+            !seg.stemYomi.empty() && !seg.suffixWord.empty() &&
+            seg.word.size() > seg.suffixWord.size() &&
+            seg.word.compare(seg.word.size() - seg.suffixWord.size(),
+                             seg.suffixWord.size(), seg.suffixWord) == 0;
+        if (hasValidSuffix) {
             const std::string stemWord = seg.word.substr(0, seg.word.size() - seg.suffixWord.size());
             runtime_.history().recordCommit(seg.stemYomi, stemWord);
             committedPairs.emplace_back(seg.stemYomi, stemWord);
@@ -2331,17 +2341,16 @@ std::string MokzSession::commitCurrentSelection() {
         }
     };
 
+    // Issue #67: GAMMA 単文節全体確定も BETA と同様に learnSegment へ統一し、
+    // 助詞付き文節の記録キー非対称（GAMMA 全体 vs BETA 語幹）を解消する。
+    // 既存の (yomi, chosen) 履歴も読取側の whole + seg 両引きで引き続き参照される。
     if (state_ == SessionState::GAMMA && isCurrentSelectionWhole() && currentSegments_.size() == 1) {
-        if (!flatConvertedEdit_) {
-            runtime_.history().recordCommit(currentPreedit_, chosen);
-            committedPairs.emplace_back(currentPreedit_, chosen);
-        }
+        currentSegments_[0].word = chosen;
+        learnSegment(currentSegments_[0]);
         leftContext_.appendCommitted(chosen, &runtime_.stage1());
-        std::vector<ViterbiSegment> savedSegs = currentSegments_;
-        savedSegs[0].word = chosen;
         saveLastCommitForUndo(
             chosen, SessionState::BETA, currentPreedit_, rawInput_, dualBuffer_,
-            savedSegs, 0, flatConvertedEdit_, false, std::move(committedPairs));
+            currentSegments_, 0, flatConvertedEdit_, false, std::move(committedPairs));
         resetInternal();
         return chosen;
     }

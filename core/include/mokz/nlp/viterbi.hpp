@@ -133,7 +133,7 @@ public:
         return 0.0f;
     }
 
-    static inline float computeHistoryDeltaLogOdds(
+    static inline float lookupSingleHistoryDeltaLogOdds(
         const EngineRuntime& runtime,
         std::string_view yomi,
         std::string_view cand) noexcept
@@ -150,6 +150,57 @@ public:
             return 0.0f;
         }
         return std::clamp(delta, 0.0f, kHistMaxBoostLogOdds);
+    }
+
+    // Issue #67: UserDict と同様に segLists を文節統合して走査し、
+    // 複数文節確定時および BETA 語幹確定（stemYomi, stemWord）の履歴を照合する。
+    // 全文一致と文節一致・同一文節の全体/語幹の二重加算を避け、合計は現行上限 kHistMaxBoostLogOdds (2.4f) にクランプする。
+    static inline float computeHistoryDeltaLogOdds(
+        const EngineRuntime& runtime,
+        std::string_view yomi,
+        std::string_view cand,
+        const std::vector<hp_ime::WordSegment>* segs = nullptr) noexcept
+    {
+        const float wholeDelta = lookupSingleHistoryDeltaLogOdds(runtime, yomi, cand);
+        if (segs == nullptr || segs->empty()) {
+            return wholeDelta;
+        }
+        try {
+            const std::vector<RawSegment> chunks =
+                buildMergedRawSegments(yomi, *segs, emptyIntSet());
+            if (chunks.empty()) {
+                return wholeDelta;
+            }
+            float totalSegDelta = 0.0f;
+            for (const auto& chunk : chunks) {
+                // 複数文節中の単独付属語自己写像（例: "は"->"は"）の誤ブーストを抑止
+                if (chunks.size() >= 2u && isFunctionPos(chunk.pos) && chunk.word == chunk.yomi) {
+                    continue;
+                }
+                const bool sameAsWhole = (chunk.yomi == yomi && chunk.word == cand);
+                float chunkDelta = sameAsWhole
+                                       ? wholeDelta
+                                       : lookupSingleHistoryDeltaLogOdds(runtime, chunk.yomi, chunk.word);
+                if (!chunk.stemYomi.empty() && !chunk.suffixWord.empty() &&
+                    chunk.word.size() > chunk.suffixWord.size() &&
+                    endsWith(chunk.word, chunk.suffixWord)) {
+                    const std::string_view stemWord(
+                        chunk.word.data(), chunk.word.size() - chunk.suffixWord.size());
+                    if (chunk.stemYomi != chunk.yomi || stemWord != chunk.word) {
+                        const float stemDelta =
+                            lookupSingleHistoryDeltaLogOdds(runtime, chunk.stemYomi, stemWord);
+                        if (stemDelta > chunkDelta) {
+                            chunkDelta = stemDelta;
+                        }
+                    }
+                }
+                totalSegDelta += chunkDelta;
+            }
+            const float best = (wholeDelta > totalSegDelta) ? wholeDelta : totalSegDelta;
+            return std::isfinite(best) ? std::clamp(best, 0.0f, kHistMaxBoostLogOdds) : wholeDelta;
+        } catch (...) {
+            return wholeDelta;
+        }
     }
 
     // Step 3-B: Stage 2 後段（RerankerV2 / スケール正規化済み GruV1 共通）の統一対数オッズ再計算フック
@@ -179,7 +230,9 @@ public:
             }
             float deltaHist = 0.0f;
             if (doHist) {
-                deltaHist = computeHistoryDeltaLogOdds(runtime, yomi, cands[i]);
+                const std::vector<hp_ime::WordSegment>* segs =
+                    (segLists != nullptr && i < segLists->size()) ? &(*segLists)[i] : nullptr;
+                deltaHist = computeHistoryDeltaLogOdds(runtime, yomi, cands[i], segs);
             }
             scores[i] = sanitizeRankScore(base + deltaUser + deltaHist);
         }
@@ -844,64 +897,19 @@ private:
             }
         }
 
-        std::vector<RawSegment> rawSegments;
+        std::set<int> localFbSet(fbVec.begin(), fbVec.end());
+        std::vector<RawSegment> chunks;
         if (bestIdx < segLists.size() && !segLists[bestIdx].empty()) {
-            for (const auto& seg : segLists[bestIdx]) {
-                const int startChar = std::clamp(seg.start_char, 0, static_cast<int>(numChars));
-                const int endChar   = std::clamp(seg.start_char + seg.char_length, startChar, static_cast<int>(numChars));
-                if (endChar <= startChar) continue;
-
-                std::string yomi = seg.yomi;
-                if (yomi.empty()) {
-                    const size_t sb = charOffsets[static_cast<size_t>(startChar)];
-                    const size_t eb = charOffsets[static_cast<size_t>(endChar)];
-                    yomi = preedit.substr(sb, eb - sb);
-                }
-                std::string surface = seg.surface.empty() ? yomi : seg.surface;
-                POS pos = classifyWord(surface, yomi);
-                // Issue #38: Mozc id.def の平仮名助動詞 (29..267, 例: どうしよ+う) / 助詞 (268..433) を
-                // 文節結合側でも正確に認識し、単一文節の不要な分断（[どうしよ][うもない] 等）を防ぐ
-                if (!isFunctionPos(pos) && hp_ime::isPureHiragana(surface)) {
-                    if (seg.left_pos_id >= scoringCfg.mozc_pos_aux_start &&
-                        seg.left_pos_id <= scoringCfg.mozc_pos_aux_end) {
-                        pos = POS_AUX;
-                    } else if (seg.left_pos_id >= scoringCfg.mozc_pos_particle_start &&
-                               seg.left_pos_id <= scoringCfg.mozc_pos_particle_end) {
-                        pos = POS_PARTICLE;
-                    }
-                }
-                const bool isEn = ((seg.flags & hp_ime::kBeamFlagEnglish) != 0u);
-                rawSegments.push_back(RawSegment{
-                    startChar, endChar, std::move(surface), yomi, yomi, "", pos, isEn,
-                    seg.left_pos_id, seg.right_pos_id, seg.right_pos_id, 0u
-                });
-            }
+            chunks = buildMergedRawSegments(preedit, segLists[bestIdx], localFbSet);
         }
-
-        if (!rawSegments.empty()) {
-            bool contiguous = true;
-            int expected = 0;
-            for (const auto& s : rawSegments) {
-                if (s.startChar != expected) {
-                    contiguous = false;
-                    break;
-                }
-                expected = s.endChar;
-            }
-            if (!contiguous || expected != static_cast<int>(numChars)) {
-                rawSegments.clear();
-            }
-        }
-
-        if (rawSegments.empty()) {
-            rawSegments.push_back(RawSegment{
+        if (chunks.empty()) {
+            std::vector<RawSegment> fallbackRaw;
+            fallbackRaw.push_back(RawSegment{
                 0, static_cast<int>(numChars), cands[bestIdx], preedit, preedit, "",
                 classifyWord(cands[bestIdx], preedit)
             });
+            chunks = mergeRawSegments(fallbackRaw, localFbSet);
         }
-
-        std::set<int> localFbSet(fbVec.begin(), fbVec.end());
-        std::vector<RawSegment> chunks = mergeRawSegments(rawSegments, localFbSet);
 
         // Issue #10 / #38: 複数桁の漢数字断片（例: [1][万][5][戦][7][百], [に][線に][十六年に]）を単一文節へ統合
         if (chunks.size() >= 2) {
@@ -1206,6 +1214,78 @@ public:
     }
 
 private:
+    static std::vector<RawSegment> buildMergedRawSegments(
+        std::string_view preedit,
+        const std::vector<hp_ime::WordSegment>& wordSegs,
+        const std::set<int>& localFbSet)
+    {
+        if (preedit.empty() || wordSegs.empty()) {
+            return {};
+        }
+        std::vector<size_t> charOffsets;
+        for (size_t i = 0; i < preedit.size();) {
+            charOffsets.push_back(i);
+            const size_t step = KanaUtils::nextUtf8Step(preedit, i);
+            if (step == 0u) break;
+            i += step;
+        }
+        charOffsets.push_back(preedit.size());
+        const size_t numChars = charOffsets.size() - 1u;
+        if (numChars == 0u) {
+            return {};
+        }
+
+        const auto& scoringCfg = hp_ime::kDefaultNodeScoringConfig;
+        std::vector<RawSegment> rawSegments;
+        rawSegments.reserve(wordSegs.size());
+        for (const auto& seg : wordSegs) {
+            const int startChar = std::clamp(seg.start_char, 0, static_cast<int>(numChars));
+            const int endChar   = std::clamp(seg.start_char + seg.char_length, startChar, static_cast<int>(numChars));
+            if (endChar <= startChar) continue;
+
+            std::string segYomi = seg.yomi;
+            if (segYomi.empty()) {
+                const size_t sb = charOffsets[static_cast<size_t>(startChar)];
+                const size_t eb = charOffsets[static_cast<size_t>(endChar)];
+                segYomi.assign(preedit.data() + sb, eb - sb);
+            }
+            std::string stemYomi = segYomi;
+            std::string surface = seg.surface.empty() ? segYomi : seg.surface;
+            POS pos = classifyWord(surface, segYomi);
+            // Issue #38: Mozc id.def の平仮名助動詞 (29..267, 例: どうしよ+う) / 助詞 (268..433) を
+            // 文節結合側でも正確に認識し、単一文節の不要な分断（[どうしよ][うもない] 等）を防ぐ
+            if (!isFunctionPos(pos) && hp_ime::isPureHiragana(surface)) {
+                if (seg.left_pos_id >= scoringCfg.mozc_pos_aux_start &&
+                    seg.left_pos_id <= scoringCfg.mozc_pos_aux_end) {
+                    pos = POS_AUX;
+                } else if (seg.left_pos_id >= scoringCfg.mozc_pos_particle_start &&
+                           seg.left_pos_id <= scoringCfg.mozc_pos_particle_end) {
+                    pos = POS_PARTICLE;
+                }
+            }
+            const bool isEn = ((seg.flags & hp_ime::kBeamFlagEnglish) != 0u);
+            rawSegments.push_back(RawSegment{
+                startChar, endChar, std::move(surface), std::move(segYomi), std::move(stemYomi), "", pos, isEn,
+                seg.left_pos_id, seg.right_pos_id, seg.right_pos_id, 0u
+            });
+        }
+
+        if (rawSegments.empty()) {
+            return {};
+        }
+        int expected = 0;
+        for (const auto& s : rawSegments) {
+            if (s.startChar != expected) {
+                return {};
+            }
+            expected = s.endChar;
+        }
+        if (expected != static_cast<int>(numChars)) {
+            return {};
+        }
+        return mergeRawSegments(rawSegments, localFbSet);
+    }
+
     static bool isFunctionPos(POS p) noexcept {
         return p == POS_PARTICLE || p == POS_AUX;
     }

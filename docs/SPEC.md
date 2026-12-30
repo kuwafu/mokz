@@ -295,6 +295,7 @@
 # 2. 変換再現確認（例: 学習リスコア無効での切り分け）
 & "C:\Program Files\Mokz\mokz.exe" config --show
 "iinndakedo<space>" | & "C:\Program Files\Mokz\mokz_ipc_cli.exe" --interactive
+"iinndayoga<space>" | & "C:\Program Files\Mokz\mokz_ipc_cli.exe" --interactive
 
 # 3. スリープ復帰・接続・警告ログの確認（最新 50 行 / イベント抽出）
 Get-Content "$env:LOCALAPPDATA\Mokz\logs\mokz_server.log" -Tail 50
@@ -374,7 +375,7 @@ Select-String -Path "$env:LOCALAPPDATA\Mokz\logs\mokz_server.log" -Pattern "powe
 | ユーザー辞書自動リロード | 1 秒 `WM_TIMER`＋`CreateSession`（フォーカス移動不要） | イベント駆動（`activate`/`getConfig`/`reloadConfig`） | イベント駆動（`init`/`focus_in`/`enable`） | パスは `resolveDefaultUserDictPath()` で全 OS 統一済み |
 | ユーザー辞書 import/export | CLI 両対応＋GUI インポート（D&D モーダル）＋GUI エクスポート（「辞書を書き出す…」`PreserveExistingParent`） | CLI 両対応、GUI なし | CLI 両対応、GUI なし | CLI・書き出し保護契約は全 OS 共通 |
 | 学習履歴 & 破損警告可視化 | `history.bin` 単一正本復旧＋`mokz_server.log` へ Warn 出力 | `history.bin` 単一正本復旧＋`FCITX_WARN` 出力 | `history.bin` 単一正本復旧＋`g_warning` 出力 | 3 環境とも初回／リロード時（`learning: false→true` 含む）警告ログ対応済み |
-| 設定ホットリロード・GUI | 1 秒タイマー＋`mokz_settings.exe`＋`configure.ps1`（残置）＋CLI | イベント駆動＋`fcitx5-configtool`＋CLI | イベント駆動＋CLI のみ（GUI なし） | 5 項目公開スキーマ＋`commit_on_segment_move` 温存は共通 |
+| 設定ホットリロード・GUI | 1 秒タイマー＋`mokz_settings.exe`＋`configure.{ps1,bat}`（互換残置・`#61`）＋CLI | イベント駆動＋`fcitx5-configtool`＋CLI | イベント駆動＋CLI のみ（GUI なし） | 5 項目公開スキーマ＋`commit_on_segment_move` 温存は共通 |
 | アイコン・テーマ連動 | 4 色埋込＋`Apps/SystemUsesLightTheme`・ハイコントラスト・DPI 連動 | 静的 `kelp` 配置（`"mokz"` 統一済み） | 静的 `kelp` 配置（`"mokz"` 統一済み、強調色ハードコード） | 動的テーマ連動は Windows のみ |
 | フォーカス喪失時挙動 | `Commit` 送出（末尾 `'n'` フラッシュ）＋未確定なしでも `LeftContextBuffer` クリア | `deactivate` で `commitOnDeactivate()` 明示確定（末尾 `'n'` フラッシュ） | `IBUS_ENGINE_PREEDIT_CLEAR` + `commitOnDeactivate()` 明示確定（末尾 `'n'` フラッシュ） | 3 環境とも明示確定＋末尾 `'n'` フラッシュに統一（Wayland/X11 実機未確認） |
 | スリープ復帰・クラッシュ復旧 | `power_event` ログ＋初回 `Timeout` 1 回リトライ＋`imeOpen` 再同期＋プロセス分離＋CB＋タスク再起動 | インプロセス（C++ 例外ガードのみ、SIGSEGV は `fcitx5` 道連れ） | 別プロセス（例外ガード＋IBus 側再起動） | スリープ復帰実挙動は **この環境では確認不可** |
@@ -410,16 +411,30 @@ Select-String -Path "$env:LOCALAPPDATA\Mokz\logs\mokz_server.log" -Pattern "powe
 
 ---
 
-## 10. 既知の制約・未解決 Issue（`gh issue list --state open` 全件）
+## 10. 既知の制約・未解決 Issue（`gh issue list --state open` 全 17 件）
 
-| # | タイトル | ラベル | URL |
-| --- | --- | --- | --- |
-| `#40` | モデル再学習（mokz-models-v2.5.0）: 「いいんだけど → 委員だけど」等の口語誤変換改善 | 未付与 | https://github.com/kuwafu/mokz/issues/40 |
-| `#41` | reranker_v2 / 学習・推論パイプラインの保留 3 点整合（モデル世代更新） | 未付与 | https://github.com/kuwafu/mokz/issues/41 |
-| `#42` | Windows 設定 UI（mokz_settings.exe）へ「辞書を書き出す…」導線を追加 | 未付与 | https://github.com/kuwafu/mokz/issues/42 |
-| `#43` | リリースノート / release.yml の平均レイテンシ表記ゆれ整理 | 未付与 | https://github.com/kuwafu/mokz/issues/43 |
-| `#44` | Ctrl + 他キーの組み合わせ挙動の棚卸し・クロスOS整理 | `documentation` | https://github.com/kuwafu/mokz/issues/44 |
+| # | タイトル | ラベル | 状況・残件 | URL |
+| --- | --- | --- | --- | --- |
+| `#40` | モデル再学習（mokz-models-v2.5.0）: 「いいんだけど → 委員だけど」等の口語誤変換改善 | `enhancement` | Phase 4（モデル再学習・A/B）。`v2.5.2` 実機再現例 `いいんだよが` を追記済み（Phase 3 ダンプ対象に含める） | https://github.com/kuwafu/mokz/issues/40 |
+| `#41` | reranker_v2 / 学習・推論パイプラインの保留 3 点整合（モデル世代更新） | `enhancement` | Phase 4（モデル世代更新・A/B 評価） | https://github.com/kuwafu/mokz/issues/41 |
+| `#42` | Windows 設定 UI（mokz_settings.exe）へ「辞書を書き出す…」導線を追加 | `enhancement` | 実装済み・Phase 2 Windows 実機確認待ち | https://github.com/kuwafu/mokz/issues/42 |
+| `#44` | Ctrl + 他キーの組み合わせ挙動の棚卸し・クロスOS整理 | `documentation` | 棚卸し・コード整合済み・Phase 2 実機確認待ち | https://github.com/kuwafu/mokz/issues/44 |
+| `#46` | Undo 周囲削除失敗時でも recordUndo 先行＋キー消費され無反応に見える | `bug` | 遅延確定実装済み・Phase 2 実機確認待ち | https://github.com/kuwafu/mokz/issues/46 |
+| `#52` | mokz dict export が出力先親フォルダの Windows DACL を上書きする（AUD-01） | `bug` | `PreserveExistingParent` 実装済み・Phase 2 Windows 実機確認待ち | https://github.com/kuwafu/mokz/issues/52 |
+| `#53` | install.ps1 が非安全な -InstallDir でも TSF COM DLL を HKLM 登録する（AUD-02） | `bug` | `install.ps1` 修正済み。残件 `install.bat` AUD-13（`$p`/`$p.ExitCode` null 非 `0` 終了＋ブロック内 `exit /b` 伝播）を未コミット修正済み（Windows 実機未確認） | https://github.com/kuwafu/mokz/issues/53 |
+| `#55` | CapsLock ON 時の ShiftUpper 誤判定と GAMMA Shift+Space 前候補非対応（AUD-06） | `bug` | 修正済み・Phase 2 実機確認待ち | https://github.com/kuwafu/mokz/issues/55 |
+| `#59` | TSF scheduleWarmup の PipeClient::mutex_ 長時間保持と Deactivate 中断不可（AUD-07） | `bug` | 修正済み・Phase 2 Windows 実機確認待ち | https://github.com/kuwafu/mokz/issues/59 |
+| `#60` | クロス OS 差分整理：tabHeld 固着・環境変数パス分裂・IBus focus_out "n"（AUD-14, AUD-15） | `bug` | 修正済み・Phase 2 実機確認待ち | https://github.com/kuwafu/mokz/issues/60 |
+| `#61` | LLM 製過剰設計・死にコード削減（MappedUserDict / 三重履歴 / 死にメンバ / 重複ヘルパー）（AUD-17, AUD-18, AUD-21, AUD-22） | `enhancement` | 削減実装済み。`packaging/windows/configure.{ps1,bat}` は互換残置方針（削除しない） | https://github.com/kuwafu/mokz/issues/61 |
+| `#62` | MS-IME / Mozc 互換ギャップ：変換・無変換キー、F9/F10 サイクル、ETA+BS、Ctrl+H/M/G・U/I/O/P/T、z 記号（AUD-19, AUD-20） | `enhancement` | 一部実装済み・残キー/再変換仕様と Phase 2 実機確認待ち | https://github.com/kuwafu/mokz/issues/62 |
+| `#64` | 未登録カタカナ＋長音「ー」が 1 文字ずつ分裂し「ー」が後続助詞を吸収する（例: ワンライナーという） | `bug` | 応急修正（`v2.5.3`）・Phase 3 実モデルダンプ確認待ち | https://github.com/kuwafu/mokz/issues/64 |
+| `#65` | 複数文節・助詞付き文節で辞書完全一致候補が欠落する（例: きがいがある → 気概が 消失） | `bug` | Step 6 拡張（`v2.5.3`）・Phase 3 実モデルダンプ確認待ち | https://github.com/kuwafu/mokz/issues/65 |
+| `#66` | 可能動詞「羽織れる（はおれる）」が変換候補に出ない（れる／られる・可能形の辞書/分割抜け調査） | `bug` | 未着手・Phase 3 実モデルダンプ切り分け待ち | https://github.com/kuwafu/mokz/issues/66 |
+| `#67` | 確定済み履歴（history.bin）が複数文節・BETA/GAMMA切替・Step 6で照合漏れし Δ_hist = 0 になる | `bug` | 未コミット最小修正済み（`tests/test_issue_regressions.cpp` の MSVC `C4456` 警告解消含む・Linux 25/25 `ctest` 通過） | https://github.com/kuwafu/mokz/issues/67 |
+| `#68` | 学習履歴の効き（Δ_hist 上限/半減期64 tick・ALPHA自己写像）見直しと、負けた1位への軽微減点（demotion）要否検討 | `enhancement` | Phase 4（実機 `history.bin` ダンプ・パラメータ A/B・demotion 要否検討） | https://github.com/kuwafu/mokz/issues/68 |
 
-- **CI / Release 運用状況（Session 1〜7 反映済み）**:
+- **Phase 3 実モデル・`history.bin` ダンプ確認語群（一括診断対象）**: `いいんだけど` / `いいんだよが`（`#40`）、`ワンライナーという`（`#64`）、`きがい` / `きがいがある`（`#65`）、`はおる` / `はおれる` / `はおれ` / `うえからはおれる`（`#66`）、実機 `history.bin` 記録キー・自己写像・`Δ_hist`（`#67`, `#68`）。
+- **CI / Release 運用状況（Session 1〜7・Phase 0 クローズ反映済み）**:
+  - `#43`, `#50`, `#54`, `#57`, `#58` は `v2.5.2`〜`v2.5.3` のコード・CI 全通過および完了条件確認の上でクローズ済み。
   - `.github/workflows/ci.yml::verify` は `PKG_VERSION` を `CMakeLists.txt` から動的検証済み。`README.md::ビルド` の Fedora 依存に `glibc-gconv-extra` を記載済み。
-  - `.github/workflows/release.yml::publish-release` の自動生成テンプレートは汎用化済みで、次回リリース向けに IPC v4→v5 非互換（更新時のアプリ再起動／再サインイン必須）の注意書きを反映済み。
+  - `.github/workflows/release.yml::publish-release` の自動生成テンプレートは汎用化済みで、IPC v4→v5 非互換（更新時のアプリ再起動／再サインイン必須）の注意書きを反映済み。
